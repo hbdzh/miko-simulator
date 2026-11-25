@@ -26,6 +26,8 @@ GUI、CLI 和 MCP 共用 daemon 的 Unix socket，默认位于 `~/Library/Applic
 
 `device.create` 和 `device.edit` 接受 `sync_mac_environment`，`device.details` 返回该设置。默认关闭。启用后，Guest Helper 在每次启动首次连接时应用 Mac 的时区、首选语言和深色模式。
 
+`device.create` 和 `device.edit` 接受 `root_enabled`，`device.details` 和 `device.list` 返回该设置。默认关闭，修改后在下次冷启动生效。首次启用时会为该设备生成独立的 `init_boot` 副本。
+
 ## 命令参考
 
 <!-- commands:begin (generated from commands.list; MIKO_UPDATE_DOCS=1 cargo nextest run -p miko protocol_doc) -->
@@ -298,6 +300,7 @@ Register a Cuttlefish arm64 device
 | `agent_owned` | boolean |  |  |
 | `hardware` | Hardware |  | Initial VM hardware and Android product profile. |
 | `sync_mac_environment` | boolean |  |  |
+| `root_enabled` | boolean |  | Enable Magisk Root at the first boot. Defaults to false. |
 
 #### `device.delete`
 
@@ -329,6 +332,7 @@ Rename or edit a stopped Avo device
 | `height` | integer |  |  |
 | `density` | integer |  |  |
 | `sync_mac_environment` | boolean |  |  |
+| `root_enabled` | boolean |  | Enable Magisk Root at the next cold boot. |
 
 #### `device.list`
 
@@ -617,6 +621,8 @@ Rename an operation recording
 <!-- commands:end -->
 
 ## 变更记录
+
+- 0.2 增加按设备保存的 `root_enabled`，支持创建和停机编辑时设置 Magisk Root。
 
 - 0.2 增加停机设备编辑和删除、Guest Helper 剪贴板及控件树、共享内存截图与播放器编辑快捷键。控件树保留 XML 兜底。
 

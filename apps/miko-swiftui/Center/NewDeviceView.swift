@@ -312,7 +312,7 @@ struct NewDeviceView: View {
     @State private var ram = "4096"
     @State private var cpus = "4"
     @State private var storage = "6"
-    @State private var root = "none"
+    @State private var rootEnabled = false
     @State private var audio = true
     @State private var error = ""
     @State private var submission = DeviceCreationSubmission()
@@ -381,7 +381,7 @@ struct NewDeviceView: View {
 
     private var creation: DeviceCreation {
         DeviceCreation(name: name, image: image, profile: profile, ram: ram, cpus: cpus,
-                       storage: storage, root: root, audio: audio,
+                       storage: storage, root: rootEnabled ? "magisk" : "none", audio: audio,
                        resolution: customSelection.active)
     }
     private var steps: [String] {
@@ -535,9 +535,6 @@ struct NewDeviceView: View {
                     applyProfile(profile)
                 }
                 catch { self.error = error.localizedDescription }
-            }
-            model.call("settings.get") { result in
-                if let data = try? result.get(), let value = try? model.decode(data, as: DaemonSettings.self) { root = value.default_root_mode }
             }
             loadImages()
             loadEnvironment()
@@ -1021,9 +1018,10 @@ struct NewDeviceView: View {
                     }
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(model.text("Root 模式", "Root mode"))
-                    rootModeControl
-                    Text(rootExplanation)
+                    Toggle(model.text("启用 Root", "Enable Root"), isOn: $rootEnabled)
+                        .toggleStyle(.switch)
+                        .disabled(saving)
+                    Text(model.text("首次启用时，设备将使用 Magisk 修补自身的启动镜像并重启。", "When first enabled, the device uses Magisk to patch its boot image and restarts."))
                         .font(.system(size: 11)).foregroundStyle(WbColor.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1074,26 +1072,6 @@ struct NewDeviceView: View {
         }
     }
 
-    private var rootModeControl: some View {
-        WbSegmentedControl(
-            label: model.text("Root 模式", "Root mode"),
-            selectedLabel: model.text("已选择", "Selected"),
-            selection: $root,
-            options: [
-                .init(value: "none", title: model.text("关闭", "Off")),
-                .init(value: "adb", title: "Shell Root"),
-                .init(value: "magisk", title: model.text("完整 Root", "Full Root"))
-            ]
-        ).disabled(saving)
-    }
-
-    private var rootExplanation: String {
-        switch root {
-        case "adb": return model.text("通过 Root Shell 使用高级功能。", "Use advanced features through a root shell.")
-        case "magisk": return model.text("创建后将安装并配置 Magisk，期间设备会启动并重启。", "After creation Magisk is installed and configured; the device starts and reboots in the process.")
-        default: return model.text("设备不会启用 Root。", "Root access is disabled.")
-        }
-    }
     private func profileCard(_ item: HardwareProfile) -> some View {
         let detail = item.width.flatMap { width in item.height.map { "\(width) × \($0)" } }
         return profileOption(item.name, detail: detail,
@@ -1249,10 +1227,7 @@ struct NewDeviceView: View {
                     let created = try model.decode(data, as: Device.self)
                     model.selected = created.id; model.details = nil; model.apps = []
                     model.refresh()
-                    let afterClose = {
-                        if root == "magisk" { model.setupFullRoot(created.id, name: created.name) }
-                    }
-                    if !inline { closePanel(after: afterClose) } else { afterClose() }
+                    if !inline { closePanel() }
                 } catch { self.error = model.text("设备已创建，但读取结果失败：", "Device created, but its result could not be read: ") + error.localizedDescription; model.refresh() }
             case .failure(let failure): submission.finish(succeeded: false); error = failure.localizedDescription
             }

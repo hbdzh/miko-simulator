@@ -16,6 +16,7 @@ struct EditDeviceView: View {
     @State private var height: String
     @State private var density: String
     @State private var syncMacEnvironment: Bool
+    @State private var rootEnabled: Bool
     @State private var resolutionPreset: String
     @State private var error = ""
     @State private var saving = false
@@ -33,6 +34,7 @@ struct EditDeviceView: View {
         _height = State(initialValue:details.config["hw.lcd.height"] ?? "")
         _density = State(initialValue:details.config["hw.lcd.density"] ?? "")
         _syncMacEnvironment = State(initialValue: details.sync_mac_environment ?? false)
+        _rootEnabled = State(initialValue: details.root_enabled ?? false)
         let resolution = "\(details.config["hw.lcd.width"] ?? "")×\(details.config["hw.lcd.height"] ?? "")"
         _resolutionPreset = State(initialValue:["720×1280", "1080×1920", "1080×2400", "1280×720", "1920×1080"].contains(resolution) ? resolution : "custom")
     }
@@ -75,6 +77,14 @@ struct EditDeviceView: View {
                     }
                     LabeledContent(model.text("系统镜像", "System image"), value: details.device.imageLabel)
                         .help(details.device.imageLabel)
+                    if details.root_enabled != nil {
+                        Toggle(model.text("启用 Root", "Enable Root"), isOn: $rootEnabled)
+                            .toggleStyle(.switch)
+                            .disabled(!details.device.stopped || saving)
+                        Text(model.text("Magisk Root 设置在下次启动时生效。", "The Magisk Root setting applies on the next start."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     if details.sync_mac_environment != nil {
                         Toggle(model.text("启动时同步 Mac 系统环境", "Sync Mac system settings at startup"),
                                isOn: $syncMacEnvironment)
@@ -219,6 +229,9 @@ struct EditDeviceView: View {
         if trimmed != details.device.name { values["name"] = trimmed }
         if let previous = details.sync_mac_environment, previous != syncMacEnvironment {
             values["sync_mac_environment"] = syncMacEnvironment
+        }
+        if let previous = details.root_enabled, previous != rootEnabled {
+            values["root_enabled"] = rootEnabled
         }
         for (key,value,old) in [("ram_mb",r,details.config["hw.ramSize"]),("cpus",c,details.config["hw.cpu.ncore"]),("width",w,details.config["hw.lcd.width"]),("height",h,details.config["hw.lcd.height"]),("density",dpi,details.config["hw.lcd.density"])] {
             if String(value) != old { values[key] = value }

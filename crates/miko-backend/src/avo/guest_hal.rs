@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use miko_adb::{Adb, shell_quote};
+use miko_adb::Adb;
 use miko_core::MikoResult;
 
 pub(super) async fn prepare(adb: &Adb, custom_cameras: bool) {
@@ -24,7 +24,6 @@ pub(super) async fn prepare(adb: &Adb, custom_cameras: bool) {
 }
 
 async fn install(adb: &Adb, script: &str) -> MikoResult<()> {
-    adb.shell(&format!("su 0 sh -c {}", shell_quote(script)))
-        .await?;
+    adb.shell(&super::root_command(script)).await?;
     Ok(())
 }

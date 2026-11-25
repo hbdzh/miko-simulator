@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use miko_adb::{Adb, shell_quote};
+use miko_adb::Adb;
 use tokio::{sync::watch, task::JoinHandle, time::sleep};
 
 pub const SHARED_ANDROID_PATH: &str = "/sdcard/Miko Shared";
@@ -68,7 +68,7 @@ impl SharedFolder {
             {
                 sleep(Duration::from_secs(2)).await;
             }
-            let command = format!("su 0 sh -c {}", shell_quote(MOUNT));
+            let command = super::root_command(MOUNT);
             let mounted = match adb.shell(&command).await {
                 Ok(_) => SharedMount::Mounted,
                 Err(error) => {

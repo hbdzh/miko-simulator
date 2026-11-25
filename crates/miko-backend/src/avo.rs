@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use miko_adb::{Adb, avo::AdbForwarder};
+use miko_adb::{Adb, avo::AdbForwarder, shell_quote};
 use miko_core::{AudioTap, Cancel, MikoError, MikoResult};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -22,6 +22,7 @@ use crate::guest::{Guest, GuestClient, GuestEvent};
 
 mod gamepad;
 mod guest_hal;
+mod magisk;
 mod shared;
 pub use shared::{SHARED_ANDROID_PATH, SharedMount};
 
@@ -30,6 +31,11 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 // A fresh userdata image expands Android's APEX packages before boot completes.
 const START_TIMEOUT: Duration = Duration::from_secs(240);
 const EARLY_SCREENSHOT: Duration = Duration::from_secs(20);
+
+fn root_command(script: &str) -> String {
+    let script = shell_quote(script);
+    format!("if command -v magisk >/dev/null; then su -M -c {script}; else su 0 sh -c {script}; fi")
+}
 
 struct FrameSource {
     layout: FrameLayout,
@@ -107,6 +113,8 @@ pub struct LaunchSpec {
     pub image_dir: PathBuf,
     pub device_dir: PathBuf,
     pub adb_path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub root_enabled: bool,
     pub cpus: u8,
     pub memory_mib: u32,
     pub display: (u32, u32),
@@ -181,13 +189,51 @@ pub struct Instance {
 
 impl Instance {
     pub async fn start(spec: LaunchSpec, cancel: &Cancel) -> MikoResult<Self> {
+        let mut instance = if spec.root_enabled {
+            magisk::start(&spec, cancel).await?
+        } else {
+            Self::boot(&spec, None, cancel).await?
+        };
+        let file_cameras = spec
+            .cameras
+            .as_ref()
+            .is_some_and(|cameras| cameras.iter().any(Option::is_some));
+        guest_hal::prepare(&instance.adb()?, file_cameras).await;
+        cancel.check()?;
+        if let Some(cameras) = spec.cameras
+            && cameras.iter().any(Option::is_some)
+        {
+            match instance.start_cameras(cameras).await {
+                Ok(feed) => instance.camera_feed = Some(feed),
+                Err(error) => {
+                    instance.stop().await;
+                    return Err(error);
+                }
+            }
+        }
+        instance.shared = Some(shared::SharedFolder::start(instance.adb()?));
+        match gamepad::Gamepad::discover(&instance.adb()?).await {
+            Ok(pad) => instance.gamepad = Some(pad),
+            Err(error) => tracing::warn!(%error, "setting up Avo gamepad hotplug"),
+        }
+        if let Ok(rotation) = instance.read_rotation().await {
+            instance.rotation = rotation;
+        }
+        instance.ready_at = Instant::now();
+        Ok(instance)
+    }
+
+    async fn boot(
+        spec: &LaunchSpec,
+        init_boot: Option<&Path>,
+        cancel: &Cancel,
+    ) -> MikoResult<Self> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err(MikoError::usage(
                 "Avo requires Apple Silicon and macOS 15 or later",
             ));
         }
         let (executable, renderer) = runtime_paths(&validate_runtime(&spec.runtime_app)?);
-        let image = spec.image_dir;
         let data = spec.device_dir.canonicalize().map_err(boot_io)?;
         let shared_dir = data.join("shared");
         std::fs::create_dir_all(&shared_dir).map_err(boot_io)?;
@@ -197,14 +243,14 @@ impl Instance {
             .map_err(boot_io)?;
         let log = data.join("vmm.log");
         let output = std::fs::File::create(&log).map_err(boot_io)?;
-        let adb = Adb::new(spec.adb_path).with_timeout(RPC_TIMEOUT);
+        let adb = Adb::new(&spec.adb_path).with_timeout(RPC_TIMEOUT);
         adb.run(&["start-server"]).await?;
         cancel.check()?;
         let mut command = Command::new(executable);
         command
             .env("AVO_GPU_CACHE_DIR", data.join("gpu-cache"))
             .arg("cuttlefish")
-            .arg(image)
+            .arg(&spec.image_dir)
             .arg("--instance")
             .arg(&data)
             .arg("--disks")
@@ -224,6 +270,9 @@ impl Instance {
             .arg(spec.cpus.to_string())
             .arg("--mem")
             .arg(spec.memory_mib.to_string());
+        if let Some(init_boot) = init_boot {
+            command.arg("--init-boot").arg(init_boot);
+        }
         if !spec.properties.is_empty() {
             let properties = runtime.path().join("device.properties");
             std::fs::write(&properties, spec.properties).map_err(boot_io)?;
@@ -266,32 +315,6 @@ impl Instance {
             instance.stop().await;
             return Err(error);
         }
-        let file_cameras = spec
-            .cameras
-            .as_ref()
-            .is_some_and(|cameras| cameras.iter().any(Option::is_some));
-        guest_hal::prepare(&instance.adb()?, file_cameras).await;
-        cancel.check()?;
-        if let Some(cameras) = spec.cameras
-            && cameras.iter().any(Option::is_some)
-        {
-            match instance.start_cameras(cameras).await {
-                Ok(feed) => instance.camera_feed = Some(feed),
-                Err(error) => {
-                    instance.stop().await;
-                    return Err(error);
-                }
-            }
-        }
-        instance.shared = Some(shared::SharedFolder::start(instance.adb()?));
-        match gamepad::Gamepad::discover(&instance.adb()?).await {
-            Ok(pad) => instance.gamepad = Some(pad),
-            Err(error) => tracing::warn!(%error, "setting up Avo gamepad hotplug"),
-        }
-        if let Ok(rotation) = instance.read_rotation().await {
-            instance.rotation = rotation;
-        }
-        instance.ready_at = Instant::now();
         Ok(instance)
     }
 

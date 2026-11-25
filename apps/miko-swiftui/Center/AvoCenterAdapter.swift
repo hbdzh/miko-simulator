@@ -31,6 +31,7 @@ extension CenterModel {
                     "hw.lcd.height": String(hardware["height"] as? Int ?? 1280),
                     "hw.lcd.density": String(hardware["density"] as? Int ?? 320),
                 ], "sync_mac_environment": item["sync_mac_environment"] ?? false,
+                    "root_enabled": item["root_enabled"] ?? false,
                     "storage": item["storage"] ?? NSNull(), "shared_dir": item["shared_dir"] ?? NSNull(),
                     "shared_guest_path": item["shared_guest_path"] ?? NSNull(), "shared_mount": item["shared_mount"] ?? NSNull()]
             }
@@ -40,7 +41,6 @@ extension CenterModel {
                 done(.failure(CenterMessageError(message: text("请选择已安装的 Avo.app、ADB 和 Cuttlefish 镜像。", "Select an installed Avo.app, ADB and Cuttlefish image."))))
                 return true
             }
-            guard (params["root_mode"] as? String ?? "none") == "none" else { unavailable(); return true }
             let profile = params["profile"] as? String ?? "cuttlefish"
             let size = Self.avoProfiles.first { $0.0 == profile } ?? Self.avoProfiles[0]
             let hardware: [String: Any] = [
@@ -50,7 +50,8 @@ extension CenterModel {
                 "profile": profile,
             ]
             send("device.create", ["device": Self.avoID(title), "display_name": title, "image_dir": image,
-                                   "adb_path": adb, "runtime_app": runtime, "hardware": hardware]) { value in
+                                   "adb_path": adb, "runtime_app": runtime, "hardware": hardware,
+                                   "root_enabled": params["root_mode"] as? String == "magisk"]) { value in
                 (value as? [String: Any]).map(Self.avoDevice) ?? value
             }
         case "device.clone_task", "device.clone":
@@ -127,11 +128,13 @@ extension CenterModel {
         let image = item["image_dir"] as? String ?? ""
         let hardware = item["hardware"] as? [String: Any]
         let runtime: Any = (item["adb_serial"] as? String).map { ["adb_serial": $0] as Any } ?? NSNull()
+        let running = item["running"] as? Bool == true
+        let rooted = running && item["root_enabled"] as? Bool == true
         return ["id": id, "name": item["display_name"] as? String ?? id,
                 "profile": hardware?["profile"] as? String ?? "cuttlefish", "sdk_root": item["runtime_app"] as? String ?? "",
-                "root": ["mode": "none"], "launch": ["quick_boot": false],
+                "root": ["mode": rooted ? "magisk" : "none"], "launch": ["quick_boot": false],
                 "runtime": runtime,
-                "status": ["state": item["running"] as? Bool == true ? "running" : "stopped"],
+                "status": ["state": running ? "running" : "stopped"],
                 "image": ["api": avoAPI(image), "tag": "cuttlefish", "path": image]]
     }
 

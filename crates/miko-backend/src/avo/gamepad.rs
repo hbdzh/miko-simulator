@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use miko_adb::{Adb, shell_quote};
+use miko_adb::Adb;
 use miko_core::{MikoError, MikoResult};
 use tokio::time::Instant;
 
@@ -71,6 +71,5 @@ impl Gamepad {
 }
 
 async fn root(adb: &Adb, command: &str) -> MikoResult<String> {
-    adb.shell(&format!("su 0 sh -c {}", shell_quote(command)))
-        .await
+    adb.shell(&super::root_command(command)).await
 }

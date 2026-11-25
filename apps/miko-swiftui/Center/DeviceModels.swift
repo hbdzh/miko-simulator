@@ -67,6 +67,7 @@ struct Details: Decodable {
     let config: [String:String]
     let disk_usage: UInt64?
     let sync_mac_environment: Bool?
+    let root_enabled: Bool?
 }
 struct DeviceHardware: Equatable {
     let width: String

@@ -53,6 +53,8 @@ struct Definition {
     #[serde(default)]
     sync_mac_environment: bool,
     #[serde(default)]
+    root_enabled: bool,
+    #[serde(default)]
     cameras: camera::Cameras,
 }
 
@@ -135,6 +137,8 @@ struct Edit {
     height: Option<u32>,
     density: Option<u32>,
     sync_mac_environment: Option<bool>,
+    /// Enable Magisk Root at the next cold boot.
+    root_enabled: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -157,6 +161,9 @@ struct Create {
     hardware: Hardware,
     #[serde(default)]
     sync_mac_environment: bool,
+    /// Enable Magisk Root at the first boot. Defaults to false.
+    #[serde(default)]
+    root_enabled: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -285,6 +292,7 @@ fn import(ctx: &CallCtx, params: Create) -> MikoResult<Definition> {
         agent_owned: params.agent_owned,
         hardware: params.hardware,
         sync_mac_environment: params.sync_mac_environment,
+        root_enabled: params.root_enabled,
         cameras: camera::Cameras::default(),
     };
     write_profile(ctx, &definition, false)?;
@@ -1343,6 +1351,9 @@ impl CommandProvider for AvoProvider {
                 if let Some(sync) = params.sync_mac_environment {
                     profile.sync_mac_environment = sync;
                 }
+                if let Some(enabled) = params.root_enabled {
+                    profile.root_enabled = enabled;
+                }
                 write_profile(ctx, &profile, true)?;
                 ctx.daemon.emit("device.changed", json!({"device": device}));
                 Ok(json!(profile))
@@ -1382,6 +1393,7 @@ impl CommandProvider for AvoProvider {
                     "adb_path": profile.adb_path, "agent_owned": profile.agent_owned,
                     "hardware": profile.hardware, "storage": storage,
                     "sync_mac_environment": profile.sync_mac_environment,
+                    "root_enabled": profile.root_enabled,
                     "shared_dir": storage.join("shared").is_dir().then(|| storage.join("shared")),
                     "shared_guest_path": SHARED_ANDROID_PATH,
                     "shared_mount": connection.get("shared_mount"),
@@ -1451,6 +1463,7 @@ impl CommandProvider for AvoProvider {
                             "display_name": profile.display_name,
                             "image_dir": profile.image_dir,
                             "hardware": profile.hardware,
+                            "root_enabled": profile.root_enabled,
                             "running": running.contains_key(&profile.device),
                         })
                     })
@@ -1496,6 +1509,7 @@ impl CommandProvider for AvoProvider {
                                 agent_owned: false,
                                 hardware: Hardware::default(),
                                 sync_mac_environment: false,
+                                root_enabled: false,
                             },
                         )?
                     }
@@ -1511,13 +1525,22 @@ impl CommandProvider for AvoProvider {
                 .await
                 .map_err(|e| MikoError::unexpected(e.to_string()))??;
                 ctx.cancel.check()?;
-                ctx.report(None, "Starting the Avo device");
+                ctx.report(
+                    None,
+                    if profile.root_enabled {
+                        "Starting the Avo device with Magisk Root"
+                    } else {
+                        "Starting the Avo device"
+                    },
+                );
                 let spec = LaunchSpec {
                     runtime_app: miko_backend::avo::bundled_runtime()
                         .unwrap_or(profile.runtime_app),
                     image_dir: profile.image_dir,
                     device_dir: data,
                     adb_path: miko_adb::bundled_binary().unwrap_or(profile.adb_path),
+                    cache_dir: ctx.daemon.paths().cache.clone(),
+                    root_enabled: profile.root_enabled,
                     cpus: profile.hardware.cpus,
                     memory_mib: profile.hardware.memory_mib,
                     display: (profile.hardware.width, profile.hardware.height),

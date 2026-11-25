@@ -7,6 +7,7 @@
 - [设备中心](device-center.md)：设备、设置和日常操作。
 - [命令行](cli.md)与 [MCP](mcp.md)：命令和智能体配置。
 - [多设备同步](sync.md)和[界面流程](ui-workflows.md)：键盘、触控、手柄同步和无窗口自动化。
+- [设备 Root](root.md)：按设备启用 Magisk Root。
 
 ## 开发与发行
 
@@ -18,7 +19,7 @@
 
 ## 历史资料
 
-- [Root](root.md)、[旧版播放器操作录制](player-scripts.md)及[设备内辅助程序](on-device-helper.md)。
+- [旧版播放器操作录制](player-scripts.md)及[设备内辅助程序](on-device-helper.md)。
 - [存储迁移约束](storage-migration-design.md)、[画面性能记录](display-performance.md)及[旧版运行时溯源](runtime-provenance-local.md)。
 
 ## 设计
