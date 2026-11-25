@@ -29,7 +29,7 @@ struct DeviceRootControls: View {
                 .disabled(!device.stopped || busy)
             }
             Text(device.stopped
-                 ? t("更改模式可能需要冷启动，并影响快照兼容性。", "Changing modes may require a cold boot and affect snapshot compatibility.")
+                 ? t("更改模式可能需要重启设备。", "Changing modes may require restarting the device.")
                  : t("停止设备后可更改 Root 模式。", "Stop the device to change its Root mode."))
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -52,7 +52,7 @@ struct DeviceRootControls: View {
                 : t("更改“\(device.name)”的 Root 模式？", "Change the Root mode for “\(device.name)”?")
             let detail = change.mode == nil || change.mode == "magisk"
                 ? t("将安装并配置 Magisk，设备可能重启。请先保存游戏进度。", "Installs and configures Magisk; the device may restart. Save your game progress first.")
-                : t("设备可能需要冷启动，部分快照可能无法恢复。请先保存游戏进度。", "A cold boot may be needed, and some snapshots may become incompatible. Save your game progress first.")
+                : t("设备可能需要重启，请先保存游戏进度。", "The device may need to restart. Save your game progress first.")
             let action: Alert.Button = change.mode == "none"
                 ? .destructive(Text(t("更改", "Change"))) { perform(change) }
                 : .default(Text(t("继续", "Continue"))) { perform(change) }

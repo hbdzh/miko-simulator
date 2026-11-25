@@ -133,10 +133,8 @@ let allCases: [SnapshotCase] = [
     SnapshotCase(name: "recordings-search-light", kind: .auxiliary(page: "recordings"), language: 1, appearance: .light, width: 900, height: 620),
     SnapshotCase(name: "recordings-search-en-dark", kind: .auxiliary(page: "recordings"), language: 0, appearance: .dark, width: 900, height: 620),
     SnapshotCase(name: "center-stopped-light", kind: .auxiliary(page: "center-stopped"), language: 1, appearance: .light, width: 1050, height: 700),
-    SnapshotCase(name: "center-stopped-empty-light", kind: .auxiliary(page: "center-stopped-empty"), language: 1, appearance: .light, width: 1050, height: 700),
     SnapshotCase(name: "center-many-content-light", kind: .auxiliary(page: "center-many-content"), language: 1, appearance: .light, width: 1050, height: 700),
     SnapshotCase(name: "center-many-content-wide-light", kind: .auxiliary(page: "center-many-content"), language: 1, appearance: .light, width: 1400, height: 980),
-    SnapshotCase(name: "center-stopped-empty-wide-light", kind: .auxiliary(page: "center-stopped-empty"), language: 1, appearance: .light, width: 1400, height: 980),
     SnapshotCase(name: "all-devices-list-light", kind: .auxiliary(page: "all-devices-list"), language: 1, appearance: .light, width: 1050, height: 700),
     SnapshotCase(name: "all-devices-grid-dark", kind: .auxiliary(page: "all-devices-grid"), language: 0, appearance: .dark, width: 1050, height: 700),
     SnapshotCase(name: "device-preview-states-light", kind: .auxiliary(page: "device-preview-states"), language: 1, appearance: .light, width: 286, height: 110),
@@ -151,8 +149,6 @@ let allCases: [SnapshotCase] = [
     SnapshotCase(name: "tools-root-stopped", kind: .auxiliary(page: "root"), language: 1, appearance: .light, width: 716, height: 500),
     SnapshotCase(name: "tools-camera-stopped-en", kind: .auxiliary(page: "camera"), language: 0, appearance: .dark, width: 716, height: 500),
     SnapshotCase(name: "tools-clipboard-en", kind: .auxiliary(page: "clipboard"), language: 0, appearance: .light, width: 716, height: 500),
-    SnapshotCase(name: "snapshots-incomplete-light", kind: .auxiliary(page: "snapshots-incomplete"), language: 1, appearance: .light, width: 600, height: 560),
-    SnapshotCase(name: "snapshots-stopped-en", kind: .auxiliary(page: "snapshots"), language: 0, appearance: .dark, width: 600, height: 560),
     SnapshotCase(name: "tools-battery-light", kind: .auxiliary(page: "battery"), language: 1, appearance: .light, width: 716, height: 500),
     SnapshotCase(name: "tools-gps-en-dark", kind: .auxiliary(page: "gps"), language: 0, appearance: .dark, width: 716, height: 500),
     SnapshotCase(name: "tools-network-en-light", kind: .auxiliary(page: "network"), language: 0, appearance: .light, width: 716, height: 500),
@@ -805,15 +801,13 @@ func validateTools(_ canvas: Canvas, selection: DeviceToolsSelection, page: Stri
 }
 
 func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImageRep {
+    setenv("MIKO_CENTER_FIXTURE", "1", 1)
+    defer { unsetenv("MIKO_CENTER_FIXTURE") }
     require(!options.uiFixture.isEmpty, "auxiliary views require --ui-fixture")
     if page == "new-device-direct-no-images" || page == "onboarding-environment-no-images" || page == "onboarding-auto-no-images" { setenv("MIKO_UI_NO_IMAGES", "1", 1) }
     defer { unsetenv("MIKO_UI_NO_IMAGES") }
     if page == "center-many-content" { setenv("MIKO_UI_MANY_CONTENT", "1", 1) }
     defer { unsetenv("MIKO_UI_MANY_CONTENT") }
-    if page == "snapshots-incomplete" { setenv("MIKO_UI_INCOMPLETE_QUICK_BOOT", "1", 1) }
-    defer { unsetenv("MIKO_UI_INCOMPLETE_QUICK_BOOT") }
-    if page == "center-stopped-empty" { setenv("MIKO_UI_EMPTY_SNAPSHOTS", "1", 1) }
-    defer { unsetenv("MIKO_UI_EMPTY_SNAPSHOTS") }
     if page == "onboarding-install-active" { setenv("MIKO_UI_SDK_SUCCESS", "1", 1) }
     defer { unsetenv("MIKO_UI_SDK_SUCCESS") }
     if page == "onboarding-missing-tools" || page == "new-device-direct-no-tools" { setenv("MIKO_UI_NO_TOOLS", "1", 1) }
@@ -846,7 +840,7 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
         model.refreshJobs()
         require(waitUpTo(5) { model.taskRows.count == 2 }, "task fixture did not load")
     }
-    if ["center-stopped", "center-stopped-empty", "device-settings", "root", "camera", "snapshots", "snapshots-incomplete", "details-error", "root-full", "root-adb", "root-adb-writable"].contains(page) {
+    if ["center-stopped", "device-settings", "root", "camera", "details-error", "root-full", "root-adb", "root-adb-writable"].contains(page) {
         guard let device = model.devices.first(where: { $0.stopped }) else { fail("fixture has no stopped device") }
         model.select(device.id)
         require(waitUpTo(5) { model.details?.device.id == device.id }, "stopped details did not load")
@@ -876,7 +870,7 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
     case "image-management", "image-management-empty": canvas.mount(ImageManagementView(model: model))
     case "image-management-install": canvas.mount(NewDeviceView(model: model, initialImageInstall: true, standaloneImageInstall: true))
     case "settings", "settings-defaults", "settings-agents", "settings-advanced": canvas.mount(SettingsView(model: model, onClose: {}))
-    case "center-stopped", "center-stopped-empty", "center-many-content", "search-empty", "details-error", "all-devices-list", "all-devices-grid": canvas.mount(CenterView(model: model))
+    case "center-stopped", "center-many-content", "search-empty", "details-error", "all-devices-list", "all-devices-grid": canvas.mount(CenterView(model: model))
     case "root", "root-full", "root-adb", "root-adb-writable", "microphone", "camera", "clipboard", "battery", "gps", "network", "calls", "fingerprint", "developer", "logcat":
         let tab = ["root": 4, "root-full": 4, "root-adb": 4, "root-adb-writable": 4, "microphone": 10, "camera": 8, "clipboard": 6, "battery": 0, "gps": 1, "network": 2, "calls": 5, "fingerprint": 7, "developer": 9, "logcat": 3][page]!
         let selection = DeviceToolsSelection(section: tab)
@@ -897,7 +891,6 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
         } else {
             canvas.mount(tools)
         }
-    case "snapshots", "snapshots-incomplete": canvas.mount(SnapshotsView(model: model, device: model.details!.device))
     case "device-settings":
         guard let details = model.details else { fail("editor details missing") }
         canvas.mount(EditDeviceView(model: model, details: details))

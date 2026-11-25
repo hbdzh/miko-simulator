@@ -44,6 +44,8 @@ class RunnerSafetyTests(unittest.TestCase):
         self.assertIn('tools-battery-light', names)
         self.assertIn('center-empty', names)
         self.assertIn('player-running', names)
+        self.assertNotIn('snapshots-incomplete-light', names)
+        self.assertNotIn('snapshots-stopped-en', names)
         self.assertNotIn('snapshot:', result.stdout)
 
     def test_snapshot_shell_refuses_implicit_full_matrix_before_build(self):

@@ -262,11 +262,6 @@ final class RootFlowStore: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
-    /// Called after a successful snapshot save from the success footer.
-    func snapshotSaved() {
-        model.refresh()
-        model.notice = model.text("快照已保存。", "Snapshot saved.")
-    }
 
     // MARK: presentation
 
@@ -348,7 +343,6 @@ struct FullRootView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showSteps = false
     @State private var confirmRevert = false
-    @State private var showSnapshotSave = false
 
     init(model: CenterModel, target: RootPresentation) {
         self.model = model
@@ -357,7 +351,6 @@ struct FullRootView: View {
     }
 
     private func t(_ chinese: String, _ english: String) -> String { model.text(chinese, english) }
-    private var snapshotDevice: Device? { model.devices.first(where: { $0.id == target.id }) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: WbSpace.zero) {
@@ -402,19 +395,6 @@ struct FullRootView: View {
         } message: {
             Text(t("将移除 Magisk 并冷启动设备，可能需要一些时间。游戏数据不受影响，但请先保存进度。",
                    "Magisk is removed and the device cold-boots, which can take a while. Your game data is kept, but save your progress first."))
-        }
-        .disabled(showSnapshotSave)
-        .accessibilityHidden(showSnapshotSave)
-        .overlay {
-            if showSnapshotSave, let device = snapshotDevice {
-                SnapshotSaveDialog(model: model, device: device, magiskVersion: presentation.magisk,
-                                   onCancel: { showSnapshotSave = false }, onSaved: { _ in
-                    showSnapshotSave = false
-                    store.snapshotSaved()
-                })
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(WbColor.raised)
-            }
         }
     }
 
@@ -694,10 +674,6 @@ struct FullRootView: View {
                         .buttonStyle(WbPillButtonStyle())
                 }
                 Spacer()
-                if snapshotDevice != nil {
-                    Button(t("保存快照…", "Save snapshot…")) { showSnapshotSave = true }
-                        .buttonStyle(WbPillButtonStyle())
-                }
                 Button(t("完成", "Done")) { dismiss() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)

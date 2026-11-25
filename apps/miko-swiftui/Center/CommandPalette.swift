@@ -20,7 +20,6 @@ enum PaletteAction: Equatable {
     case restartDevice(String)
     case editDevice(String)
     case deleteDevice(String)
-    case snapshots(String)
     case folderSync(String)
     case advancedTools(String)
     /// Opens the advanced-tools window on its Root tab (modules, certificates,
@@ -97,7 +96,7 @@ enum PaletteCatalog {
         add(.action, text("新建设备", "New device"), text("根据配置创建设备", "Create a device from a profile"), "⌘N", .newDevice)
         for device in devices {
             if device.canStop {
-                add(.action, text("停止 ", "Stop ") + device.name, text("保存快速启动快照", "Saves a quick-boot snapshot"), "", .stopDevice(device.id))
+                add(.action, text("停止 ", "Stop ") + device.name, text("关闭 Android", "Shuts down Android"), "", .stopDevice(device.id))
             }
             if device.canStart {
                 add(.action, text("启动 ", "Start ") + device.name, device.android, "", .startDevice(device.id))
@@ -109,10 +108,9 @@ enum PaletteCatalog {
                 add(.action, text("编辑 ", "Edit ") + device.name, text("名称、内存、CPU、屏幕", "Name, RAM, CPU, screen"), "", .editDevice(device.id))
             }
             if device.canConfigure {
-                add(.action, text("删除 ", "Delete ") + device.name, text("删除设备、应用和快照", "Deletes the device, apps and snapshots"), "", .deleteDevice(device.id))
+                add(.action, text("删除 ", "Delete ") + device.name, text("删除设备及其数据", "Deletes the device and its data"), "", .deleteDevice(device.id))
             }
-            add(.action, text("管理快照 ", "Manage snapshots ") + device.name, text("保存、恢复或删除快照", "Save, restore or delete snapshots"), "", .snapshots(device.id))
-            add(.action, text("文件夹同步 ", "Folder sync ") + device.name, text("单向或双向同步 Mac 与设备文件夹", "Sync folders one-way or both ways"), "", .folderSync(device.id))
+            add(.action, text("共享文件夹 ", "Shared folder ") + device.name, text("查看 Mac 和 Android 的共享路径", "View the shared paths on Mac and Android"), "", .folderSync(device.id))
             add(.action, text("工具箱 ", "Toolbox ") + device.name, text("电池、GPS、网络、传感器", "Battery, GPS, network, sensors"), "", .advancedTools(device.id))
                 add(.action, text("Root 工具 ", "Root tools ") + device.name, text("模块、证书、系统属性、自动授权", "Modules, certificates, build props, auto-grant"), "", .rootTools(device.id))
             if device.isRunning {
@@ -138,7 +136,6 @@ enum PaletteCatalog {
         case .restartDevice(let id): return "restart:\(id)"
         case .editDevice(let id): return "edit:\(id)"
         case .deleteDevice(let id): return "delete:\(id)"
-        case .snapshots(let id): return "snapshots:\(id)"
         case .folderSync(let id): return "folderSync:\(id)"
         case .advancedTools(let id): return "advanced:\(id)"
         case .rootTools(let id): return "root:\(id)"

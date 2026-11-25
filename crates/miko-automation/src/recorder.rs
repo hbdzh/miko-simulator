@@ -97,6 +97,28 @@ impl Recorder {
         self.events.len()
     }
 
+    /// Records the lift of held inputs on a player focus change.
+    pub fn release_inputs(&mut self, now: Instant) -> MikoResult<()> {
+        if let Some((x, y)) = self.touch {
+            self.record(Event::Touch { x, y, down: false }, now)?;
+        }
+        for (id, (x, y)) in self.mapped.clone() {
+            self.record(
+                Event::MappedTouch {
+                    id,
+                    x,
+                    y,
+                    down: false,
+                },
+                now,
+            )?;
+        }
+        for key in self.keys.clone() {
+            self.record(Event::Key { key, down: false }, now)?;
+        }
+        Ok(())
+    }
+
     /// Finishes the recording: appends releases for still-held inputs, then
     /// validates and stamps the script.
     pub fn finish(

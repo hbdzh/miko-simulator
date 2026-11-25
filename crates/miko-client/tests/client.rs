@@ -1,11 +1,10 @@
 //! `miko-client` against an in-process daemon (fake backend).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use miko_client::{Client, SpawnOptions, shutdown_daemon};
-use miko_core::{ErrorCode, JobState, MikoPaths};
+use miko_core::{ErrorCode, MikoPaths};
 use miko_daemon::testing::TestDaemon;
 use serde_json::json;
 
@@ -25,86 +24,6 @@ async fn unresponsive_handshake_times_out_without_replacing_the_daemon() {
     assert!(start.elapsed() < Duration::from_secs(7));
     assert!(!peer.is_finished(), "the existing server was left running");
     peer.abort();
-}
-
-#[tokio::test]
-async fn calls_jobs_and_errors() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = TestDaemon::start(tmp.path()).await.unwrap();
-    let c = Client::connect(&d.paths.socket(), "test").await.unwrap();
-    assert_eq!(c.daemon().protocol, "0.1");
-    assert_eq!(c.call("device.list", json!({})).await.unwrap(), json!([]));
-    c.call("device.create", json!({ "name": "P", "image": "35" }))
-        .await
-        .unwrap();
-
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let s = seen.clone();
-    let dev = c
-        .run("device.start", json!({ "device": "P" }), move |j| {
-            s.lock().unwrap().push(j.state)
-        })
-        .await
-        .unwrap();
-    assert_eq!(dev["status"]["state"], "running");
-    assert!(!seen.lock().unwrap().is_empty(), "progress reported");
-
-    let e = c
-        .call("device.start", json!({ "device": "nope" }))
-        .await
-        .unwrap_err();
-    assert_eq!(e.code, ErrorCode::NotFound);
-    assert_eq!(e.code.exit_code(), 3);
-    let e = c
-        .call("device.start", json!({ "devise": "P" }))
-        .await
-        .unwrap_err();
-    assert_eq!(e.code, ErrorCode::Usage);
-    assert!(e.message.contains("devise"));
-
-    // A failed job surfaces its error code.
-    c.call("device.stop", json!({ "device": "P" }))
-        .await
-        .unwrap();
-    d.backend
-        .fail_next_start(miko_core::MikoError::boot_timeout("slow"));
-    let e = c
-        .run("device.start", json!({ "device": "P" }), |_| {})
-        .await
-        .unwrap_err();
-    assert_eq!(e.code, ErrorCode::BootTimeout);
-
-    // Cancel through the client.
-    let _gate = d.backend.gate_starts();
-    let v = c
-        .call("device.start", json!({ "device": "P" }))
-        .await
-        .unwrap();
-    let job = miko_client::pending_job(&v).unwrap();
-    c.cancel_job(job).await.unwrap();
-    assert_eq!(
-        c.wait_job(job, None).await.unwrap().state,
-        JobState::Cancelled
-    );
-    d.stop().await;
-}
-
-#[tokio::test]
-async fn events_arrive_on_the_subscription() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = TestDaemon::start(tmp.path()).await.unwrap();
-    let c = Client::connect(&d.paths.socket(), "test").await.unwrap();
-    let mut rx = c.subscribe(&["device.created"]).await.unwrap();
-    c.call("device.create", json!({ "name": "E", "image": "35" }))
-        .await
-        .unwrap();
-    let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(ev.topic, "device.created");
-    assert_eq!(ev.data["name"], "E");
-    d.stop().await;
 }
 
 #[tokio::test]
@@ -129,130 +48,13 @@ async fn wait_closed_observes_daemon_disconnect_even_when_already_closed() {
 }
 
 #[tokio::test]
-async fn manual_takeover_waits_for_previous_owner_release() {
-    let tmp = tempfile::tempdir().unwrap();
-    let daemon = TestDaemon::start(tmp.path()).await.unwrap();
-    let owner = Client::connect(&daemon.paths.socket(), "mcp-input")
-        .await
-        .unwrap();
-    let manual = std::sync::Arc::new(
-        Client::connect(&daemon.paths.socket(), "player")
-            .await
-            .unwrap(),
-    );
-    let other = Client::connect(&daemon.paths.socket(), "other")
-        .await
-        .unwrap();
-    owner
-        .call("device.create", json!({"name":"P","image":"35"}))
-        .await
-        .unwrap();
-    let mut events = owner.subscribe(&["input.revoke"]).await.unwrap();
-    let lease = owner
-        .call("input.acquire", json!({"device":"P","preemptible":true}))
-        .await
-        .unwrap();
-    let task = {
-        let manual = manual.clone();
-        tokio::spawn(async move {
-            manual
-                .call("input.acquire", json!({"device":"P","takeover":true}))
-                .await
-        })
-    };
-    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(event.data["token"], lease["token"]);
-    assert_eq!(
-        other
-            .call("input.acquire", json!({"device":"P"}))
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Busy
-    );
-    assert!(
-        !task.is_finished(),
-        "takeover must wait for confirmed release"
-    );
-    owner
-        .call(
-            "input.release",
-            json!({"device":"P","token":lease["token"]}),
-        )
-        .await
-        .unwrap();
-    let next = tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    manual
-        .call("input.release", json!({"device":"P","token":next["token"]}))
-        .await
-        .unwrap();
-    daemon.stop().await;
-}
-
-#[tokio::test]
-async fn takeover_is_not_granted_if_previous_owner_disconnects_without_release() {
-    let tmp = tempfile::tempdir().unwrap();
-    let daemon = TestDaemon::start(tmp.path()).await.unwrap();
-    let owner = Client::connect(&daemon.paths.socket(), "mcp-input")
-        .await
-        .unwrap();
-    let manual = std::sync::Arc::new(
-        Client::connect(&daemon.paths.socket(), "player")
-            .await
-            .unwrap(),
-    );
-    owner
-        .call("device.create", json!({"name":"P","image":"35"}))
-        .await
-        .unwrap();
-    let mut events = owner.subscribe(&["input.revoke"]).await.unwrap();
-    owner
-        .call("input.acquire", json!({"device":"P","preemptible":true}))
-        .await
-        .unwrap();
-    let task = {
-        let manual = manual.clone();
-        tokio::spawn(async move {
-            manual
-                .call("input.acquire", json!({"device":"P","takeover":true}))
-                .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(2), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    drop(owner);
-    let error = tokio::time::timeout(Duration::from_secs(3), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::Busy);
-    daemon.stop().await;
-}
-
-#[tokio::test]
 async fn stale_daemon_is_detected_and_can_be_stopped() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = MikoPaths::under(tmp.path().join("j"));
-    let studio = miko_daemon::testing::fake_studio(&tmp.path().join("studio")).unwrap();
-    let daemon = miko_daemon::Daemon::builder(
-        miko_daemon::DaemonConfig {
-            paths: paths.clone(),
-            studio_sdk: Some(studio),
-            idle_timeout: None,
-            sdk_repo: None,
-        },
-        Arc::new(miko_backend::fake::FakeBackend::new()),
-    )
+    let daemon = miko_daemon::Daemon::builder(miko_daemon::DaemonConfig {
+        paths: paths.clone(),
+        idle_timeout: None,
+    })
     .version("0.0.0-old")
     .build()
     .unwrap();

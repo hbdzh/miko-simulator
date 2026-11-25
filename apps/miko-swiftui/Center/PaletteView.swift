@@ -83,7 +83,6 @@ private struct PaletteRow: View {
         case .restartDevice: return WbIcon.refresh
         case .editDevice: return WbIcon.settings
         case .deleteDevice: return WbIcon.trash
-        case .snapshots: return WbIcon.camera
         case .folderSync: return "arrow.triangle.2.circlepath"
         case .advancedTools: return WbIcon.advancedTools
         case .rootTools: return WbIcon.rootTab

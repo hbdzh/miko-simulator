@@ -179,12 +179,11 @@ impl Session {
         let mut v = self.vocab();
         v.devices = devices
             .iter()
-            .filter_map(|d| d["name"].as_str().map(String::from))
+            .filter_map(|d| d["device"].as_str().map(String::from))
             .collect();
         v.known = devices
             .iter()
-            .flat_map(|d| [d["name"].as_str(), d["id"].as_str()])
-            .flatten()
+            .filter_map(|d| d["device"].as_str())
             .map(String::from)
             .collect();
     }
@@ -358,10 +357,13 @@ impl Session {
             .rt
             .block_on(interruptible(c.call("device.list", json!({}))))?;
         let found = list.as_array().and_then(|a| {
-            a.iter()
-                .find(|d| d["name"].as_str() == Some(name) || d["id"].as_str() == Some(name))
+            a.iter().find(|d| {
+                d["device"]
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(name))
+            })
         });
-        let Some(d) = found.and_then(|d| d["name"].as_str()) else {
+        let Some(d) = found.and_then(|d| d["device"].as_str()) else {
             return Err(MikoError::not_found(format!(
                 "no device named {name:?} (`device list` shows them)"
             )));

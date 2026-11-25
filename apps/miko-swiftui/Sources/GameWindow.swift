@@ -338,7 +338,7 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         var legacy: (sidebar: Bool, onTop: Bool)?
         if let dataDirectory {
             do {
-                let store = try GameWindowStateStore(dataDirectory: dataDirectory, device: device)
+                let store = try GameWindowStateStore(dataDirectory: dataDirectory, device: device, avo: transport.avoSession != nil)
                 saved = try store.load()
                 stateStore = store
                 if saved == nil { legacy = try store.legacyPreferences() }
@@ -350,7 +350,7 @@ final class GameWindowController: NSObject, NSWindowDelegate {
             GlobalScriptShortcuts.shared.register(device: device) { [weak transport = self.transport] script in
                 transport?.scriptPlayDefault(id: script)
             }
-            if ProcessInfo.processInfo.environment["MIKO_PLAYER_FIXTURE"] == "1" {
+            if transport.avoSession == nil {
                 // The fixture has no daemon connect_info response to supply
                 // this path. Keep local mapping editing usable in its temp home.
                 transport.mapping.load(path: URL(fileURLWithPath: dataDirectory)
@@ -792,7 +792,7 @@ final class GameWindowController: NSObject, NSWindowDelegate {
             transport.mapping.cancel()
         }
         guard canClose?() ?? true else { return false }
-        if stopDeviceOnClose, let onStopRequested {
+        if stopDeviceOnClose, transport.avoSession == nil, let onStopRequested {
             onStopRequested()
             return false
         }

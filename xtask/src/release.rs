@@ -19,7 +19,7 @@ usage: cargo xtask release [--dry-run] [--scan] [--out <dir>] [--rehearsal] [--p
 
   --preflight  check whether formal release is permitted; build nothing
   --dry-run    build and package locally with ad-hoc signing; never publish
-  --scan       verify pinned runtime and Magisk; reject system images and other APKs
+  --scan       reject bundled emulator runtimes, Android system images and APKs
   --out DIR    output directory (default: <target>/release-artifacts; with
                --rehearsal: <target>/release-rehearsal)
   --rehearsal  local rehearsal of the SwiftUI release chain: implies --scan,
@@ -64,13 +64,6 @@ fn parse_args(args: &[String]) -> Result<Options> {
     Ok(opts)
 }
 
-fn check_release_policy() -> Result<()> {
-    // Keep the same gate for both preflight and the formal build.
-    bail!(
-        "bundled runtime redistribution review is incomplete; use --rehearsal for local verification only"
-    )
-}
-
 pub fn run(args: &[String]) -> Result<()> {
     let mut opts = parse_args(args)?;
     if opts.help {
@@ -78,18 +71,16 @@ pub fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     if opts.preflight {
-        return check_release_policy();
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            bail!("Miko's packaged client requires Apple Silicon macOS");
+        }
+        return Ok(());
     }
-    if !cfg!(target_os = "macos") {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         bail!("release builds the macOS app and DMG; run it on macOS (D15)");
     }
     if opts.rehearsal {
         opts.scan = true;
-    }
-    // The current runtime source kit is incomplete: keep publication builds
-    // closed until every component's corresponding source and licence is reviewed.
-    if !opts.rehearsal && !opts.dry_run {
-        check_release_policy()?;
     }
     let root = workspace_root();
     let version = workspace_version()?;
@@ -113,20 +104,7 @@ fn run_swiftui(
     version: &str,
     opts: &Options,
 ) -> Result<()> {
-    let sdk_source = std::env::var_os("MIKO_BUNDLED_SDK")
-        .map(PathBuf::from)
-        .context("MIKO_BUNDLED_SDK is required for a release")?;
-    validate_required_runtime(&sdk_source)?;
-    verify_runtime_manifest(
-        &sdk_source,
-        include_str!("../../packaging/runtime-source/runtime-sha256.txt"),
-    )?;
     let bin = target.join("release");
-    let helper = crate::helper::build(&["aarch64"])?
-        .into_iter()
-        .next()
-        .map(|(_, path)| path)
-        .context("the helper build returned nothing")?;
     crate::run(
         &cargo(),
         &[
@@ -139,7 +117,7 @@ fn run_swiftui(
             "miko-swiftui-bridge",
         ],
     )?;
-    for helper in ["miko", "miko-center-bridge", "miko-swiftui-bridge"] {
+    for helper in ["miko", "miko-center-bridge"] {
         let path = bin.join(helper);
         if !path.is_file() {
             bail!("cargo build did not produce {}", path.display());
@@ -164,12 +142,6 @@ fn run_swiftui(
     let staging = out.join("staging");
     let app = staging.join("miko simulator.app");
     assemble_swiftui_app(root, &bin, &center, &app, version)?;
-    assemble_required_runtime(&app)?;
-    assemble_magisk(root, &app)?;
-    copy(
-        &helper,
-        &app.join("Contents/Resources/helper/aarch64/miko-helper"),
-    )?;
     let identity = std::env::var(SIGNING_IDENTITY_ENV).ok();
     let signing = signing_mode(identity.as_deref(), opts.dry_run, opts.rehearsal);
     sign_swiftui(&app, &signing)?;
@@ -179,7 +151,6 @@ fn run_swiftui(
     pack_mcpb(
         root,
         &app.join("Contents/Helpers/miko"),
-        &helper,
         &mcpb_dir,
         &out.join(&mcpb_name),
         version,
@@ -216,9 +187,7 @@ fn run_swiftui(
     std::fs::write(out.join("VERSION"), format!("{version}\n"))?;
     print!("{sums}");
     if opts.scan {
-        println!(
-            "xtask: scan ok: pinned Magisk and SDK tools only; no system images or other APKs"
-        );
+        println!("xtask: scan ok: no bundled runtime, Android system image or APK");
     }
     if opts.rehearsal {
         let artifacts = artifacts_from_sums(out, &sums)?;
@@ -359,67 +328,6 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-const MAGISK_SHA256: &str = "e0d32d2123532860f97123d927b1bb86c4e08e6fd8a48bfc6b5bee0afae9ebd5";
-const MAGISK_RELATIVE: &str = "Contents/Resources/magisk/Magisk-v30.7.apk";
-const MAGISK_SOURCE_URL: &str =
-    "https://github.com/topjohnwu/Magisk/tree/e8a58776f1d7bdf852072ad0baa6eceb9a1e4aac";
-const MAGISK_SOURCE_COMMIT: &str = "e8a58776f1d7bdf852072ad0baa6eceb9a1e4aac";
-
-fn verify_magisk(path: &Path) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading Magisk APK {}", path.display()))?;
-    if hex::encode(Sha256::digest(&bytes)) != MAGISK_SHA256 {
-        bail!("Magisk APK checksum does not match the pinned official release");
-    }
-    Ok(())
-}
-
-fn verify_magisk_notice(path: &Path) -> Result<()> {
-    let notice = std::fs::read_to_string(path)
-        .with_context(|| format!("reading Magisk notice {}", path.display()))?;
-    for required in [
-        MAGISK_SOURCE_URL,
-        MAGISK_SOURCE_COMMIT,
-        "git submodule update --init --recursive",
-    ] {
-        if !notice.contains(required) {
-            bail!("Magisk notice is missing source instructions: {required}");
-        }
-    }
-    Ok(())
-}
-
-fn assemble_magisk(root: &Path, app: &Path) -> Result<()> {
-    let input = std::env::var_os("MIKO_BUNDLED_MAGISK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target/magisk-input/Magisk-v30.7.apk"));
-    verify_magisk(&input)?;
-    verify_magisk_notice(&root.join("packaging/magisk/NOTICE.txt"))?;
-    copy(&input, &app.join(MAGISK_RELATIVE))?;
-    for name in ["LICENSE-GPL-3.0", "NOTICE.txt"] {
-        copy(
-            &root.join("packaging/magisk").join(name),
-            &app.join("Contents/Resources/licenses/root-component")
-                .join(name),
-        )?;
-    }
-    Ok(())
-}
-
-fn is_bundled_magisk(path: &Path) -> bool {
-    if path.ends_with("Contents/Resources/magisk") {
-        return path.is_dir();
-    }
-    path.ends_with(MAGISK_RELATIVE) && verify_magisk(path).is_ok()
-}
-
-/// `miko simulator.app` layout for the SwiftUI device center (ADR-0003). It keeps the
-/// existing `ly.miko.Miko` bundle identity, puts the device center in
-/// `Contents/MacOS/Miko`, the three Rust helpers in `Contents/Helpers/`, and
-/// the Workbench fonts (Geist + Noto Kufi Arabic and their OFL texts) in
-/// `Contents/Resources/fonts/` for `ATSApplicationFontsPath`. The standalone
-/// player app is a development/test entry and is deliberately absent.
 fn assemble_swiftui_app(
     root: &Path,
     bin: &Path,
@@ -429,7 +337,7 @@ fn assemble_swiftui_app(
 ) -> Result<()> {
     let contents = app.join("Contents");
     copy(center, &contents.join("MacOS/Miko"))?;
-    for helper in ["miko", "miko-center-bridge", "miko-swiftui-bridge"] {
+    for helper in ["miko", "miko-center-bridge"] {
         copy(&bin.join(helper), &contents.join("Helpers").join(helper))?;
     }
     let resources = contents.join("Resources");
@@ -493,7 +401,6 @@ fn assemble_swiftui_app(
     }
     for (from, name) in [
         ("LICENSE-APACHE", "LICENSE-APACHE"),
-        ("LICENSE-MUSL", "LICENSE-MUSL"),
         ("apps/miko-swiftui/LICENSE-GPL", "LICENSE-GPL"),
         ("NOTICE", "NOTICE"),
     ] {
@@ -510,201 +417,11 @@ fn assemble_swiftui_app(
     tool("plutil", &["-lint", &path_str(&plist)?])
 }
 
-/// Fail closed if any required release input differs from the pinned runtime.
-fn verify_runtime_manifest(sdk: &Path, manifest: &str) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
-    let mut expected = BTreeMap::new();
-    for line in manifest.lines().filter(|line| !line.is_empty()) {
-        let (hash, name) = line
-            .split_once("  ")
-            .context("malformed runtime manifest")?;
-        let relative = Path::new(name);
-        if hash.len() != 64
-            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-            || relative.is_absolute()
-            || relative
-                .components()
-                .any(|part| !matches!(part, std::path::Component::Normal(_)))
-            || expected.insert(relative.to_path_buf(), hash).is_some()
-        {
-            bail!("invalid runtime manifest entry: {name}");
-        }
-    }
-    let mut stack = vec![sdk.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !kind.is_file() {
-                bail!("unsupported runtime entry: {}", path.display());
-            }
-            let relative = path.strip_prefix(sdk)?;
-            let wanted = expected
-                .remove(relative)
-                .with_context(|| format!("unexpected runtime file: {}", relative.display()))?;
-            let digest: String = Sha256::digest(std::fs::read(&path)?)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            if digest != wanted {
-                bail!("runtime checksum mismatch: {}", relative.display());
-            }
-        }
-    }
-    if let Some((missing, _)) = expected.first_key_value() {
-        bail!("runtime file missing: {}", missing.display());
-    }
-    Ok(())
-}
-
-/// The release must carry the complete, separately provisioned runtime.
-/// System images are intentionally installed into the user's writable data root.
-fn assemble_required_runtime(app: &Path) -> Result<()> {
-    let source = std::env::var_os("MIKO_BUNDLED_SDK")
-        .map(PathBuf::from)
-        .context(
-            "MIKO_BUNDLED_SDK must point to the complete validated emulator and platform-tools",
-        )?;
-    validate_required_runtime(&source)?;
-    let destination = app.join("Contents/Resources/sdk");
-    std::fs::create_dir_all(&destination)?;
-    for component in ["emulator", "platform-tools"] {
-        tool(
-            "ditto",
-            &[
-                &path_str(&source.join(component))?,
-                &path_str(&destination.join(component))?,
-            ],
-        )?;
-    }
-    remove_flatbuffers_headers(&destination)?;
-    // Miko does not use the device skin overlay APKs; system images are
-    // installed separately in the user's data directory.
-    let skins = destination.join("emulator/resources/skins");
-    if skins.is_dir() {
-        remove_skin_apks(&skins)?;
-    }
-    validate_required_runtime(&destination)?;
-    std::fs::write(
-        app.join("Contents/Resources/.miko-runtime-required"),
-        b"1\n",
-    )?;
-    let licences = app.join("Contents/Resources/licenses/runtime-core");
-    let records = workspace_root().join("packaging/runtime-source");
-    for name in [
-        "NOTICE-core.txt",
-        "NOTICE-core.csv",
-        "LICENSE-qemu.txt",
-        "COPYING-GPL-2.0",
-        "COPYING-LGPL-2.1",
-        "NOTICE-build-addendum.txt",
-        "LICENSE-FFmpeg-4.4.2.md",
-        "COPYING-FFmpeg-GPLv2",
-        "COPYING-x264-GPLv2",
-    ] {
-        copy(&records.join(name), &licences.join(name))?;
-    }
-    Ok(())
-}
-
-/// C++ development headers are not needed by the distributed runtime.
-fn remove_flatbuffers_headers(sdk: &Path) -> Result<()> {
-    let headers = sdk.join("emulator/include/flatbuffers");
-    match std::fs::symlink_metadata(&headers) {
-        Ok(metadata) if metadata.file_type().is_dir() => {
-            std::fs::remove_dir_all(&headers)
-                .with_context(|| format!("removing development headers {}", headers.display()))?;
-        }
-        Ok(_) => bail!("unexpected development header path: {}", headers.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("checking development headers"),
-    }
-    let include = sdk.join("emulator/include");
-    if std::fs::read_dir(&include)?.next().is_none() {
-        std::fs::remove_dir(include)?;
-    }
-    Ok(())
-}
-
-fn remove_skin_apks(root: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let path = entry.path();
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            remove_skin_apks(&path)?;
-        } else if ty.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
-        {
-            std::fs::remove_file(path)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_required_runtime(sdk: &Path) -> Result<()> {
-    for name in [
-        "emulator/emulator",
-        "emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless",
-        "platform-tools/adb",
-    ] {
-        let path = sdk.join(name);
-        if !path_is_executable(&path) {
-            bail!(
-                "required runtime executable missing or not executable: {}",
-                path.display()
-            );
-        }
-    }
-    for name in [
-        "emulator/lib64/libandroid-emu-shared.dylib",
-        "emulator/lib64/libgfxstream_backend.dylib",
-        "emulator/lib64/gles_angle/libEGL.dylib",
-        "emulator/lib64/vulkan/libvk_swiftshader.dylib",
-        "emulator/LICENSE",
-        "emulator/NOTICE.txt",
-        "emulator/NOTICE.csv",
-        "emulator/source.properties",
-        "emulator/.miko-runtime-37.3.10",
-        "platform-tools/NOTICE.txt",
-        "platform-tools/source.properties",
-    ] {
-        require_file(&sdk.join(name), "required runtime metadata or notices")?;
-    }
-    let revision = std::fs::read_to_string(sdk.join("emulator/source.properties"))?;
-    if !revision
-        .lines()
-        .any(|line| line.trim() == "Pkg.Revision=37.3.10")
-    {
-        bail!("bundled runtime must be the validated emulator 37.3.10");
-    }
-    Ok(())
-}
-
-/// An MCPB bundle (a zip: `manifest.json`, `server/miko`, icon, licences)
-/// for Claude Desktop and the MCP registries.
-fn pack_mcpb(
-    root: &Path,
-    miko: &Path,
-    helper: &Path,
-    dir: &Path,
-    mcpb: &Path,
-    version: &str,
-) -> Result<()> {
+fn pack_mcpb(root: &Path, miko: &Path, dir: &Path, mcpb: &Path, version: &str) -> Result<()> {
     copy(miko, &dir.join("server/miko"))?;
-    copy(helper, &dir.join("server/helper/aarch64/miko-helper"))?;
     for (from, name) in [
         ("assets/brand/app-icon-512.png", "icon.png"),
         ("LICENSE-APACHE", "LICENSE-APACHE"),
-        ("LICENSE-MUSL", "LICENSE-MUSL"),
         ("NOTICE", "NOTICE"),
     ] {
         copy(&root.join(from), &dir.join(name))?;
@@ -773,7 +490,7 @@ fn sign_swiftui(app: &Path, signing: &Signing) -> Result<()> {
     match signing {
         Signing::DeveloperId => bail!(
             "SwiftUI Developer ID signing is not wired yet: packaging/macos/sign.sh signs \
-             `Contents/Helpers/miko`, `Contents/MacOS/Miko` and the bundle, not the two bridge \
+             `Contents/Helpers/miko`, `Contents/MacOS/Miko` and the bundle, not the center bridge \
              helpers. Extend sign.sh (and then notarization) before signing a `cargo xtask release` \
              release with {SIGNING_IDENTITY_ENV}; the rehearsal uses ad-hoc signing and says so"
         ),
@@ -783,7 +500,6 @@ fn sign_swiftui(app: &Path, signing: &Signing) -> Result<()> {
             let nested = vec![
                 contents.join("Helpers/miko"),
                 contents.join("Helpers/miko-center-bridge"),
-                contents.join("Helpers/miko-swiftui-bridge"),
                 contents.join("MacOS/Miko"),
             ];
             for path in &nested {
@@ -1052,7 +768,6 @@ fn check_swiftui_bundle(app: &Path, version: &str, evidence: &mut Evidence) -> R
         ("MacOS/Miko", "SwiftUI device center"),
         ("Helpers/miko", "CLI, daemon and MCP server"),
         ("Helpers/miko-center-bridge", "center bridge"),
-        ("Helpers/miko-swiftui-bridge", "player bridge"),
     ] {
         let path = contents.join(relative);
         if !path_is_executable(&path) {
@@ -1087,46 +802,16 @@ fn check_swiftui_bundle(app: &Path, version: &str, evidence: &mut Evidence) -> R
         bail!("unexpected PkgInfo content: {:?}", pkginfo.trim());
     }
     let resources = contents.join("Resources");
-    validate_required_runtime(&resources.join("sdk"))?;
-    if resources.join("sdk/emulator/include/flatbuffers").exists() {
-        bail!("development headers must not be included in the application");
-    }
-    verify_magisk(&app.join(MAGISK_RELATIVE))?;
-    verify_magisk_notice(&resources.join("licenses/root-component/NOTICE.txt"))?;
-    for name in ["LICENSE-GPL-3.0", "NOTICE.txt"] {
-        require_file(
-            &resources.join("licenses/root-component").join(name),
-            "Magisk license",
-        )?;
-    }
-    evidence.line(
-        "Bundle structure (mounted DMG)",
-        "- PASS verified official Magisk APK and licence are bundled; source instructions are included",
-    );
-    require_file(
-        &resources.join(".miko-runtime-required"),
-        "the required runtime marker",
-    )?;
-    for name in [
-        "NOTICE-core.txt",
-        "NOTICE-core.csv",
-        "LICENSE-qemu.txt",
-        "COPYING-GPL-2.0",
-        "COPYING-LGPL-2.1",
-        "NOTICE-build-addendum.txt",
-        "LICENSE-FFmpeg-4.4.2.md",
-        "COPYING-FFmpeg-GPLv2",
-        "COPYING-x264-GPLv2",
+    for relative in [
+        "Resources/sdk",
+        "Resources/runtime",
+        "Resources/helper",
+        "Helpers/miko-swiftui-bridge",
     ] {
-        require_file(
-            &resources.join("licenses/runtime-core").join(name),
-            "the runtime core licence",
-        )?;
+        if contents.join(relative).exists() {
+            bail!("unexpected retired runtime component in the bundle: {relative}");
+        }
     }
-    evidence.line(
-        "Bundle structure (mounted DMG)",
-        "- PASS complete required emulator 37.3.10 and platform-tools are bundled",
-    );
     let icon = resources.join("Miko.icns");
     require_file(&icon, "the app icon")?;
     let icon_bytes = std::fs::read(&icon)?;
@@ -1213,7 +898,7 @@ fn check_swiftui_bundle(app: &Path, version: &str, evidence: &mut Evidence) -> R
         ("CFBundleIconFile", "Miko"),
         ("CFBundleShortVersionString", version),
         ("CFBundleVersion", version),
-        ("LSMinimumSystemVersion", "13.0"),
+        ("LSMinimumSystemVersion", "15.0"),
         ("ATSApplicationFontsPath", "fonts"),
     ];
     for (key, want) in expected {
@@ -1242,7 +927,7 @@ fn check_swiftui_bundle(app: &Path, version: &str, evidence: &mut Evidence) -> R
     evidence.line(
         "Bundle structure (mounted DMG)",
         format!(
-            "- PASS `Info.plist`: `ly.miko.Miko` {version}, LSMinimumSystemVersion 13.0, \
+            "- PASS `Info.plist`: `ly.miko.Miko` {version}, LSMinimumSystemVersion 15.0, \
              NSHighResolutionCapable, ATSApplicationFontsPath=fonts, CFBundleIconFile=Miko, \
              en + zh-Hans localisations"
         ),
@@ -1261,12 +946,7 @@ fn check_swiftui_signature(app: &Path, evidence: &mut Evidence) -> Result<()> {
             verify.output
         );
     }
-    for relative in [
-        "Helpers/miko",
-        "Helpers/miko-center-bridge",
-        "Helpers/miko-swiftui-bridge",
-        "MacOS/Miko",
-    ] {
+    for relative in ["Helpers/miko", "Helpers/miko-center-bridge", "MacOS/Miko"] {
         let path = app.join("Contents").join(relative);
         let check = capture("codesign", &["--verify", "--strict", &path_str(&path)?])?;
         if !check.success {
@@ -1285,7 +965,7 @@ fn check_swiftui_signature(app: &Path, evidence: &mut Evidence) -> Result<()> {
     }
     evidence.line(
         "Signature (inside-out)",
-        "- PASS order: `Helpers/miko`, `miko-center-bridge`, `miko-swiftui-bridge`, \
+        "- PASS order: `Helpers/miko`, `miko-center-bridge`, \
          `MacOS/Miko`, then `miko simulator.app`; no `--deep` in the signing step",
     );
     evidence.line(
@@ -1457,12 +1137,15 @@ fn rehearse_install_inner(
         ),
     );
 
-    let ps = capture("ps", &["-axo", "pid=,command="])?;
+    let ps = capture("ps", &["-ww", "-axo", "pid=,command="])?;
     let helpers = install_app.join("Contents/Helpers");
     let bridge_marker = format!("{}/miko-center-bridge", helpers.display());
     let daemon_marker = format!("{}/miko daemon", helpers.display());
     if !ps.output.lines().any(|line| line.contains(&bridge_marker)) {
-        bail!("the center bridge is not running from Contents/Helpers");
+        bail!(
+            "the center bridge is not running from Contents/Helpers; log:\n{}",
+            log_tail(&log_path)
+        );
     }
     if !ps.output.lines().any(|line| line.contains(&daemon_marker)) {
         bail!("the daemon was not auto-started from Contents/Helpers/miko");
@@ -1516,32 +1199,22 @@ fn rehearse_install_inner(
         ),
     );
 
-    let sdk_status = capture_env(
+    let listed = capture_env(
         &path_str(&cli)?,
-        &["--json", "sdk", "status"],
+        &["--json", "device", "list"],
         &[("MIKO_HOME", &home)],
         &["MIKO_DAEMON_BIN"],
     )?;
-    let sdk_json: Value =
-        serde_json::from_str(&sdk_status.stdout).context("sdk status is not JSON")?;
-    let sdk_result = sdk_json.get("result").context("sdk status has no result")?;
-    let expected_sdk = install_app.join("Contents/Resources/sdk");
-    if !sdk_status.success
-        || sdk_result.get("tools_sdk").and_then(Value::as_str)
-            != Some(path_str(&expected_sdk)?.as_str())
-        || sdk_result
-            .get("runtime_needs_install")
-            .and_then(Value::as_bool)
-            != Some(false)
-    {
+    let value: Value = serde_json::from_str(&listed.stdout).context("device list is not JSON")?;
+    if !listed.success || value.get("result") != Some(&Value::Array(vec![])) {
         bail!(
-            "bundled runtime was not selected by the isolated daemon: {}",
-            sdk_status.output
+            "the isolated device registry is not empty: {}",
+            listed.output
         );
     }
     evidence.line(
         "Isolated launch (rehearsal)",
-        "- PASS sdk.status selects the app's bundled runtime without installing tools",
+        "- PASS the bundled CLI and daemon opened an empty Avo device registry",
     );
 
     launched.stop();
@@ -1672,21 +1345,13 @@ fn uninstall_rehearsal(
 
 fn add_unverified(evidence: &mut Evidence) {
     evidence.unverified(
-        "- **Developer ID signing, notarization and stapling: NOT VERIFIED.** No signing \
-         credentials are present in this environment, so the rehearsal uses an ad-hoc \
-         hardened-runtime signature and Gatekeeper rejects it as expected. `cargo xtask release` \
-         deliberately refuses the Developer ID path until `packaging/macos/sign.sh` also signs \
-         `Contents/Helpers/miko-center-bridge` and `miko-swiftui-bridge` and the DMG branch runs \
-         `notarytool`; until then sign.sh + notarization stay M5b work (D32: whether to ship an \
-         unnotarized build is the maintainer's decision, never assumed here).",
+        "- Developer ID signing, notarization and stapling. The rehearsal uses an ad-hoc signature.",
     );
     evidence.unverified(
-        "- **Upgrade/downgrade between installs: NOT VERIFIED.** It needs a previous signed Miko \
-         installer; this rehearsal installs, launches and uninstalls one fresh build only.",
+        "- Upgrade and downgrade. The rehearsal installs one build into an empty data directory.",
     );
     evidence.unverified(
-        "- **Real-device acceptance: NOT RE-RUN here.** M4 covers the 11/11 isolated real-device \
-         acceptance and the performance measurements; this rehearsal checks the package only.",
+        "- Android VM startup and input. Run the Avo end-to-end check separately with a local runtime and image.",
     );
 }
 
@@ -1830,7 +1495,7 @@ fn write_rehearsal_report(
     evidence: &Evidence,
 ) -> Result<()> {
     let mut md = String::new();
-    md.push_str("# Miko M5 release rehearsal\n\n");
+    md.push_str("# Miko Avo release rehearsal\n\n");
     md.push_str(
         "Local rehearsal of the SwiftUI production release chain. It builds, assembles, signs \
          (ad-hoc, because no Developer ID credentials are present), packs, mounts and checks the \
@@ -1871,35 +1536,10 @@ fn write_rehearsal_report(
         md.push('\n');
     }
     md.push('\n');
-    md.push_str("## Re-run\n\n```bash\n");
+    md.push_str("## Re-run\n\n```bash\ncargo xtask release --rehearsal\n```\n\n");
     md.push_str(
-        "PATH=\"$PWD/target/tools/bin:$PATH\" PROTOC=\"$PWD/target/tools/protoc/bin/protoc\" \\\n  \
-         cargo xtask release --rehearsal\n",
-    );
-    md.push_str("```\n\n");
-    md.push_str(
-        "The rehearsal needs macOS on Apple Silicon, Xcode `swiftc`, the workspace Rust toolchain, \
-         `protoc` for `miko-proto` (the command above points at the workspace copy) and the system \
-         `codesign`/`hdiutil`/`plutil`/`ditto`/`shasum` tools. Expect a few minutes for the release \
-         Rust helpers plus the optimised SwiftUI center.\n\n",
-    );
-    md.push_str("## Release notes\n\n");
-    md.push_str(
-        "- **GUI:** SwiftUI/AppKit is the only GUI; no toolkit selection or legacy bundle.\n",
-    );
-    md.push_str(
-        "- **Production home:** a plain Finder launch uses the standard Miko data directory. \
-         Rehearsal launches set an isolated `MIKO_HOME`; no separate test-package policy remains.\n",
-    );
-    md.push_str(
-        "- **Signing:** extend `packaging/macos/sign.sh` to sign and verify \
-         `Contents/Helpers/miko-center-bridge` and `miko-swiftui-bridge` before the first \
-         Developer ID SwiftUI release, then reuse its DMG notarization/staple branch. Until then \
-         `cargo xtask release` refuses Developer ID signing rather than shipping an unverified bundle.\n",
-    );
-    md.push_str(
-        "- **MCP bundle:** unchanged; it ships the same `Helpers/miko` and stays part of the \
-         SwiftUI release artifacts so the CLI/MCP distribution does not regress at the switch.\n",
+        "The rehearsal requires Apple Silicon, macOS 15 or later, Xcode and the workspace Rust toolchain. \
+         Running Android devices also requires a local Avo.app, platform-tools and a Cuttlefish arm64 image.\n",
     );
     std::fs::write(out.join("report.md"), md)
         .with_context(|| format!("writing {}", out.join("report.md").display()))?;
@@ -1953,11 +1593,6 @@ struct Finding {
 
 /// Walks `root` without following symlinks and classifies every file.
 fn scan_tree(root: &Path) -> Result<Vec<Finding>> {
-    let expected = crate::helper::output(&target_dir(&workspace_root()), "aarch64");
-    scan_tree_with_helper(root, &expected)
-}
-
-fn scan_tree_with_helper(root: &Path, expected: &Path) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1966,91 +1601,30 @@ fn scan_tree_with_helper(root: &Path, expected: &Path) -> Result<Vec<Finding>> {
         {
             let entry = entry?;
             let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path)?;
+            let kind = entry.file_type()?;
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            if meta.is_dir() {
-                if is_bundled_magisk(&path) {
-                    stack.push(path);
-                    continue;
-                }
-                if let Some(reason) =
-                    classify_name(&name).filter(|reason| !is_runtime_name(&path, reason))
-                {
+            let reason = classify_name(&name);
+            if kind.is_dir() {
+                if let Some(reason) = reason {
                     findings.push(Finding {
                         path: path.clone(),
                         reason,
                     });
                 }
                 stack.push(path);
-            } else if meta.is_file() {
-                if is_bundled_magisk(&path) {
-                    continue;
-                }
-                let reason = classify_name(&name)
-                    .filter(|reason| !is_runtime_name(&path, reason))
-                    .or_else(|| {
-                        read_head(&path)
+            } else if kind.is_file()
+                && let Some(reason) = reason.or_else(|| {
+                    read_head(&path)
                         .ok()
                         .and_then(|head| classify_content(&head))
-                        .filter(|reason| {
-                            *reason
-                                != "ELF binary (Android/Linux code has no place in the macOS app)"
-                                || !is_own_helper(&path, expected)
-                        })
-                    });
-                if let Some(reason) = reason {
-                    findings.push(Finding { path, reason });
-                }
+                })
+            {
+                findings.push(Finding { path, reason });
             }
         }
     }
     findings.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(findings)
-}
-
-fn is_own_helper(path: &Path, expected: &Path) -> bool {
-    use sha2::{Digest, Sha256};
-    let allowed = path.ends_with("Contents/Resources/helper/aarch64/miko-helper")
-        || path.ends_with("server/helper/aarch64/miko-helper");
-    allowed
-        && std::fs::read(path)
-            .ok()
-            .zip(std::fs::read(expected).ok())
-            .is_some_and(|(actual, expected)| Sha256::digest(actual) == Sha256::digest(expected))
-}
-
-// Permit SDK tool names only within the app's explicitly bundled runtime.
-// Images and unapproved content checks remain enforced everywhere.
-fn is_runtime_name(path: &Path, reason: &str) -> bool {
-    use sha2::{Digest, Sha256};
-    if reason != "Android SDK / emulator binary (downloaded on the user's machine, never bundled)"
-        && reason != "Android SDK package metadata"
-    {
-        return false;
-    }
-    let Some(root) = path
-        .ancestors()
-        .find(|p| p.ends_with("Contents/Resources/sdk"))
-    else {
-        return false;
-    };
-    let Ok(relative) = path.strip_prefix(root) else {
-        return false;
-    };
-    if !relative.starts_with("emulator") && !relative.starts_with("platform-tools") {
-        return false;
-    }
-    let Some(source) = std::env::var_os("MIKO_BUNDLED_SDK") else {
-        return false;
-    };
-    let expected = PathBuf::from(source).join(relative);
-    if path.is_dir() {
-        return expected.is_dir();
-    }
-    match (std::fs::read(path), std::fs::read(expected)) {
-        (Ok(actual), Ok(reference)) => Sha256::digest(actual) == Sha256::digest(reference),
-        _ => false,
-    }
 }
 
 /// Enough of a file to see its magic numbers and an APK's first entries.
@@ -2145,26 +1719,6 @@ fn has_supported_cli_envelope(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn pinned_runtime_manifest_rejects_tampering_extras_and_missing_files() {
-        let root =
-            std::env::temp_dir().join(format!("miko-runtime-manifest-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("emulator")).unwrap();
-        let file = root.join("emulator/core");
-        let manifest =
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  emulator/core\n";
-        std::fs::write(&file, b"hello").unwrap();
-        assert!(super::verify_runtime_manifest(&root, manifest).is_ok());
-        std::fs::write(&file, b"changed").unwrap();
-        assert!(super::verify_runtime_manifest(&root, manifest).is_err());
-        std::fs::write(&file, b"hello").unwrap();
-        std::fs::write(root.join("extra"), b"x").unwrap();
-        assert!(super::verify_runtime_manifest(&root, manifest).is_err());
-        std::fs::remove_file(root.join("extra")).unwrap();
-        std::fs::remove_file(&file).unwrap();
-        assert!(super::verify_runtime_manifest(&root, manifest).is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
     #[test]
     fn mount_falls_back_to_read_only_diskutil_when_hdiutil_fails() {
         let mut calls = Vec::new();
@@ -2272,7 +1826,6 @@ mod tests {
         );
         assert!(parse_args(&args(&["--preflight"])).unwrap().preflight);
         assert!(parse_args(&args(&["--preflight", "--dry-run"])).is_err());
-        assert!(check_release_policy().is_err());
         assert!(parse_args(&args(&["--out"])).is_err());
         assert!(parse_args(&args(&["--sign"])).is_err());
         assert!(parse_args(&args(&["-h"])).unwrap().help);
@@ -2328,55 +1881,6 @@ mod tests {
             output_dir(root, target, &rehearsal_out),
             PathBuf::from("/tmp/out")
         );
-    }
-
-    #[test]
-    fn runtime_packaging_removes_only_flatbuffers_headers() {
-        let temp = tempfile::tempdir().unwrap();
-        let sdk = temp.path();
-        let include = sdk.join("emulator/include");
-        std::fs::create_dir_all(include.join("flatbuffers/pch")).unwrap();
-        std::fs::write(include.join("flatbuffers/pch/pch.h"), b"header").unwrap();
-        std::fs::write(include.join("keep.txt"), b"keep").unwrap();
-        remove_flatbuffers_headers(sdk).unwrap();
-        assert!(!include.join("flatbuffers").exists());
-        assert_eq!(std::fs::read(include.join("keep.txt")).unwrap(), b"keep");
-        remove_flatbuffers_headers(sdk).unwrap();
-        std::fs::remove_file(include.join("keep.txt")).unwrap();
-        std::fs::create_dir(include.join("flatbuffers")).unwrap();
-        remove_flatbuffers_headers(sdk).unwrap();
-        assert!(!include.exists());
-    }
-
-    #[test]
-    fn magisk_notice_requires_pinned_source_and_submodule_instructions() {
-        let directory = tempfile::tempdir().unwrap();
-        let notice = directory.path().join("NOTICE.txt");
-        std::fs::write(&notice, include_str!("../../packaging/magisk/NOTICE.txt")).unwrap();
-        assert!(verify_magisk_notice(&notice).is_ok());
-        assert!(include_str!("../../README.md").contains(MAGISK_SOURCE_URL));
-        assert!(include_str!("../../.github/workflows/release.yml").contains(MAGISK_SOURCE_URL));
-        std::fs::write(&notice, MAGISK_SOURCE_URL).unwrap();
-        assert!(verify_magisk_notice(&notice).is_err());
-        std::fs::write(
-            &notice,
-            format!("{MAGISK_SOURCE_URL}\n{MAGISK_SOURCE_COMMIT}"),
-        )
-        .unwrap();
-        assert!(verify_magisk_notice(&notice).is_err());
-    }
-
-    #[test]
-    fn magisk_allowlist_rejects_wrong_content_and_wrong_location() {
-        let dir = std::env::temp_dir().join(format!("miko-magisk-scan-{}", std::process::id()));
-        let path = dir.join(MAGISK_RELATIVE);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"not the official apk").unwrap();
-        assert!(!is_bundled_magisk(&path));
-        assert!(is_bundled_magisk(path.parent().unwrap()));
-        assert!(!is_bundled_magisk(&dir.join("magisk.apk")));
-        assert!(include_str!("../../assets/magisk-pins.toml").contains(MAGISK_SHA256));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2457,30 +1961,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_allows_only_the_exact_built_helper_at_its_release_path() {
-        let tmp = std::env::temp_dir().join(format!("miko-helper-scan-{}", std::process::id()));
-        let app = tmp.join("miko simulator.app/Contents/Resources/helper/aarch64");
-        std::fs::create_dir_all(&app).unwrap();
-        let expected = tmp.join("expected-helper");
-        std::fs::write(&expected, b"\x7fELF-good").unwrap();
-        let shipped = app.join("miko-helper");
-        std::fs::copy(&expected, &shipped).unwrap();
-        assert!(
-            scan_tree_with_helper(&tmp.join("miko simulator.app"), &expected)
-                .unwrap()
-                .is_empty()
-        );
-        std::fs::write(&shipped, b"\x7fELF-other").unwrap();
-        assert_eq!(
-            scan_tree_with_helper(&tmp.join("miko simulator.app"), &expected)
-                .unwrap()
-                .len(),
-            1
-        );
-        std::fs::remove_dir_all(tmp).unwrap();
-    }
-
-    #[test]
     fn templates_get_the_version() {
         let p = render_version("<string>@VERSION@</string>", "0.1.0", "t").unwrap();
         assert_eq!(p, "<string>0.1.0</string>");
@@ -2556,12 +2036,7 @@ mod tests {
         ));
         let bin = temp.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for helper in [
-            "miko",
-            "miko-center-bridge",
-            "miko-swiftui-bridge",
-            "center",
-        ] {
+        for helper in ["miko", "miko-center-bridge", "center"] {
             std::fs::write(bin.join(helper), b"test executable").unwrap();
         }
         let app = temp.join("miko simulator.app");

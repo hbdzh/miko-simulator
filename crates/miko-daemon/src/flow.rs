@@ -3,7 +3,7 @@ use crate::flow_device::FlowDevice;
 use async_trait::async_trait;
 use miko_automation::{Flow, FlowAction, FlowHost, Locator, Point, run_flow};
 use miko_core::{
-    Cancel, ConnectInfo, ErrorCode, MikoError, MikoResult,
+    Cancel, ErrorCode, MikoError, MikoResult,
     provider::{CallCtx, CommandProvider, CommandSpec, parse_params},
 };
 use schemars::JsonSchema;
@@ -16,10 +16,6 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
-
-#[cfg(all(test, feature = "emulator"))]
-#[path = "flow_reconnect_emulator_test.rs"]
-mod flow_reconnect_emulator_test;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -61,15 +57,15 @@ struct Session {
 #[derive(Default)]
 pub struct FlowProvider {
     sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
+    avo: Arc<crate::avo::AvoProvider>,
 }
 
 struct Host<'a> {
-    device: FlowDevice,
+    device: FlowDevice<'a>,
     session: Arc<Session>,
     ctx: &'a CallCtx,
     screenshots: bool,
     dir: PathBuf,
-    connection: ConnectInfo,
 }
 
 fn connection_lost(error: &MikoError) -> bool {
@@ -81,39 +77,6 @@ fn connection_lost(error: &MikoError) -> bool {
         == Some(true)
     {
         return false;
-    }
-    if matches!(
-        error
-            .data
-            .as_ref()
-            .and_then(|d| d.get("grpc_code"))
-            .and_then(Value::as_str),
-        Some("Unavailable" | "DeadlineExceeded")
-    ) {
-        return true;
-    }
-    // Tonic can surface a broken HTTP/2 connection as Unknown/Internal with
-    // the specific message "transport error", rather than Unavailable.
-    if matches!(
-        error
-            .data
-            .as_ref()
-            .and_then(|d| d.get("grpc_code"))
-            .and_then(Value::as_str),
-        Some("Unknown" | "Internal")
-    ) && error.message.ends_with(": transport error")
-    {
-        return true;
-    }
-    if error
-        .data
-        .as_ref()
-        .and_then(|d| d.get("grpc_code"))
-        .and_then(Value::as_str)
-        == Some("Cancelled")
-        && error.message.ends_with(": operation was canceled")
-    {
-        return true;
     }
     if matches!(error.code, ErrorCode::NotFound | ErrorCode::Busy)
         && error.data.as_ref().and_then(|d| d.get("serial")).is_some()
@@ -147,14 +110,10 @@ impl Host<'_> {
             tokio::time::sleep(Duration::from_millis(500)).await;
             self.ctx.cancel.check()?;
             cancel.check()?;
-            let info = self.ctx.daemon.connect_info(self.connection.device).await?;
-            if info != self.connection {
-                return Err(MikoError::unexpected(
-                    "device connection changed; restart the workflow",
-                ));
-            }
-            if self.device.reconnect(&info).await.is_ok() {
-                return Ok(());
+            match self.device.reconnect().await {
+                Err(error) if error.code == ErrorCode::NotFound => return Err(error),
+                Ok(()) => return Ok(()),
+                Err(_) => continue,
             }
         }
         Err(original.clone())
@@ -324,6 +283,17 @@ pub(crate) async fn log_start_failure(
 }
 
 impl FlowProvider {
+    pub(crate) fn with_avo(avo: Arc<crate::avo::AvoProvider>) -> Self {
+        Self {
+            avo,
+            sessions: Mutex::default(),
+        }
+    }
+
+    async fn target(&self, name: &str) -> MikoResult<Uuid> {
+        self.avo.running_target(name).await.map(|(boot, _)| boot)
+    }
+
     async fn run(&self, ctx: &CallCtx, params: Value) -> MikoResult<Value> {
         let started = std::time::Instant::now();
         let name = params
@@ -370,11 +340,13 @@ impl FlowProvider {
         })?;
         let p: RunParams = parse_params(params).map_err(safe_error)?;
         p.flow.validate().map_err(safe_error)?;
-        let dev = ctx.daemon.device(&p.device).await.map_err(safe_error)?;
-        let info = ctx.daemon.connect_info(dev.id).await.map_err(safe_error)?;
-        let device = FlowDevice::new(info.clone(), ctx.daemon.paths().data.clone())
+        let data = ctx.daemon.paths().data.clone();
+        let (id, _) = self
+            .avo
+            .running_target(&p.device)
             .await
             .map_err(safe_error)?;
+        let device = FlowDevice::new(&self.avo, id, Uuid::new_v4(), data);
         let session = Arc::new(Session {
             state: Mutex::new(SessionState {
                 paused: p.start_paused,
@@ -384,10 +356,10 @@ impl FlowProvider {
         });
         {
             let mut sessions = crate::state::lock(&self.sessions);
-            if sessions.contains_key(&dev.id) {
+            if sessions.contains_key(&id) {
                 return Err(safe_error(MikoError::busy("workflow already running")));
             }
-            sessions.insert(dev.id, session.clone());
+            sessions.insert(id, session.clone());
         }
         let mut host = Host {
             device,
@@ -395,12 +367,11 @@ impl FlowProvider {
             ctx,
             screenshots: p.screenshots,
             dir: dir.to_path_buf(),
-            connection: info,
         };
         *execution_started = true;
         let result = run_flow(&p.flow, &mut host, &ctx.cancel).await;
         let release = host.device.release().await;
-        crate::state::lock(&self.sessions).remove(&dev.id);
+        crate::state::lock(&self.sessions).remove(&id);
         let mut report = match result {
             Ok(report) => report,
             Err(error) => {
@@ -469,9 +440,9 @@ impl CommandProvider for FlowProvider {
                     let p: StatusParams = parse_params(params)?;
                     (p.device, None)
                 };
-                let dev = ctx.daemon.device(&device).await?;
+                let device = self.target(&device).await?;
                 let session = crate::state::lock(&self.sessions)
-                    .get(&dev.id)
+                    .get(&device)
                     .cloned()
                     .ok_or_else(|| MikoError::not_found("no running workflow"))?;
                 let mut state = crate::state::lock(&session.state);
@@ -497,7 +468,7 @@ impl CommandProvider for FlowProvider {
                         }
                     }
                 }
-                Ok(json!({"device":dev.id,"paused":state.paused,"node":state.current}))
+                Ok(json!({"device":device,"paused":state.paused,"node":state.current}))
             }
             _ => Err(MikoError::usage("unknown workflow command")),
         }
@@ -518,7 +489,7 @@ mod tests {
         async fn capture(&mut self) -> MikoResult<Vec<u8>> {
             self.attempts += 1;
             if self.attempts == 1 {
-                Err(MikoError::sdk("disconnected").with_data(json!({"grpc_code":"Unavailable"})))
+                Err(MikoError::sdk("adb: device offline"))
             } else {
                 Ok(vec![1, 2, 3])
             }
@@ -549,21 +520,10 @@ mod tests {
 
     #[test]
     fn reconnect_only_for_transient_and_safe_failures() {
-        let transport = MikoError::sdk("flow screenshot: transport error")
-            .with_data(json!({"grpc_code":"Unknown"}));
-        assert!(connection_lost(&transport));
-        let other = MikoError::sdk("flow screenshot: invalid response")
-            .with_data(json!({"grpc_code":"Unknown"}));
-        assert!(!connection_lost(&other));
-        let cancelled_transport = MikoError::sdk("flow screenshot: operation was canceled")
-            .with_data(json!({"grpc_code":"Cancelled"}));
-        assert!(connection_lost(&cancelled_transport));
         let offline = MikoError::sdk("adb: device offline");
         assert!(connection_lost(&offline));
-        let grpc = MikoError::sdk("unavailable").with_data(json!({"grpc_code":"Unavailable"}));
-        assert!(connection_lost(&grpc));
-        let missing = MikoError::not_found("device 'emulator-5554' not found")
-            .with_data(json!({"serial":"emulator-5554"}));
+        let missing = MikoError::not_found("device '127.0.0.1:5555' not found")
+            .with_data(json!({"serial":"127.0.0.1:5555"}));
         assert!(connection_lost(&missing));
         let uncertain = MikoError::sdk("device offline").with_data(json!({"flow_fatal":true}));
         assert!(!connection_lost(&uncertain));

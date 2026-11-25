@@ -4,21 +4,19 @@ version.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
 publish = false
+autobins = false
+
+[[bin]]
+name = "miko-center-bridge"
+path = "src/bin/miko-center-bridge.rs"
 
 [dependencies]
 anyhow.workspace = true
-miko-automation.workspace = true
-miko-adb.workspace = true
-miko-widgets.workspace = true
 miko-client.workspace = true
 miko-core.workspace = true
-miko-proto.workspace = true
-miko-sdk.workspace = true
-miko-sync.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-tonic.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

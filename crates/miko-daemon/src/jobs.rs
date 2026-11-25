@@ -176,6 +176,14 @@ impl JobManager {
         })
     }
 
+    pub(crate) fn cancel_all(&self) {
+        for (_, entry) in lock(&self.entries).iter() {
+            if !entry.job.borrow().state.is_terminal() {
+                entry.cancel.cancel();
+            }
+        }
+    }
+
     /// Waits until the job ends, or `timeout` passes (then returns it as is).
     pub async fn wait(&self, id: Uuid, timeout: Option<Duration>) -> MikoResult<Job> {
         let mut rx = self.with(id, |e| e.job.subscribe())?;

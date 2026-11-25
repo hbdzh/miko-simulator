@@ -177,17 +177,16 @@ pub fn walk(root: &Command, words: &[String]) -> Walk {
     w
 }
 
-/// Positional ids that name a device (`device` everywhere, `names` in
-/// `device start|stop|hibernate|delete`).
+/// A positional argument that selects one device.
 pub fn is_device_arg(arg: &Arg) -> bool {
-    matches!(arg.get_id().as_str(), "device" | "names")
+    arg.get_id() == "device"
 }
 
 /// Puts `device` in as the device of a command that takes one first and
 /// wasn't given one. A command was given one when its first positional word
 /// is a known device name or id (`known`) or `device` itself; otherwise that
-/// word is the command's next argument (`snapshot save before-login`,
-/// `proxy set 8080`). Lines that pass `--all` or ask for help are left alone.
+/// word is the command's next argument, as in `install game.apk`.
+/// Lines that ask for help are left alone.
 pub fn fill_device(
     root: &Command,
     words: Vec<String>,
@@ -197,7 +196,7 @@ pub fn fill_device(
     let w = walk(root, &words);
     if w.leaf.has_subcommands()
         || !w.leaf.get_positionals().next().is_some_and(is_device_arg)
-        || w.seen.iter().any(|s| s == "all" || s == "help")
+        || w.seen.iter().any(|s| s == "help")
     {
         return words;
     }
@@ -276,12 +275,19 @@ mod tests {
         let root = tree();
         let x = walk(
             &root,
-            &w(&["--json", "device", "start", "--timeout", "30", "Phone"]),
+            &w(&[
+                "--json",
+                "device",
+                "create",
+                "--image-dir",
+                "/tmp/image",
+                "Phone",
+            ]),
         );
-        assert_eq!(x.leaf.get_name(), "start");
+        assert_eq!(x.leaf.get_name(), "create");
         assert_eq!(x.path_end, 3);
         assert_eq!(x.positionals, vec![5]);
-        assert_eq!(x.seen, w(&["json", "timeout"]));
+        assert_eq!(x.seen, w(&["json", "image_dir"]));
         let x = walk(&root, &w(&["logcat", "P", "-n"]));
         assert_eq!(
             x.pending.map(|a| a.get_id().to_string()),
@@ -306,20 +312,12 @@ mod tests {
             w(&["device", "start", "Phone"])
         );
         assert_eq!(
-            fill(&["device", "start", "--timeout", "300"], &known),
-            w(&["device", "start", "Phone", "--timeout", "300"])
+            fill(&["device", "start", "--quiet"], &known),
+            w(&["device", "start", "Phone", "--quiet"])
         );
         assert_eq!(
-            fill(&["proxy", "set", "8080"], &known),
-            w(&["proxy", "set", "Phone", "8080"])
-        );
-        assert_eq!(
-            fill(&["proxy", "show"], &known),
-            w(&["proxy", "show", "Phone"])
-        );
-        assert_eq!(
-            fill(&["snapshot", "save", "before-login"], &known),
-            w(&["snapshot", "save", "Phone", "before-login"])
+            fill(&["device", "connect-info"], &known),
+            w(&["device", "connect-info", "Phone"])
         );
         assert_eq!(
             fill(&["logcat", "-n", "20"], &known),
@@ -333,36 +331,30 @@ mod tests {
             fill(&["push", "a.txt", "/sdcard/a.txt"], &known),
             w(&["push", "Phone", "a.txt", "/sdcard/a.txt"])
         );
-        assert_eq!(
-            fill(&["device", "clone", "Copy"], &known),
-            w(&["device", "clone", "Phone", "Copy"])
-        );
         // An explicit device (by name or id) wins.
         for line in [
-            &["proxy", "set", "Tablet", "8080"][..],
-            &["device", "start", "Tablet", "Phone"],
-            &["snapshot", "save", "Phone", "s1"],
+            &["install", "Tablet", "app.apk"][..],
+            &["device", "start", "Tablet"],
+            &["device", "stop", "Phone"],
             &["device", "details", "0b6f…id"],
         ] {
             assert_eq!(fill(line, &known), w(line), "{line:?}");
         }
-        // Commands that don't take a device, `--all`, help and incomplete lines.
+        // Commands that don't take a device, help and incomplete lines.
         for line in [
             &["device", "list"][..],
-            &["device", "create", "New", "--image", "35"],
-            &["device", "stop", "--all"],
-            &["image", "list"],
-            &["proxy", "set", "--help"],
-            &["proxy"],
-            &["pool", "release", "lease-1"],
+            &["device", "create", "New", "--image-dir", "/tmp/image"],
+            &["device", "stop", "--help"],
+            &["device"],
+            &["input-sync", "status"],
             &["call", "device.list"],
         ] {
             assert_eq!(fill(line, &known), w(line), "{line:?}");
         }
         // With an unknown device list, only the current device counts as given.
         assert_eq!(
-            fill(&["proxy", "show", "Phone"], &[]),
-            w(&["proxy", "show", "Phone"])
+            fill(&["device", "details", "Phone"], &[]),
+            w(&["device", "details", "Phone"])
         );
     }
 

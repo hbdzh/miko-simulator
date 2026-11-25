@@ -105,11 +105,17 @@ final class GameWindowStateStore {
     private let dataRoot: URL
     private var baseline: Data?
     private var loaded = false
-    init(dataDirectory:String,device:String) throws {
-        guard let id = UUID(uuidString:device) else { throw StateError.invalidDevice }
+    init(dataDirectory:String,device:String,avo:Bool = false) throws {
+        let name: String
+        if avo, device.range(of: #"^[a-z0-9_-]{1,48}$"#, options: .regularExpression) != nil {
+            name = device
+        } else if let id = UUID(uuidString: device) {
+            name = id.uuidString.lowercased()
+        } else {
+            throw StateError.invalidDevice
+        }
         dataRoot = URL(fileURLWithPath:dataDirectory,isDirectory:true)
         let directory = dataRoot.appendingPathComponent("window-state",isDirectory:true)
-        let name = id.uuidString.lowercased()
         path = directory.appendingPathComponent("\(name).swiftui.json")
         legacyPath = directory.appendingPathComponent("\(name).json")
     }

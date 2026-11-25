@@ -10,9 +10,8 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
 
-use crate::{Cancel, ConnectInfo, Device, MikoError, MikoPaths, MikoResult};
+use crate::{Cancel, ConnectInfo, MikoError, MikoPaths, MikoResult};
 
 /// One command row, as listed by `commands.list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -83,22 +82,11 @@ pub fn parse_params<T: DeserializeOwned>(params: Value) -> MikoResult<T> {
     serde_json::from_value(params).map_err(|e| MikoError::usage(format!("invalid params: {e}")))
 }
 
-/// A change to a stored device (explicit `for<'a>` so async-trait keeps it
-/// higher-ranked).
-pub type DeviceUpdate = Box<dyn for<'a> FnOnce(&'a mut Device) + Send + 'static>;
-
 /// Reports job progress: fraction (`None` = indeterminate) and a message.
 pub type ProgressFn = Arc<dyn Fn(Option<f32>, &str) + Send + Sync>;
 
 /// Reports job progress with the bytes done and expected of a download.
 pub type BytesFn = Arc<dyn Fn(Option<f32>, &str, u64, u64) + Send + Sync>;
-
-/// A job may temporarily release input after confirming all injected input is
-/// gone, then request it again without preempting another owner.
-pub trait InputLease: Send + Sync {
-    fn suspend(&self) -> MikoResult<()>;
-    fn resume(&self) -> MikoResult<()>;
-}
 
 /// What a provider gets for each call.
 #[derive(Clone)]
@@ -107,10 +95,8 @@ pub struct CallCtx {
     pub progress: ProgressFn,
     pub bytes: BytesFn,
     pub cancel: Cancel,
-    /// The client connection the call came on (`None` for the daemon's own
-    /// calls). Pool leases are tied to it (D42).
+    /// The client connection the call came on.
     pub connection: Option<u64>,
-    pub input_lease: Option<Arc<dyn InputLease>>,
 }
 
 impl std::fmt::Debug for CallCtx {
@@ -129,7 +115,6 @@ impl CallCtx {
             bytes: Arc::new(|_, _, _, _| {}),
             cancel: Cancel::new(),
             connection: None,
-            input_lease: None,
         }
     }
 
@@ -161,31 +146,8 @@ pub trait DaemonContext: Send + Sync {
     /// The `adb` binary of the SDK in use.
     fn adb_path(&self) -> MikoResult<PathBuf>;
 
-    /// A device by name or id.
-    async fn device(&self, selector: &str) -> MikoResult<Device>;
-
-    async fn devices(&self) -> Vec<Device>;
-
-    /// Connection details of a running device (`not_found` if stopped).
-    async fn connect_info(&self, device: Uuid) -> MikoResult<ConnectInfo>;
-
-    /// Applies `f` to the stored device and saves it.
-    async fn update_device(&self, device: Uuid, f: DeviceUpdate) -> MikoResult<Device>;
-
-    /// Starts a device and waits for boot. Callers already hold its lock.
-    async fn start_device(
-        &self,
-        device: Uuid,
-        cold_boot: bool,
-        cancel: &Cancel,
-    ) -> MikoResult<Device>;
-
-    /// Stops a device. Callers already hold its lock.
-    async fn stop_device(&self, device: Uuid) -> MikoResult<Device>;
-
-    /// Shut down Android before a cold boot, falling back to a normal stop.
-    /// Callers already hold the device lock.
-    async fn shut_down_device(&self, device: Uuid) -> MikoResult<Device>;
+    /// Connection details of one running Avo device.
+    async fn connect_info(&self, device: &str) -> MikoResult<ConnectInfo>;
 
     /// Publishes an event to `events.subscribe` listeners.
     fn emit(&self, topic: &str, data: Value);
@@ -201,11 +163,6 @@ pub trait CommandProvider: Send + Sync {
 
     /// Runs `method` (one of this provider's ids) with raw params.
     async fn call(&self, ctx: &CallCtx, method: &str, params: Value) -> MikoResult<Value>;
-
-    /// Called after every successful boot of a device, in registration order.
-    async fn on_booted(&self, _ctx: &CallCtx, _device: &Device) -> MikoResult<()> {
-        Ok(())
-    }
 }
 
 /// `{ "device": "<name or id>" }`, the most common params shape.

@@ -1,6 +1,6 @@
 [package]
 name = "miko-backend"
-description = "Backend trait and the AOSP emulator backend (spawn, discovery, gRPC/console clients, boot wait, crash detection)."
+description = "Host integration and process supervision for avo-vmm."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,27 +10,17 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
-miko-core.workspace = true
-miko-proto.workspace = true
-miko-adb.workspace = true
-miko-sdk.workspace = true
-tokio.workspace = true
-tokio-stream.workspace = true
-tonic.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-schemars.workspace = true
-chrono.workspace = true
-tracing.workspace = true
+miko-core.workspace = true
+miko-adb.workspace = true
+tokio.workspace = true
 dirs.workspace = true
-async-trait.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
+uuid.workspace = true
+base64.workspace = true
+tracing.workspace = true
+libc.workspace = true
+png.workspace = true
 
 [lints]
 workspace = true
-
-[features]
-# Tests that need a running Android emulator (Linux KVM in CI, arm64 on an Apple Silicon Mac).
-emulator = []

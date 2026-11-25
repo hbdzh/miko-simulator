@@ -1,9 +1,5 @@
-# 打包材料
+# miko 打包
 
-- [SwiftUI 打包说明](swiftui/README.md)：运行时和 Magisk 输入、本地演练、应用内容及当前发行限制。
-- [macOS 打包](macos/README.md)：检查流程与签名状态。
-- [运行时源码记录](runtime-source/README.md)：来源、补丁、许可证及尚未完成的审核。
-- [Magisk 说明](magisk/NOTICE.txt)：内置 APK 的许可证和对应源码获取方式。
-- `mcp/`：MCP 安装包的清单和资源。
+使用 `cargo xtask release --rehearsal` 在 Apple Silicon Mac 上生成本地 DMG 和 MCPB。演练会挂载 DMG、检查包内二进制与签名，并在隔离的数据目录启动应用和 daemon。产物默认位于 `target/release-rehearsal`。
 
-项目整体入口见[文档总览](../docs/README.md)。
+发布包包含 miko GUI、CLI、daemon 和 MCP。Avo.app、gfxstream、adb 与 Android 系统镜像由用户单独提供。使用 `--scan` 检查发布包内是否误带系统镜像、SDK 和 APK。历史版本的运行时许可证及源码记录见 `runtime-source/` 和 `magisk/`。

@@ -8,46 +8,20 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish.workspace = true
+autoexamples = false
 
 [dependencies]
 miko-core.workspace = true
 miko-adb.workspace = true
-miko-backend.workspace = true
-miko-sdk.workspace = true
-miko-proto.workspace = true
-miko-helper = { workspace = true, features = ["host"] }
 tokio.workspace = true
-tokio-stream.workspace = true
-tonic.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+zip.workspace = true
+tempfile.workspace = true
 uuid.workspace = true
-chrono.workspace = true
-tracing.workspace = true
-dirs.workspace = true
-png.workspace = true
-zip = { version = "9", default-features = false, features = ["deflate"] }
-tempfile.workspace = true
 
-# MP4/H.264 through AVFoundation, which encodes with VideoToolbox (D13).
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-block2 = "0.6"
-objc2-foundation = "0.3"
-objc2-core-foundation = "0.3"
-objc2-av-foundation = { version = "0.3", features = ["objc2-core-media", "objc2-core-video", "block2"] }
-objc2-core-media = "0.3"
-objc2-core-video = "0.3"
-objc2-core-audio-types = "0.3"
-objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioSettings"] }
-
-[dev-dependencies]
-miko-daemon.workspace = true
-miko-client.workspace = true
-tempfile.workspace = true
-tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

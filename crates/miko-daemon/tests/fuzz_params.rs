@@ -204,8 +204,7 @@ proptest! {
     fn validator_never_panics(params in json_value()) {
         let tmp = tempfile::tempdir().unwrap();
         let daemon = miko_daemon::Daemon::builder(
-            miko_daemon::DaemonConfig { paths: miko_core::MikoPaths::under(tmp.path()), studio_sdk: None, idle_timeout: None, sdk_repo: None, },
-            std::sync::Arc::new(miko_backend::fake::FakeBackend::new()),
+            miko_daemon::DaemonConfig::new(miko_core::MikoPaths::under(tmp.path())),
         ).build().unwrap();
         for spec in daemon.registry().list() {
             let _ = miko_daemon::validate::validate(&spec.params, &params);

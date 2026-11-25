@@ -58,16 +58,10 @@ struct DeviceOverviewView: View {
     @ObservedObject var model: CenterModel
     let device: Device
     var showApps: () -> Void
-    @State private var snapshots: [SnapshotRow] = []
-    @State private var snapshotLoadState = SnapshotOverviewLoadState()
-    @State private var snapshotsError: String?
-    @State private var snapshotGeneration = 0
     @State private var advancedExpanded = false
     @State private var appQuery = ""
-    @State private var savingSnapshot = false
     @State private var apkTargeted = false
 
-    private var snapshotsLoading: Bool { snapshotLoadState.showInitialLoading }
     private var canOperate: Bool { device.running && !model.busy.contains(device.id) && model.busyHolder(for: device.id) == nil }
     private var filteredApps: [AndroidApp] {
         model.apps.filter { appQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(appQuery) || $0.package.localizedCaseInsensitiveContains(appQuery) }
@@ -76,7 +70,6 @@ struct DeviceOverviewView: View {
     private func t(_ zh: String, _ en: String) -> String { model.text(zh, en) }
     private var details: Details? { model.details?.device.id == device.id ? model.details : nil }
     private var hardware: DeviceHardware { DeviceHardware(config: details?.config ?? [:]) }
-    private var namedSnapshots: [SnapshotRow] { snapshots.filter { !$0.quick_boot } }
 
     var body: some View {
         GeometryReader { geometry in
@@ -115,18 +108,6 @@ struct DeviceOverviewView: View {
             }
         }
         .accessibilityIdentifier("device-overview:\(device.id)")
-        .sheet(isPresented: $savingSnapshot) {
-            SnapshotSaveDialog(model: model, device: device,
-                               magiskVersion: device.root.magisk_version ?? "",
-                               onCancel: { savingSnapshot = false }, onSaved: { _ in
-                savingSnapshot = false
-                loadSnapshots()
-            })
-        }
-        .onAppear(perform: loadSnapshots)
-        .onChange(of: model.snapshotRevisions[device.id, default: 0]) { _ in loadSnapshots() }
-        .onChange(of: device.root) { _ in loadSnapshots() }
-        .onDisappear { snapshotGeneration += 1 }
     }
 
     private var header: some View {
@@ -154,7 +135,7 @@ struct DeviceOverviewView: View {
                         model.presentDeviceSheet(.edit, device: device.id)
                     }.buttonStyle(WbPillButtonStyle()).controlSize(.large)
                         .disabled(details == nil || model.busy.contains(device.id))
-                    Button(t("文件夹同步", "Folder sync"), systemImage: "arrow.triangle.2.circlepath") {
+                    Button(t("共享文件夹", "Shared folder"), systemImage: "folder") {
                         if model.selected != device.id { model.select(device.id) }
                         model.present(.folderSync)
                     }.buttonStyle(WbPillButtonStyle()).controlSize(.large)
@@ -208,8 +189,6 @@ struct DeviceOverviewView: View {
     private var mainColumn: some View {
         VStack(spacing: 20) {
             installedAppsCard
-            OverviewInfoCard(title: "", compact: !snapshotsLoading && snapshotsError == nil && namedSnapshots.isEmpty) { snapshotsSection }
-                .accessibilityIdentifier("overview-snapshots")
         }
     }
     private var informationColumn: some View {
@@ -253,9 +232,10 @@ struct DeviceOverviewView: View {
             }
             if device.running {
                 HStack(alignment: .center, spacing: 12) {
-                    Label(t("拖入 APK 即可安装", "Drop an APK to install"), systemImage: "shippingbox")
+                    Label(t("拖入安装包即可安装", "Drop an app package to install"), systemImage: "shippingbox")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .help("APK · XAPK · APKM · APKS")
                     Spacer(minLength: 0)
                     Button(t("管理应用", "Manage apps"), action: showApps)
                         .buttonStyle(.borderless)
@@ -314,8 +294,8 @@ struct DeviceOverviewView: View {
         provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
             let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
             DispatchQueue.main.async {
-                guard let url, url.isFileURL, url.pathExtension.lowercased() == "apk" else {
-                    model.showError(t("请选择 APK 安装包。", "Choose an APK file.")); return
+                guard let url, url.isFileURL, PlayerDrop.isPackage(url) else {
+                    model.showError(t("请选择 APK、XAPK、APKM 或 APKS 安装包。", "Choose an APK, XAPK, APKM or APKS file.")); return
                 }
                 guard canOperate, model.selected == device.id else { return }
                 model.operation("file.install", id: device.id, params: ["apk": url.path, "replace": true])
@@ -373,51 +353,6 @@ struct DeviceOverviewView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var snapshotsSection: some View {
-        VStack(alignment: .leading, spacing: namedSnapshots.isEmpty ? 10 : 14) {
-            HStack(spacing: 12) {
-                Text(t("快照", "Snapshots")).font(.system(size: 13, weight: .semibold))
-                if !snapshotsLoading && snapshotsError == nil {
-                    Text("\(namedSnapshots.count)").foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button(t("创建快照", "Create snapshot")) { savingSnapshot = true }
-                    .buttonStyle(WbPillButtonStyle()).controlSize(.large).disabled(!canOperate)
-                Button(t("管理快照", "Manage snapshots")) { model.present(.snapshots) }
-                    .buttonStyle(WbPillButtonStyle()).controlSize(.large)
-            }
-            if snapshotsLoading {
-                ProgressView().controlSize(.small)
-            } else if let error = snapshotsError {
-                HStack {
-                    Text(error).foregroundStyle(.secondary)
-                    Button(t("重试", "Retry"), action: loadSnapshots)
-                        .buttonStyle(WbPillButtonStyle())
-                }
-            } else if namedSnapshots.isEmpty {
-                emptyState("square.3.layers.3d", t("暂无快照。设备运行时可保存快照，以便恢复。", "No snapshots yet. Save one while the device is running to restore it later."))
-            } else {
-                snapshotRows
-                if namedSnapshots.count > 4 {
-                    Text(t("显示前 4 个快照，可在管理快照中查看全部。", "Showing the first 4 snapshots. Open Manage snapshots to see all."))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }.font(.system(size: 13)).padding(.vertical, 2)
-    }
-    private var snapshotRows: some View {
-        VStack(spacing: 10) {
-            ForEach(Array(namedSnapshots.prefix(4))) { snapshot in
-                HStack {
-                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
-                    Text(snapshot.name).lineLimit(1).help(snapshot.name)
-                    Spacer()
-                    Text(Snapshots.when(snapshot.created_at, language: model.language)).foregroundStyle(.secondary)
-                    Text(Snapshots.size(snapshot.size_bytes)).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
     private var sessionSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(t("会话", "Session")).font(.system(size: 13, weight: .semibold))
@@ -428,24 +363,6 @@ struct DeviceOverviewView: View {
             infoRow(t("控制状态", "Control"), model.busyHolder(for: device.id)
                     ?? (model.players[device.id] != nil ? t("设备窗口已打开", "Device window open") : t("设备中心", "Device Center")))
         }.padding(.top, 14)
-    }
-    private func loadSnapshots() {
-        snapshotGeneration += 1
-        let generation = snapshotGeneration
-        // Keep the existing count and rows visible during a refresh. Replacing
-        // them with a spinner briefly moves the adjacent action buttons.
-        snapshotLoadState.begin()
-        snapshotsError = nil
-        model.call("snapshot.list", ["device": device.id]) { result in
-            guard generation == snapshotGeneration else { return }
-            do {
-                snapshots = Snapshots.sorted(try model.decode(result.get(), as: SnapshotList.self).snapshots)
-                snapshotLoadState.finish(succeeded: true)
-            } catch {
-                snapshotLoadState.finish(succeeded: false)
-                snapshotsError = model.readable(error)
-            }
-        }
     }
 }
 
@@ -582,7 +499,7 @@ private final class LibraryRowView: NSTableRowView {
     override var isEmphasized: Bool {
         get {
             let panelOpen = model.map { $0.paletteOpen || $0.tasksOpen || $0.sheet == .newDevice ||
-                                       $0.sheet == .snapshots || $0.sheet == .folderSync || $0.sheet == .edit || $0.sheet == .imageManagement } ?? false
+                                       $0.sheet == .folderSync || $0.sheet == .edit || $0.sheet == .imageManagement } ?? false
             return super.isEmphasized || (NSApp.isActive && panelOpen)
         }
         set { super.isEmphasized = newValue }

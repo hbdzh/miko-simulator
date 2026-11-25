@@ -99,7 +99,9 @@ impl Event {
 }
 
 /// How many times (or how long) a script plays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackMode {
     /// Play `count` times.
@@ -112,7 +114,7 @@ pub enum PlaybackMode {
 }
 
 /// Last-used playback defaults, also used for a single run with overrides.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlaybackOptions {
     pub mode: PlaybackMode,

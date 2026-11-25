@@ -92,7 +92,6 @@ struct DeviceMoreButton: NSViewRepresentable {
             }
             if !device.stopped && model.fullRoot[device.id] != nil { add("查看 Root 配置", "View root setup", 6) }
             if !device.stopped {
-                add("休眠", "Hibernate", 14, enabled: device.running && !model.busy.contains(device.id) && model.busyHolder(for: device.id) == nil)
                 add("重启", "Restart", 12, enabled: device.running && !model.busy.contains(device.id))
             }
             if !menu.items.isEmpty { menu.addItem(.separator()) }
@@ -106,7 +105,6 @@ struct DeviceMoreButton: NSViewRepresentable {
             case 6: model.rootPresentation = RootPresentation(id: device.id, name: device.name)
             case 12: model.restart(device.id)
             case 13: model.requestDeletion(device.id)
-            case 14: model.hibernate(device.id)
             case 15: model.beginBatch(.clone, ids: [device.id])
             default: break
             }
@@ -157,8 +155,8 @@ private struct CenterAPKDrop: ViewModifier {
         provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
             let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
             DispatchQueue.main.async {
-                guard let url, url.isFileURL, url.pathExtension.lowercased() == "apk" else {
-                    model.showError(model.text("请选择 APK 安装包。", "Choose an APK file.")); return
+                guard let url, url.isFileURL, PlayerDrop.isPackage(url) else {
+                    model.showError(model.text("请选择 APK、XAPK、APKM 或 APKS 安装包。", "Choose an APK, XAPK, APKM or APKS file.")); return
                 }
                 guard model.devices.contains(where: \.running) else {
                     model.showError(model.text("请先启动设备，再安装应用。", "Start a device before installing an app.")); return
@@ -232,7 +230,7 @@ struct CenterView: View {
         .environment(\.locale, Locale(identifier:model.language == 0 ? "en" : "zh-Hans"))
         .preferredColorScheme(model.colorScheme)
         return base
-        .accessibilityHidden(model.sheet == .newDevice || model.sheet == .snapshots || model.sheet == .folderSync || model.sheet == .edit || model.sheet == .imageManagement)
+        .accessibilityHidden(model.sheet == .newDevice || model.sheet == .folderSync || model.sheet == .edit || model.sheet == .imageManagement)
         .onChange(of: model.isEmptyDeviceLibrary) { empty in
             if empty { model.deviceQuery = "" }
         }
@@ -263,7 +261,7 @@ struct CenterView: View {
             Button(model.text("取消", "Cancel"), role: .cancel) { }
             Button(model.text("删除", "Delete"), role: .destructive) { model.confirmDeletion(target) }
         } message: { target in
-            Text(model.text("“\(target.name)”中的应用、游戏数据和快照将被删除，无法撤销。", "Apps, game data and snapshots on “\(target.name)” will be permanently deleted."))
+            Text(model.text("“\(target.name)”中的应用及游戏数据将被删除，无法撤销。", "Apps and game data on “\(target.name)” will be permanently deleted."))
         }
         .alert(model.text("重新安装应用？", "Reinstall the app?"),
                isPresented: Binding(get: { model.reinstallPrompt != nil },

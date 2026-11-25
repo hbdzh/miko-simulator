@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "crates/miko-core",
-    "crates/miko-proto",
     "crates/miko-adb",
     "crates/miko-sdk",
     "crates/miko-backend",
@@ -10,16 +9,14 @@ members = [
     "crates/miko-client",
     "crates/miko-mcp",
     "crates/miko-widgets",
-    "crates/miko-cpio",
-    "crates/miko-root",
-    "crates/miko-helper",
     "crates/miko-automation",
-    "crates/miko-sync",
     "apps/miko",
     "apps/miko-swiftui/bridge",
     "xtask",
 ]
 default-members = ["apps/miko"]
+# Root tooling remains outside the Avo application while its support is deferred.
+exclude = ["crates/miko-root", "crates/miko-helper", "crates/miko-cpio", "crates/miko-sync"]
 
 [workspace.package]
 version = "0.13.1"
@@ -37,7 +34,6 @@ publish = false
 [workspace.dependencies]
 # Internal
 miko-core = { path = "crates/miko-core" }
-miko-proto = { path = "crates/miko-proto" }
 miko-adb = { path = "crates/miko-adb" }
 miko-sdk = { path = "crates/miko-sdk" }
 miko-backend = { path = "crates/miko-backend" }
@@ -45,11 +41,7 @@ miko-daemon = { path = "crates/miko-daemon" }
 miko-client = { path = "crates/miko-client" }
 miko-mcp = { path = "crates/miko-mcp" }
 miko-widgets = { path = "crates/miko-widgets" }
-miko-cpio = { path = "crates/miko-cpio" }
-miko-root = { path = "crates/miko-root" }
-miko-helper = { path = "crates/miko-helper" }
 miko-automation = { path = "crates/miko-automation" }
-miko-sync = { path = "crates/miko-sync" }
 
 # Runtime + serialization
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "fs", "sync", "time", "signal"] }
@@ -66,15 +58,16 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 uuid = { version = "1.28", features = ["v4", "serde"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 sha2 = "0.11"
+base64 = "0.22.1"
+getrandom = "0.4.3"
+libc = "0.2"
+core-foundation = "0.10.1"
+security-framework = "3.7.0"
+security-framework-sys = "2.17.0"
 hex = "0.4.3"
 dirs = "7.0"
 notify = "8.2"
 
-# gRPC
-tonic = "0.14.6"
-tonic-prost = "0.14.6"
-tonic-prost-build = "0.14.6"
-prost = "0.14.4"
 
 # CLI / MCP / GUI
 clap = { version = "4.6", features = ["derive", "env"] }

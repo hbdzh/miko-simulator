@@ -38,6 +38,7 @@ final class CenterModel: ObservableObject {
     @Published var notice = ""
     @Published var busy = Set<String>()
     let batchOperations = BatchDeviceOperations()
+    private lazy var avoClipboard = AvoClipboard(model: self)
     let deviceGroups = DeviceGroups()
     private let lifecycle = CenterDeviceLifecycle()
     @Published var recording = Set<String>()
@@ -141,14 +142,11 @@ final class CenterModel: ObservableObject {
 
     // Transient feedback and overlays.
     @Published var toast: Toast?
-    private var pendingSnapshotWarnings: [String:String] = [:]
-    private var failedStopSnapshots: [String: String] = [:]
     private var toastDismissWork: DispatchWorkItem?
     @Published private(set) var paletteOpen = false
     @Published private(set) var tasksOpen = false
     @Published private(set) var quitReason: String?
     @Published private(set) var sheet: CenterSheet?
-    @Published private(set) var snapshotRevisions: [String: UInt64] = [:]
     @Published private(set) var imageInventoryRevision: UInt64 = 0
     @Published var searchFocusRequest = 0
     @Published var deleteTarget: DeviceDeletionTarget?
@@ -434,6 +432,11 @@ final class CenterModel: ObservableObject {
     }
 
     private func callImpl(_ method: String, _ params: [String:Any], onProgress: ((String,String?,Double?)->Void)?, readTimeout: TimeInterval?, done: @escaping (Result<Any,Error>) -> Void) {
+        if callAvoCenter(method, params, progress: onProgress, done: done) { return }
+        sendCenterRequest(method, params, onProgress: onProgress, readTimeout: readTimeout, done: done)
+    }
+
+    func sendCenterRequest(_ method: String, _ params: [String:Any], onProgress: CenterRequestTracker.Progress?, readTimeout: TimeInterval?, done: @escaping CenterRequestTracker.Completion) {
         let id = requests.nextID()
         guard bridge.isRunning, bridge.canWrite, let data = try? JSONSerialization.data(withJSONObject:["id":id,"method":method,"params":params]) else {
             done(.failure(CenterMessageError(message: text("后台未连接", "The background service is not connected")))); return
@@ -487,6 +490,14 @@ final class CenterModel: ObservableObject {
             bridgeAnswered()
             var immediateRefresh = false
             if let event = event["event"] as? [String:Any], let topic = event["topic"] as? String {
+                if topic.hasPrefix("device.clipboard."), let data = event["data"] as? [String: Any] {
+                    avoClipboard.receive(topic, data: data)
+                    return
+                }
+                if topic == "device.script", let data = event["data"] as? [String: Any] {
+                    for player in players.values { player.transport.avoSession?.receivePlayback(data) }
+                    return
+                }
                 if topic == "events.lagged" {
                     for player in players.values where player.transport.gamepadMode == .touch {
                         player.transport.stopGamepadCapture()
@@ -509,24 +520,6 @@ final class CenterModel: ObservableObject {
                 if topic == "input.gamepad.event", let data = event["data"] as? [String: Any],
                    let device = data["device"] as? String {
                     players[device]?.transport.receiveGamepadEvent(data)
-                    return
-                }
-                if topic == "device.snapshot_warning", let data = event["data"] as? [String:Any] {
-                    let reason = data["reason"] as? String ?? ""
-                    if reason == "low_resources" {
-                        if data["low_disk"] as? Bool == true { showError(text("磁盘可用空间不足，快速启动快照可能保存失败。", "Low disk space may prevent saving the quick-boot snapshot.")) }
-                        else if data["low_memory"] as? Bool == true { showError(text("可用内存较少，保存快照可能需要更长时间。", "Low available memory may make saving the snapshot slower.")) }
-                    } else if let device = data["device"] as? String, reason == "stop_save_failed" {
-                        let warning = data["cold_boot_persisted"] as? Bool == false
-                            ? text("设备已停止，但快照和启动设置均未能保存；下次请手动选择冷启动。", "Device stopped, but the snapshot and startup setting could not be saved. Select cold boot next time.")
-                            : text("设备已停止，但快速启动快照保存失败，下次将冷启动。", "Device stopped, but the quick-boot snapshot could not be saved. The next start will be a cold boot.")
-                        failedStopSnapshots[device] = warning
-                        showError(warning)
-                    } else if let device = data["device"] as? String, reason == "unclean_exit" {
-                        pendingSnapshotWarnings[device] = text("设备上次未正常停止，之前的运行状态可能未完整保存。", "The device did not stop normally; its previous session may not have been fully saved.")
-                    } else if let device = data["device"] as? String, reason == "incomplete_snapshot" {
-                        pendingSnapshotWarnings[device] = text("上次的快速启动快照不完整，设备可能需要冷启动。", "The previous quick-boot snapshot is incomplete; the device may cold boot.")
-                    }
                     return
                 }
                 if topic == "sync.state" {
@@ -720,12 +713,8 @@ final class CenterModel: ObservableObject {
             if panelCoordinator.desired != .tasks { quitReason = nil }
             if !hasActiveJobs { stopJobsTimer() }
         case .device(let kind):
-            let deviceID = deviceSheetPanel?.deviceID
             deviceSheetPanel = nil
             sheet = nil
-            if kind == .snapshots, let deviceID {
-                snapshotRevisions[deviceID, default: 0] &+= 1
-            }
             if kind == .imageManagement { imageInventoryRevision &+= 1 }
         }
         if panelCoordinator.desired == nil && sheet == nil && !pendingSDKPresentation && !pendingSettingsPresentation {
@@ -1136,6 +1125,7 @@ final class CenterModel: ObservableObject {
         if refreshPending { refreshPending = false; refresh() }
     }
     private func applyDeviceList(_ list: [Device]) {
+        if !usesCenterFixture { avoClipboard.setRunning(list.contains(where: \.running)) }
         let ids = Set(list.map(\.id))
         if cardHardware.keys.contains(where: { !ids.contains($0) }) {
             cardHardware = cardHardware.filter { ids.contains($0.key) }
@@ -1308,7 +1298,7 @@ final class CenterModel: ObservableObject {
             batchCompletion?(.failure(CenterMessageError(message: text("设备正忙", "Device is busy")))); return
         }
         let stopping = method == "device.stop" || method == "device.stop_task"
-        if stopping { failedStopSnapshots.removeValue(forKey: id); lifecycle.beginStop(id) }
+        if stopping { lifecycle.beginStop(id) }
         busy.insert(id); var args = params; args["device"] = id
         call(method,args,onProgress:{ [weak self] message, job, fraction in
             if let job { self?.ownJobs.insert(job) }
@@ -1316,7 +1306,7 @@ final class CenterModel: ObservableObject {
         }) { [weak self] result in
             guard let self else { return }
             if stopping { self.lifecycle.finishStop(id) }
-            if method == "device.delete", case .success = result {
+            if method == "device.delete", batchCompletion == nil, case .success = result {
                 self.verifyDeletion(id, then: then)
                 return
             }
@@ -1328,17 +1318,11 @@ final class CenterModel: ObservableObject {
                     self.lifecycle.finishWindowStop(id)
                     self.finishClosingPlayer(id)
                 }
-                let stopWarning = stopping ? self.failedStopSnapshots.removeValue(forKey: id) : nil
-                if let warning = stopWarning {
-                    if batchCompletion == nil { self.showError(warning) }
-                } else if batchCompletion == nil {
-                    self.showToast(self.text("操作完成", "Completed"))
-                }
+                if batchCompletion == nil { self.showToast(self.text("操作完成", "Completed")) }
                 self.refresh(); self.refreshJobs()
                 if self.selected == id { self.load(id) }
                 if !stopPending { then?() }
-                if let warning = stopWarning { batchCompletion?(.failure(CenterMessageError(message: warning))) }
-                else { batchCompletion?(.success(())) }
+                batchCompletion?(.success(()))
             case .failure(let error):
                 if stopping, stopPending {
                     self.lifecycle.finishWindowStop(id)
@@ -1346,14 +1330,12 @@ final class CenterModel: ObservableObject {
                 }
                 let message = error.localizedDescription
                 if batchCompletion != nil {
-                    let reason = (error as? CenterMessageError)?.isQuickBootSaveFailure == true ? self.quickBootFailureMessage(error) : self.readable(error)
-                    batchCompletion?(.failure(CenterMessageError(message: reason)))
+                    batchCompletion?(.failure(CenterMessageError(message: self.readable(error))))
                 } else if method == "file.install", message.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE") {
                     self.showError(self.text("安装失败：设备空间不足。可释放空间，或新建更大容量的设备。", "Installation failed: the device is out of storage. Free some space or create a larger device."))
-                } else if method == "file.install", let apk = args["apk"] as? String, Self.isSignatureMismatch(message) {
+                } else if method == "file.install", let apk = args["apk"] as? String,
+                          URL(fileURLWithPath: apk).pathExtension.lowercased() == "apk", Self.isSignatureMismatch(message) {
                     self.promptReinstall(device:id, apkPath:apk)
-                } else if (error as? CenterMessageError)?.isQuickBootSaveFailure == true {
-                    self.showError(self.quickBootFailureMessage(error))
                 } else {
                     self.showError(self.readable(error))
                 }
@@ -1361,19 +1343,6 @@ final class CenterModel: ObservableObject {
             }
             self.drainWindowStop(id)
         }
-    }
-    func quickBootFailureMessage(_ error: Error) -> String {
-        if error.localizedDescription.contains("UNSUPPORTED_VK_APP") {
-            return text("当前 Vulkan 应用无法保存快速启动快照。设备仍在运行，请在安卓中退出该应用后重试。", "The Vulkan app cannot be saved in a quick-boot snapshot. The device is still running; close the app in Android and try again.")
-        }
-        let data = (error as? CenterMessageError)?.data
-        if data?["low_disk"] as? Bool == true {
-            return text("保存快照失败，磁盘可用空间不足。设备仍在运行，请释放空间后重试。", "Could not save the snapshot because disk space is low. The device is still running; free space and try again.")
-        }
-        if data?["low_memory"] as? Bool == true {
-            return text("保存快照失败，可用内存较少。设备仍在运行，请释放内存后重试。", "Could not save the snapshot with low available memory. The device is still running; free memory and try again.")
-        }
-        return text("保存快照失败，设备仍在运行。请检查磁盘空间后重试。", "Could not save the snapshot. The device is still running; check disk space and try again.")
     }
     static func isSignatureMismatch(_ message: String) -> Bool {
         message.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")
@@ -1466,7 +1435,7 @@ final class CenterModel: ObservableObject {
                     self.showError(self.text("无法读取数据目录", "Cannot read the data directory")); return
                 }
                 let quality: UInt8
-                do { quality = try WindowQualityStore(dataDirectory:dataDirectory,device:id).load() }
+                do { quality = try WindowQualityStore(dataDirectory:dataDirectory,device:id,avo:!self.usesCenterFixture).load() }
                 catch {
                     if effectiveHidden { self.windowRegistry.clearBackground(id) }
                     self.showError(self.readable(error)); return
@@ -1477,6 +1446,17 @@ final class CenterModel: ObservableObject {
                     : (launch ?? self.playerLaunchState(for: details.device))
                 self.windowRegistry.setInitialLaunchState(launchState, for: id)
                 let player = GameWindowController()
+                if ProcessInfo.processInfo.environment["MIKO_PLAYER_FIXTURE"] != "1" {
+                    player.transport.avoSession = try AvoPlayerSession(model: self, transport: player.transport, name: id,
+                                                                       width: width, height: height)
+                    player.transport.windowQuality = quality
+                    player.transport.onRecordingChange = { [weak self] state in
+                        if state == .idle { self?.recording.remove(id) }
+                        else { self?.recording.insert(id) }
+                    }
+                    let path = URL(fileURLWithPath: dataDirectory).appendingPathComponent("avo-keymaps/\(id).json")
+                    player.transport.mapping.load(path: path.path)
+                }
                 var feedbackBinding: (leader: String, session: String)?
                 player.transport.setBackgroundFrameMode(.saved)
                 player.chrome.scriptAction = { [weak self] action, completion in
@@ -1587,8 +1567,9 @@ final class CenterModel: ObservableObject {
                         else if transport.gamepadState != .failed { transport.gamepadState = .disconnected }
                     }
                 }
+                player.transport.avoSession?.configureGamepadControls()
                 player.transport.startGamepadStatusPolling()
-                if details.device.running {
+                if details.device.running, player.transport.avoSession == nil {
                     self.call("input.gamepad.get", ["device": id]) { result in
                         if player.transport.gamepadState == .disconnected,
                            case .success(let value) = result,
@@ -1885,11 +1866,6 @@ final class CenterModel: ObservableObject {
         if let player = players[id] { player.window?.performClose(nil) }
         else { operation("device.stop",id:id) }
     }
-    func hibernate(_ id: String) {
-        guard let device = devices.first(where: { $0.id == id }), device.running,
-              !busy.contains(id), busyHolder(for: id) == nil, closePlayerForStop(id) else { return }
-        operation("device.hibernate", id: id)
-    }
     func beginBatch(_ action: BatchDeviceOperation, ids: Set<String>) {
         let targets = devices.filter { ids.contains($0.id) }.map { ($0.id, $0.name) }
         var cloneNames = Set(devices.map { $0.name.lowercased() })
@@ -1916,6 +1892,11 @@ final class CenterModel: ObservableObject {
                 cloneNames.formUnion(self.devices.map { $0.name.lowercased() })
                 let name = BatchCloneNaming.next(source: device.name, reserved: &cloneNames)
                 self.operation("device.clone_task", id: id, params: ["name": name], batchProgress: progress, batchCompletion: completion)
+            case .delete:
+                guard device.stopped else {
+                    completion(.failure(CenterMessageError(message: self.text("请先停止设备", "Stop the device before deleting")))); return
+                }
+                self.operation("device.delete", id: id, batchProgress: progress, batchCompletion: completion)
             }
         }, cancelJob: { [weak self] job in
             self?.call("jobs.cancel", ["job": job]) { [weak self] result in
@@ -1949,7 +1930,7 @@ final class CenterModel: ObservableObject {
         operation("device.stop", id: id)
         return true
     }
-    func start(_ id:String, coldBoot:Bool = false, batchProgress: BatchDeviceOperations.Progress? = nil, batchCompletion: BatchDeviceOperations.Completion? = nil) {
+    func start(_ id:String, batchProgress: BatchDeviceOperations.Progress? = nil, batchCompletion: BatchDeviceOperations.Completion? = nil) {
         guard let device = devices.first(where: { $0.id == id }) else { batchCompletion?(.failure(CenterMessageError(message: text("找不到设备", "Device not found")))); return }
         guard !busy.contains(id) else { batchCompletion?(.failure(CenterMessageError(message: text("设备正忙", "Device is busy")))); return }
         if device.running { if batchCompletion == nil { openGame(id) }; batchCompletion?(.success(())); return }
@@ -1962,8 +1943,7 @@ final class CenterModel: ObservableObject {
         } else {
             openGame(id, launch: booting)
         }
-        var params: [String:Any] = ["device": id]
-        if coldBoot { params["cold_boot"] = true }
+        let params: [String:Any] = ["device": id]
         call("device.start", params, onProgress: { [weak self] message, job, fraction in
             guard let self else { return }
             if let job {
@@ -1986,14 +1966,11 @@ final class CenterModel: ObservableObject {
             case .success:
                 if !stopPending {
                     self.applyLaunchState(.running, to: id)
-                    if let warning = self.pendingSnapshotWarnings.removeValue(forKey: id) {
-                        self.showError(warning)
-                    } else if batchCompletion == nil {
+                    if batchCompletion == nil {
                         self.showToast(self.text("设备已启动。", "Device started."))
                     }
                 }
             case .failure(let error):
-                self.pendingSnapshotWarnings.removeValue(forKey: id)
                 let reason: String
                 if let failure = error as? CenterMessageError, failure.code == "resource_exhausted",
                    let data = failure.data, let refusal = try? self.decode(data, as: BudgetRefusal.self) {
@@ -2119,6 +2096,7 @@ final class CenterModel: ObservableObject {
     }
 
     func close() {
+        avoClipboard.setRunning(false)
         syncPanel.close()
         windowRegistry.closeAllTools()
         panelCoordinator.shutdown()

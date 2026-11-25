@@ -60,6 +60,6 @@ pub use model::{
     TimedEvent, VERSION,
 };
 pub use recorder::Recorder;
-pub use selectors::{Image, find_template, find_template_cancellable, find_ui};
+pub use selectors::{Image, find_template, find_template_cancellable, find_ui, find_ui_json};
 pub use store::{ActionDocument, MAX_SCRIPT_BYTES, ScriptStore};
 pub use validate::validate;

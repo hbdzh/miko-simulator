@@ -125,7 +125,7 @@ async fn launch(t: &Target, package: &str) -> MikoResult<bool> {
         if code != 0 || out.contains("No activities found") || out.contains("monkey aborted") {
             return Err(MikoError::not_found(format!(
                 "{package} has no launcher activity on {}",
-                t.device.name
+                t.name
             )));
         }
         return Ok(false);
@@ -136,10 +136,7 @@ async fn launch(t: &Target, package: &str) -> MikoResult<bool> {
             .await?
             .1;
         parse_am_start(&out).map_err(|e| {
-            MikoError::sdk(format!(
-                "couldn't start {component} on {}: {e}",
-                t.device.name
-            ))
+            MikoError::sdk(format!("couldn't start {component} on {}: {e}", t.name))
         })?;
         for _ in 0..10 {
             if focused_on(

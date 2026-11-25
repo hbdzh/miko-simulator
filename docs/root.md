@@ -1,5 +1,7 @@
 # Root 模式
 
+本文记录 QEMU 后端的 Root 配置。Avo 版的 Root 接入将在后续阶段完成。
+
 Miko 可为用户自己的 Android 模拟器启用 Root。Root 是每台设备的独立属性（`root_mode: none | adb | magisk`），通过 `miko root set` 切换，不修改共享 SDK 系统镜像。
 
 | 模式 | 镜像 | 原理 | 验证 |

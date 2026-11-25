@@ -29,5 +29,5 @@ mkdir -p "$miko_ui_home/data"
 cp "$root/apps/miko-swiftui/Tests/CenterUI/center-fixture.py" "$miko_ui_home/fixture"
 chmod +x "$miko_ui_home/fixture"
 python3 "$root/apps/miko-swiftui/Tests/CenterUI/fixture-tests.py"
-MIKO_HOME="$miko_ui_home" MIKO_UI_DELETE_NOOP="00000000-0000-4000-8000-000000000002" \
+MIKO_HOME="$miko_ui_home" MIKO_CENTER_FIXTURE=1 MIKO_UI_DELETE_NOOP="00000000-0000-4000-8000-000000000002" \
   "$out/center-ui-tests" "$miko_ui_home/fixture"

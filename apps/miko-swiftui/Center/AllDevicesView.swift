@@ -250,8 +250,6 @@ struct AllDevicesView: View {
                                     Text(t("预算 ", "Budget ") + DeviceBudget.gigabytes(usage.countedMB)).foregroundStyle(.secondary)
                                 }
                                 if device.running {
-                                    Button(t("休眠", "Hibernate")) { model.hibernate(device.id) }
-                                        .disabled(model.busy.contains(device.id) || model.busyHolder(for: device.id) != nil)
                                     Button(t("停止", "Stop")) { model.stop(device.id) }
                                         .disabled(model.busy.contains(device.id) || model.busyHolder(for: device.id) != nil)
                                 }
@@ -493,11 +491,16 @@ private struct BatchControls: View {
     @ObservedObject var batch: BatchDeviceOperations
     @Binding var selected: Set<String>
     @Binding var startInterval: Int
+    @State private var pendingDeletion: Set<String> = []
+    @State private var confirmingDeletion = false
     let visibleDevices: [Device]
     let showFlowEditor: () -> Void
     private func t(_ zh: String, _ en: String) -> String { model.text(zh, en) }
     private var visibleIDs: Set<String> { Set(visibleDevices.map(\.id)) }
     private var selectedCount: Int { model.devices.filter { selected.contains($0.id) }.count }
+    private var deletable: Set<String> {
+        Set(model.devices.filter { selected.contains($0.id) && $0.stopped && !model.busy.contains($0.id) }.map(\.id))
+    }
     private var allVisibleSelected: Bool { !visibleIDs.isEmpty && visibleIDs.isSubset(of: selected) }
 
     var body: some View {
@@ -528,6 +531,11 @@ private struct BatchControls: View {
             Menu {
                 if selectedCount > 0 {
                     Button(t("批量克隆", "Clone selected")) { model.beginBatch(.clone, ids: selected) }.disabled(batch.running)
+                    Button(t("批量删除…", "Delete selected…"), role: .destructive) {
+                        pendingDeletion = deletable
+                        confirmingDeletion = true
+                    }
+                        .disabled(batch.running || deletable.count != selectedCount)
                     Menu(t("启动间隔", "Start interval")) {
                         ForEach(0...30, id: \.self) { seconds in
                             Button { startInterval = seconds } label: {
@@ -547,12 +555,19 @@ private struct BatchControls: View {
         .font(.system(size: 12))
         .frame(minHeight: 36)
         .animation(.easeInOut(duration: 0.18), value: selectedCount > 0)
+        .alert(t("删除 \(pendingDeletion.count) 台设备？", "Delete \(pendingDeletion.count) devices?"),
+               isPresented: $confirmingDeletion, presenting: pendingDeletion) { ids in
+            Button(t("取消", "Cancel"), role: .cancel) {}
+            Button(t("删除", "Delete"), role: .destructive) { model.beginBatch(.delete, ids: ids) }
+        } message: { _ in
+            Text(t("所选设备及其中的应用和数据将被永久删除。", "The selected devices, their apps and their data will be permanently deleted."))
+        }
     }
 
     private func chooseAPK() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        if let type = UTType(filenameExtension: "apk") { panel.allowedContentTypes = [type] }
+        panel.allowedContentTypes = PlayerDrop.packageTypes
         guard panel.runModal() == .OK, let url = panel.url else { return }
         model.beginBatch(.install(path: url.path), ids: selected)
     }

@@ -6,8 +6,11 @@ miko_compile_swift() {
   local -a flags=(-Onone)
   if [ "$mode" = release ]; then flags=(-O); fi
   mkdir -p "$cache"
+  local -a swift_files=()
+  local relative
+  while IFS= read -r relative; do
+    swift_files+=("$root/apps/miko-swiftui/$relative")
+  done < "$root/apps/miko-swiftui/production-sources.txt"
   CLANG_MODULE_CACHE_PATH="$cache" swiftc "${flags[@]}" -target "$miko_swift_target" \
-    -module-cache-path "$cache" \
-    "$root"/apps/miko-swiftui/Sources/*.swift \
-    "$root"/apps/miko-swiftui/Center/*.swift -o "$binary"
+    -module-cache-path "$cache" "${swift_files[@]}" -o "$binary"
 }

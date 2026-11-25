@@ -1,6 +1,64 @@
 //! Async wrapper around the `adb` binary: devices, shell, install, push/pull,
 //! logcat, root/unroot, connect. Errors map to Miko error codes.
 
+#[cfg(target_os = "macos")]
+pub mod avo;
+
+/// Locate the Android platform-tools executable without installing SDK packages.
+pub fn find_binary() -> miko_core::MikoResult<std::path::PathBuf> {
+    use std::{env, path::PathBuf};
+    if let Some(path) = env::var_os("MIKO_AVO_ADB").map(PathBuf::from) {
+        return path
+            .is_file()
+            .then_some(path)
+            .ok_or_else(|| miko_core::MikoError::sdk("MIKO_AVO_ADB does not point to adb"));
+    }
+    let sdk = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+        .into_iter()
+        .filter_map(|name| env::var_os(name).map(PathBuf::from))
+        .chain(dirs::home_dir().map(|home| home.join("Library/Android/sdk")))
+        .map(|root| root.join("platform-tools/adb"));
+    let path = env::var_os("PATH").unwrap_or_default();
+    sdk.chain(env::split_paths(&path).map(|path| path.join("adb")))
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            miko_core::MikoError::sdk("Android platform-tools adb is required (set MIKO_AVO_ADB)")
+        })
+}
+
+/// Reads Android's current display orientation in quarter turns.
+pub fn display_orientation(output: &str) -> Option<u32> {
+    let quarter_turn = |value: &str| value.parse::<u32>().ok().filter(|rotation| *rotation < 4);
+    // Report the active input viewport before the legacy physical display field.
+    let viewport = output.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("mViewports=")?
+            .split("DisplayViewport{")
+            .find(|entry| entry.split(", ").any(|field| field == "displayId=0"))?
+            .split(", ")
+            .find_map(|field| quarter_turn(field.strip_prefix("orientation=")?))
+    });
+    viewport.or_else(|| {
+        output
+            .lines()
+            .find_map(|line| quarter_turn(line.trim().strip_prefix("mCurrentOrientation=")?))
+    })
+}
+
+/// The default display's natural Android size, with a WindowManager override taking precedence.
+pub fn parse_wm_size(text: &str) -> Option<(u32, u32)> {
+    let pick = |label: &str| {
+        text.lines()
+            .find_map(|line| parse_display_size(line.trim().strip_prefix(label)?.trim()))
+    };
+    pick("Override size:").or_else(|| pick("Physical size:"))
+}
+
+pub fn parse_display_size(value: &str) -> Option<(u32, u32)> {
+    let (width, height) = value.split_once('x')?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+}
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -128,10 +186,19 @@ impl Adb {
 
     /// Runs adb and returns its output, whatever the exit status.
     pub async fn raw(&self, args: &[&str]) -> MikoResult<Output> {
+        let out = self.capture(args).await?;
+        Ok(Output {
+            status: out.status.code(),
+            stdout: output_text(out.stdout),
+            stderr: output_text(out.stderr),
+        })
+    }
+
+    async fn capture(&self, args: &[&str]) -> MikoResult<std::process::Output> {
         let child = self.command(args).spawn().map_err(|e| {
             MikoError::sdk(format!("cannot run adb at {}: {e}", self.bin.display()))
         })?;
-        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
+        tokio::time::timeout(self.timeout, child.wait_with_output())
             .await
             .map_err(|_| {
                 MikoError::unexpected(format!(
@@ -140,12 +207,26 @@ impl Adb {
                     self.timeout.as_secs()
                 ))
             })?
-            .map_err(|e| MikoError::unexpected(format!("adb {}: {e}", args.join(" "))))?;
-        Ok(Output {
-            status: out.status.code(),
-            stdout: output_text(out.stdout),
-            stderr: output_text(out.stderr),
-        })
+            .map_err(|e| MikoError::unexpected(format!("adb {}: {e}", args.join(" "))))
+    }
+
+    pub async fn screenshot_png(&self) -> MikoResult<Vec<u8>> {
+        let args = ["exec-out", "screencap", "-p"];
+        let out = self.capture(&args).await?;
+        if !out.status.success() {
+            return Err(self.classify(
+                &args,
+                &Output {
+                    status: out.status.code(),
+                    stdout: String::new(),
+                    stderr: output_text(out.stderr),
+                },
+            ));
+        }
+        if !out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(MikoError::unexpected("ADB returned no PNG screenshot"));
+        }
+        Ok(out.stdout)
     }
 
     /// Runs adb and fails unless it exits 0.
@@ -215,8 +296,23 @@ impl Adb {
     /// Installs an APK. A rejected install returns `sdk` with an
     /// [`InstallFailure`] in `data`.
     pub async fn install(&self, apk: &Path, opts: InstallOptions) -> MikoResult<()> {
-        let apk_s = apk.to_string_lossy();
-        let mut args = vec!["install"];
+        self.install_paths("install", &[apk], opts).await
+    }
+
+    /// Installs a base APK and its splits in one package installer session.
+    pub async fn install_multiple(&self, apks: &[PathBuf], opts: InstallOptions) -> MikoResult<()> {
+        let paths: Vec<_> = apks.iter().map(PathBuf::as_path).collect();
+        self.install_paths("install-multiple", &paths, opts).await
+    }
+
+    async fn install_paths(
+        &self,
+        command: &str,
+        paths: &[&Path],
+        opts: InstallOptions,
+    ) -> MikoResult<()> {
+        let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
+        let mut args = vec![command];
         if opts.replace {
             args.push("-r");
         }
@@ -226,7 +322,7 @@ impl Adb {
         if opts.downgrade {
             args.push("-d");
         }
-        args.push(&apk_s);
+        args.extend(paths.iter().map(|path| path.as_ref()));
         let out = self.raw(&args).await?;
         let text = format!("{}\n{}", out.stdout, out.stderr);
         if out.success() && text.contains("Success") {
@@ -454,6 +550,31 @@ impl Adb {
 
     pub async fn disconnect(&self, addr: &str) -> MikoResult<()> {
         self.raw(&["disconnect", addr]).await.map(|_| ())
+    }
+
+    /// Restore this TCP device without touching other ADB transports.
+    pub async fn reconnect_device(&self) -> MikoResult<()> {
+        let serial = self
+            .serial()
+            .ok_or_else(|| MikoError::usage("ADB reconnect needs a serial"))?;
+        let state = self.raw(&["get-state"]).await?;
+        if state.stdout.trim() == "device" {
+            return Ok(());
+        }
+        let host = Self {
+            serial: None,
+            ..self.clone()
+        };
+        if state.stdout.contains("offline") || state.stderr.contains("offline") {
+            host.disconnect(serial).await?;
+        }
+        host.connect(serial).await?;
+        let state = self.raw(&["get-state"]).await?;
+        if state.stdout.trim() == "device" {
+            Ok(())
+        } else {
+            Err(MikoError::sdk(format!("ADB device {serial} is not ready")))
+        }
     }
 
     /// Waits until `adb -s <serial>` reports `device`.

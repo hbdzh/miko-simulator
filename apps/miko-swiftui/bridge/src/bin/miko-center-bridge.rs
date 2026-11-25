@@ -22,7 +22,6 @@ struct Request {
 #[derive(Default)]
 struct LocalStateLocks {
     preferences: Arc<tokio::sync::Mutex<()>>,
-    storage: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -55,13 +54,6 @@ impl DiagnosticError {
         Self {
             code,
             message: std::borrow::Cow::Borrowed(message),
-        }
-    }
-
-    fn with_detail(code: &'static str, message: String) -> Self {
-        Self {
-            code,
-            message: std::borrow::Cow::Owned(message),
         }
     }
 }
@@ -125,97 +117,6 @@ fn apply_gui_prefs_update(
     Ok(())
 }
 
-fn classify_storage_io_error(error: std::io::Error) -> anyhow::Error {
-    let text = error.to_string();
-    let code = if text.contains("destination already exists") {
-        "storage.destination_exists"
-    } else if text.contains("source and destination must not overlap") {
-        "storage.destination_overlap"
-    } else if text.contains("insufficient destination space") {
-        "storage.insufficient_space"
-    } else if text.contains("qemu-img not found") {
-        "storage.missing_qemu_img"
-    } else if text.contains("AVD may still be running") || text.contains("AVD files are still open")
-    {
-        "storage.devices_active"
-    } else if text.contains("snapshot") {
-        "storage.incomplete_snapshot"
-    } else if text.contains("symbolic link") {
-        "storage.symlink_unsupported"
-    } else {
-        "storage.migration_failed"
-    };
-    DiagnosticError::with_detail(code, text).into()
-}
-
-struct StoragePreflight {
-    source: MikoPaths,
-    destination: std::path::PathBuf,
-    estimate: miko_sdk::migration::SpaceEstimate,
-    qemu_img: Option<std::path::PathBuf>,
-}
-
-fn check_storage_preflight(params: &Value) -> Result<StoragePreflight> {
-    if std::env::var_os(miko_core::paths::MIKO_HOME_ENV).is_some_and(|v| !v.is_empty()) {
-        return Err(DiagnosticError::new(
-            "storage.env_override",
-            "MIKO_HOME is set; unset MIKO_HOME before changing the data location",
-        )
-        .into());
-    }
-    let destination = params
-        .get("destination")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| {
-            DiagnosticError::new(
-                "storage.invalid_destination",
-                "The target data location is missing",
-            )
-        })?;
-    let source = MikoPaths::discover()?;
-    let (final_path, estimate) = miko_sdk::migration::validate_destination(&source, &destination)
-        .map_err(classify_storage_io_error)?;
-    let qemu_img = miko_sdk::migration::find_qemu_img(&source);
-    if qemu_img.is_none()
-        && miko_sdk::migration::contains_qcow_images(&source.data)
-            .map_err(classify_storage_io_error)?
-    {
-        return Err(DiagnosticError::new(
-            "storage.missing_qemu_img",
-            "qemu-img was not found; install or configure an Android SDK before migrating device disks",
-        )
-        .into());
-    }
-    Ok(StoragePreflight {
-        source,
-        destination: final_path,
-        estimate,
-        qemu_img,
-    })
-}
-
-fn acquire_storage_lease_with_retry(
-    data: &std::path::Path,
-) -> std::io::Result<miko_core::storage_lease::StorageLease> {
-    let mut last = None;
-    for _ in 0..20 {
-        match miko_core::storage_lease::StorageLease::acquire(data) {
-            Ok(lease) => return Ok(lease),
-            Err(error) => {
-                last = Some(error);
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| std::io::Error::other("could not acquire source storage lease")))
-}
-
-/// Reads `gui-prefs.json`. A missing file is the defaults (an empty object);
-/// malformed JSON or a non-object root is reported so the file is never
-/// overwritten with a lossy rewrite.
 fn read_gui_prefs(path: &std::path::Path) -> Result<serde_json::Map<String, Value>> {
     let prefs: Value = match std::fs::read(path) {
         Ok(data) => serde_json::from_slice(&data)?,
@@ -454,17 +355,14 @@ async fn main() -> Result<()> {
         )
         .await?,
     );
-    if let Ok(mut events) = client
-        .subscribe(&["device.", "sync.", "input.gamepad."])
-        .await
-    {
+    if let Ok(mut events) = client.subscribe(&["device."]).await {
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(event) => send(json!({"type":"device_event", "event":event})),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        send(json!({"type":"gamepad_events_lost"}))
-                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => send(
+                        json!({"type":"device_event","event":{"topic":"events.lagged","data":{}}}),
+                    ),
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -488,7 +386,6 @@ async fn main() -> Result<()> {
         };
         let client = Arc::clone(&client);
         let prefs_lock = Arc::clone(&locks.preferences);
-        let storage_lock = Arc::clone(&locks.storage);
         tokio::spawn(async move {
             let id = request.id;
             if request.method == "center.about" {
@@ -550,181 +447,20 @@ async fn main() -> Result<()> {
                 return;
             }
             if request.method == "center.quit" {
-                let pid = client.daemon().pid;
-                let result = client.call("daemon.quit", json!({})).await;
-                match result {
-                    Ok(_) => {
-                        let mut exited = false;
-                        for _ in 0..100 {
-                            if !miko_sdk::avd::process_alive(pid) {
-                                exited = true;
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                        if exited {
-                            send(json!({"id":id,"type":"result","result":null}));
-                        } else {
-                            send(
-                                json!({"id":id,"type":"error","code":"quit.timeout","message":"The background process did not exit cleanly"}),
-                            );
-                        }
-                    }
+                match client.call("daemon.quit", json!({})).await {
+                    Ok(_) => send(json!({"id":id,"type":"result","result":null})),
                     Err(error) => send(daemon_error_reply(id, &error)),
-                }
-                return;
-            }
-            if request.method == "center.storage.estimate" {
-                let params = request.params;
-                let result = tokio::task::spawn_blocking(move || check_storage_preflight(&params))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("storage preflight failed: {e}"))
-                    .and_then(|res| res);
-                match result {
-                    Ok(pre) => send(json!({
-                        "id": id,
-                        "type": "result",
-                        "result": {
-                            "source_data": pre.source.data,
-                            "destination": pre.destination,
-                            "source_bytes": pre.estimate.source_bytes,
-                            "required_bytes": pre.estimate.required_bytes,
-                            "available_bytes": pre.estimate.available_bytes,
-                        }
-                    })),
-                    Err(error) => send(error_reply(id, &error)),
-                }
-                return;
-            }
-            if request.method == "center.storage.migrate" {
-                let _guard = storage_lock.lock().await;
-                let params = request.params;
-                let pre =
-                    match tokio::task::spawn_blocking(move || check_storage_preflight(&params))
-                        .await
-                        .map_err(|e| anyhow::anyhow!("storage preflight failed: {e}"))
-                        .and_then(|res| res)
-                    {
-                        Ok(pre) => pre,
-                        Err(error) => {
-                            send(error_reply(id, &error));
-                            return;
-                        }
-                    };
-                send(json!({
-                    "id": id,
-                    "type": "progress",
-                    "job": null,
-                    "message": "Stopping background service",
-                    "progress": 0.1
-                }));
-                let pid = client.daemon().pid;
-                if let Err(error) = client.call("daemon.quit", json!({})).await {
-                    send(daemon_error_reply(id, &error));
-                    return;
-                }
-                let mut exited = false;
-                for _ in 0..150 {
-                    if !miko_sdk::avd::process_alive(pid) {
-                        exited = true;
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-                if !exited {
-                    send(error_reply(
-                        id,
-                        &anyhow::Error::new(DiagnosticError::new(
-                            "storage.quit_timeout",
-                            "The background process did not exit cleanly",
-                        )),
-                    ));
-                    return;
-                }
-                send(json!({
-                    "id": id,
-                    "type": "progress",
-                    "job": null,
-                    "message": "Copying and verifying device data",
-                    "progress": 0.35
-                }));
-                let result = tokio::task::spawn_blocking(move || -> Result<Value> {
-                    let lease = acquire_storage_lease_with_retry(&pre.source.data)
-                        .map_err(classify_storage_io_error)?;
-                    miko_sdk::migration::ensure_avds_quiescent(&pre.source)
-                        .map_err(classify_storage_io_error)?;
-                    let socket_path = pre.source.socket();
-                    for _ in 0..10 {
-                        if !socket_path.exists() {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    let barrier =
-                        miko_sdk::legacy_barrier::LegacySocketBarrier::acquire(&socket_path)
-                            .map_err(classify_storage_io_error)?;
-                    let prepared = miko_sdk::migration::prepare_copy_flexible(
-                        &pre.source,
-                        &pre.destination,
-                        pre.qemu_img.as_deref(),
-                        &lease,
-                        &barrier,
-                    )
-                    .map_err(classify_storage_io_error)?;
-                    send(json!({
-                        "id": id,
-                        "type": "progress",
-                        "job": null,
-                        "message": "Switching data location",
-                        "progress": 0.85
-                    }));
-                    let location =
-                        miko_sdk::migration::publish_copy(&prepared, &pre.source, &lease, &barrier)
-                            .map_err(classify_storage_io_error)?;
-                    let pointer = miko_core::paths::default_location_file()?;
-                    miko_core::paths::write_location_file(&pointer, &location)?;
-                    drop(barrier);
-                    drop(lease);
-                    send(json!({
-                        "id": id,
-                        "type": "progress",
-                        "job": null,
-                        "message": "Cleaning up previous data",
-                        "progress": 0.95
-                    }));
-                    let cleanup_error = miko_sdk::migration::cleanup_source_after_activation(
-                        &pre.source,
-                        &location,
-                        &pointer,
-                    )
-                    .err()
-                    .map(|error| error.to_string());
-                    let next_paths = MikoPaths::under(&location.root);
-                    Ok(json!({
-                        "root": location.root,
-                        "data": next_paths.data,
-                        "cache": next_paths.cache,
-                        "logs": next_paths.logs,
-                        "previous_data": pre.source.data,
-                        "files": prepared.data.files,
-                        "bytes": prepared.data.bytes,
-                        "qcow_disks": prepared.qcow_disks,
-                        "source_cleaned": cleanup_error.is_none(),
-                        "cleanup_error": cleanup_error,
-                    }))
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("storage migration failed: {e}"))
-                .and_then(|res| res);
-                match result {
-                    Ok(value) => send(json!({"id": id, "type": "result", "result": value})),
-                    Err(error) => send(error_reply(id, &error)),
                 }
                 return;
             }
             let report_start = matches!(
                 request.method.as_str(),
-                "device.start" | "device.stop_task" | "file.install_task" | "device.clone_task"
+                "avo.start"
+                    | "device.start"
+                    | "device.stop"
+                    | "file.install"
+                    | "flow.run"
+                    | "script.play"
             );
             let result = client.run_with_started(&request.method, request.params, |job| {
                 if report_start {
@@ -786,15 +522,6 @@ mod tests {
         assert_eq!(reply["code"], "resource_exhausted");
         assert_eq!(reply["data"]["needed_mb"], 4096);
         assert_eq!(reply["message"], "full");
-    }
-
-    #[test]
-    fn daemon_error_keeps_snapshot_failure_marker() {
-        let error = miko_core::MikoError::sdk("save failed")
-            .with_data(json!({"operation": "quick_boot_save"}));
-        let reply = daemon_error_reply(8, &error);
-        assert_eq!(reply["code"], "sdk");
-        assert_eq!(reply["data"]["operation"], "quick_boot_save");
     }
 
     /// Old Slint/pre-M2 `gui-prefs.json` is still a JSON object with these
@@ -859,14 +586,6 @@ mod tests {
         assert!(message.is_ascii());
     }
 
-    #[tokio::test]
-    async fn preferences_do_not_block_storage() {
-        let locks = LocalStateLocks::default();
-        let _preference_write = locks.preferences.lock().await;
-        assert!(locks.storage.try_lock().is_ok());
-        assert!(locks.preferences.try_lock().is_err());
-    }
-
     #[test]
     fn log_batch_stays_bounded_and_keeps_latest_lines() {
         let mut batch = super::LogBatch::default();
@@ -893,31 +612,5 @@ mod tests {
                 .map(|entry| entry.code),
             Some("prefs.invalid_setting")
         );
-    }
-
-    #[test]
-    fn storage_errors_classify_cleanly() {
-        for (raw, expected) in [
-            ("destination already exists", "storage.destination_exists"),
-            (
-                "source and destination must not overlap",
-                "storage.destination_overlap",
-            ),
-            (
-                "insufficient destination space: need 10 bytes, have 5 bytes",
-                "storage.insufficient_space",
-            ),
-            ("qemu-img not found", "storage.missing_qemu_img"),
-            (
-                "AVD may still be running: /tmp/a.avd",
-                "storage.devices_active",
-            ),
-        ] {
-            let err = super::classify_storage_io_error(std::io::Error::other(raw));
-            assert_eq!(
-                err.downcast_ref::<DiagnosticError>().map(|e| e.code),
-                Some(expected)
-            );
-        }
     }
 }

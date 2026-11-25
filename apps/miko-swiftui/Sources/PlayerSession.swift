@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
+import UniformTypeIdentifiers
 
 /// Player-window copy in both languages (mechanism b: the same t() helper the
 /// center uses). The player window keeps its own strings in Swift because the
@@ -225,10 +226,18 @@ enum PlayerRecordingClock {
 
 // MARK: - Drag and drop
 
-/// What a file dropped on the player window does. The player bridge installs
-/// APKs and copies everything else; ZIPs are never treated as root modules here
-/// (crates/miko-ui/src/player/drop.rs, `classify_game`).
+/// Classifies app packages and other files dropped on the player window.
 enum PlayerDrop {
+    private static let packageExtensions = ["apk", "xapk", "apkm", "apks"]
+
+    static var packageTypes: [UTType] {
+        packageExtensions.compactMap { UTType(filenameExtension: $0, conformingTo: .data) }
+    }
+
+    static func isPackage(_ url: URL) -> Bool {
+        packageExtensions.contains(url.pathExtension.lowercased())
+    }
+
     enum Action: Equatable {
         case installAPK(fileName: String)
         case push(fileName: String)
@@ -241,18 +250,22 @@ enum PlayerDrop {
 
     static func classify(_ url: URL) -> Action {
         let name = url.lastPathComponent
-        if url.pathExtension.lowercased() == "apk" { return .installAPK(fileName: name) }
+        if isPackage(url) { return .installAPK(fileName: name) }
         return .push(fileName: name)
     }
 
     static func label(for action: Action, device: String, language: Int) -> Label {
         switch action {
         case .installAPK(let name):
+            let apk = name.lowercased().hasSuffix(".apk")
             return Label(
                 title: t("释放以安装 \(name)", "Release to install \(name)", language),
-                body: t(
+                body: apk ? t(
                     "将在 \(device) 上执行 adb install -r：替换已安装版本并保留数据。",
                     "adb install -r on \(device). Replaces the installed version and keeps its data.",
+                    language) : t(
+                    "将在 \(device) 上安装整合包并保留应用数据。",
+                    "Installs the app bundle on \(device) and keeps its app data.",
                     language))
         case .push(let name):
             return Label(

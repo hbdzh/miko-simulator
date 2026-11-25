@@ -85,8 +85,10 @@ impl SpawnOptions {
 /// another one.
 pub fn bundled_miko(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    [dir.join("../Helpers/miko"), dir.join("miko")]
+    let bundled = dir.parent().map(|path| path.join("Helpers/miko"));
+    bundled
         .into_iter()
+        .chain(std::iter::once(dir.join("miko")))
         .find(|p| p.is_file() && !same_file(p, exe))
 }
 
@@ -183,12 +185,23 @@ impl Client {
             .call("hello", json!({ "version": VERSION, "client": client }))
             .await?;
         c.hello = serde_json::from_value(hello).ctx(ErrorCode::Unexpected, "bad hello reply")?;
+        if c.hello.protocol != miko_core::rpc::PROTOCOL_VERSION {
+            return Err(MikoError::new(
+                ErrorCode::DaemonStale,
+                format!(
+                    "the running daemon uses protocol {}; this client requires {}",
+                    c.hello.protocol,
+                    miko_core::rpc::PROTOCOL_VERSION
+                ),
+            )
+            .with_data(json!({"daemon_protocol": c.hello.protocol})));
+        }
         Ok(c)
     }
 
     /// Connects, starting the daemon first if none is running. With
     /// `restart_stale`, a daemon of another version is asked to exit and
-    /// replaced (its running emulators are re-adopted by the new one).
+    /// replaced.
     pub async fn connect_or_spawn(
         paths: &MikoPaths,
         client: &str,
@@ -430,7 +443,7 @@ pub async fn shutdown_daemon(socket: &Path) -> MikoResult<()> {
     s.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon.shutdown\"}\n")
         .await
         .ctx(ErrorCode::Unexpected, "asking the daemon to exit")?;
-    for _ in 0..100 {
+    for _ in 0..300 {
         if !socket.exists() {
             return Ok(());
         }

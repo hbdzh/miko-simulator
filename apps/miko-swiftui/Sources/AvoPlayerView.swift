@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Shared-memory reading and IOSurface layout adapted from Avo's
+// FrameBridge.swift and SharedMemory.swift (Apache-2.0).
+import AppKit
+import IOSurface
+import MetalKit
+import Synchronization
+
+enum AvoSharedMemory {
+    private typealias ShmOpen = @convention(c) (UnsafePointer<CChar>, Int32) -> Int32
+    private static let openReadOnly = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "shm_open")
+        .map { unsafeBitCast($0, to: ShmOpen.self) }
+
+    static func open(_ name: String) -> Int32 {
+        guard let openReadOnly else { return -1 }
+        return name.withCString { openReadOnly($0, O_RDONLY) }
+    }
+}
+
+private final class AvoFrameRing {
+    let width: Int
+    let height: Int
+    let rgba: Bool
+    private let map: UnsafeMutableRawPointer
+    private let length: Int
+    private let stride: Int
+    private let offset: Int
+    private let bufferSize: Int
+
+    init?(name: String) {
+        let fd = AvoSharedMemory.open(name)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_size >= 16_384,
+              let map = mmap(nil, Int(info.st_size), PROT_READ, MAP_SHARED, fd, 0),
+              map != MAP_FAILED else { return nil }
+        func field(_ offset: Int) -> Int {
+            Int(UInt32(littleEndian: map.load(fromByteOffset: offset, as: UInt32.self)))
+        }
+        let width = field(12), height = field(16), stride = field(20)
+        let format = field(24), offset = field(32), bufferSize = field(36)
+        guard field(0) == 0x464f5641, field(4) == 1, field(28) == 3,
+              (1...8192).contains(width), (1...8192).contains(height),
+              stride >= width * 4, format <= 1, offset >= 16_384,
+              bufferSize >= stride * height, offset + 3 * bufferSize <= info.st_size else {
+            munmap(map, Int(info.st_size))
+            return nil
+        }
+        self.map = map
+        length = Int(info.st_size)
+        self.width = width
+        self.height = height
+        self.stride = stride
+        self.offset = offset
+        self.bufferSize = bufferSize
+        rgba = format == 1
+    }
+
+    deinit { munmap(map, length) }
+
+    var sequence: UInt64 {
+        let value = UInt64(littleEndian: map.load(fromByteOffset: 48, as: UInt64.self))
+        atomicMemoryFence(ordering: .acquiring)
+        return value
+    }
+
+    func copyLatest(to surface: IOSurface) -> UInt64? {
+        let published = sequence
+        let slot = Int(UInt32(littleEndian: map.load(fromByteOffset: 40, as: UInt32.self)))
+        guard published > 0, slot < 3 else { return nil }
+        let source = map.advanced(by: offset + slot * bufferSize)
+        surface.lock(options: [], seed: nil)
+        defer { surface.unlock(options: [], seed: nil) }
+        for row in 0..<height {
+            surface.baseAddress.advanced(by: row * surface.bytesPerRow)
+                .copyMemory(from: source.advanced(by: row * stride), byteCount: width * 4)
+        }
+        atomicMemoryFence(ordering: .acquiring)
+        return sequence <= published + 1 ? published : nil
+    }
+}
+
+final class AvoPlayerView: MTKView, MTKViewDelegate {
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLRenderPipelineState
+    private var ring: AvoFrameRing?
+    private var source: String?
+    private var surface: IOSurface?
+    private var texture: MTLTexture?
+    private var inFlight: MTLCommandBuffer?
+    private var shown: UInt64 = 0
+    private var shownSize = CGSize.zero
+    private var rotation: UInt32 = 0
+    private var shownRotation: UInt32 = 0
+    private var recorder: AvoScreenRecorder?
+    private var recordingNeedsFrame = false
+    var onFirstFrame: (() -> Void)?
+    var onDisplaySize: ((NSSize) -> Void)?
+
+    init(renderingWith device: MTLDevice) throws {
+        guard let queue = device.makeCommandQueue() else {
+            throw CocoaError(.featureUnsupported)
+        }
+        self.queue = queue
+        let library = try device.makeLibrary(source: Self.shaders, options: nil)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "avo_vertex")
+        descriptor.fragmentFunction = library.makeFunction(name: "avo_fragment")
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        super.init(frame: .zero, device: device)
+        colorPixelFormat = .bgra8Unorm
+        clearColor = MTLClearColorMake(0, 0, 0, 1)
+        preferredFramesPerSecond = 60
+        delegate = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("AvoPlayerView is created in code") }
+
+    func useFrame(named name: String?, rotation: UInt32) {
+        let rotated = self.rotation != rotation
+        self.rotation = rotation
+        if name == source {
+            if rotated, let ring { onDisplaySize?(logicalSize(ring)) }
+            return
+        }
+        guard let name else {
+            finishRecording()
+            ring = nil
+            surface = nil
+            texture = nil
+            source = nil
+            shown = 0
+            return
+        }
+        guard let ring = AvoFrameRing(name: name), let device else { return }
+        let stride = (ring.width * 4 + 63) / 64 * 64
+        let properties: [IOSurfacePropertyKey: any Sendable] = [
+            .width: ring.width, .height: ring.height, .bytesPerElement: 4,
+            .bytesPerRow: stride, .allocSize: stride * ring.height,
+            .pixelFormat: ring.rgba ? 0x5247_4241 : 0x4247_5241,
+        ]
+        guard let surface = IOSurface(properties: properties) else { return }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: ring.rgba ? .rgba8Unorm : .bgra8Unorm,
+            width: ring.width, height: ring.height, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else { return }
+        self.ring = ring
+        self.surface = surface
+        self.texture = texture
+        source = name
+        shown = 0
+        onDisplaySize?(logicalSize(ring))
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func startRecording(url: URL, audio: AvoAudioTap?, completion: @escaping (Result<AvoScreenRecorder.Saved, Error>) -> Void) throws {
+        guard let device, let ring, ring.sequence > 0 else { throw CocoaError(.fileReadUnknown) }
+        recorder = try AvoScreenRecorder(url: url, size: logicalSize(ring), device: device, tap: audio) { [weak self] writer, result in
+            if let self, self.recorder === writer {
+                self.recorder = nil
+                self.recordingNeedsFrame = false
+            }
+            completion(result)
+        }
+        recordingNeedsFrame = true
+        draw(in: self)
+    }
+
+    func finishRecording() { recorder?.finish() }
+
+    func draw(in view: MTKView) {
+        if let inFlight, inFlight.status != .completed, inFlight.status != .error { return }
+        let visible = !isHiddenOrHasHiddenAncestor && window?.isMiniaturized == false
+        guard let ring, let surface, let texture, ring.sequence > 0, visible || recorder != nil,
+              ring.sequence != shown || drawableSize != shownSize || rotation != shownRotation || recordingNeedsFrame else { return }
+        guard let sequence = ring.copyLatest(to: surface),
+              let commands = queue.makeCommandBuffer() else { return }
+        if visible, let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
+           render(texture, into: pass, size: drawableSize, commands: commands) {
+            commands.present(drawable)
+        } else if recorder == nil { return }
+        if let recorder, let target = recorder.target() {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = target.texture
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = clearColor
+            let size = CGSize(width: target.texture.width, height: target.texture.height)
+            if render(texture, into: pass, size: size, commands: commands) {
+                recordingNeedsFrame = false
+                recorder.append(target, after: commands)
+            } else {
+                recorder.drop()
+            }
+        }
+        commands.commit()
+        inFlight = commands
+        let first = shown == 0
+        shown = sequence
+        shownSize = drawableSize
+        shownRotation = rotation
+        if first { onFirstFrame?() }
+    }
+
+    private func render(_ texture: MTLTexture, into pass: MTLRenderPassDescriptor,
+                        size: CGSize, commands: MTLCommandBuffer) -> Bool {
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        let rect = contentRect(in: size)
+        encoder.setViewport(MTLViewport(originX: rect.minX, originY: rect.minY,
+                                        width: rect.width, height: rect.height, znear: 0, zfar: 1))
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentTexture(texture, index: 0)
+        var turns = rotation
+        encoder.setFragmentBytes(&turns, length: MemoryLayout<UInt32>.size, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+        return true
+    }
+
+    private func contentRect(in size: CGSize) -> CGRect {
+        guard let ring else { return .zero }
+        let logical = logicalSize(ring)
+        let scale = min(size.width / logical.width, size.height / logical.height)
+        let width = logical.width * scale, height = logical.height * scale
+        return CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2,
+                      width: width, height: height)
+    }
+
+    private func logicalSize(_ ring: AvoFrameRing) -> NSSize {
+        rotation % 2 == 0 ? NSSize(width: ring.width, height: ring.height)
+            : NSSize(width: ring.height, height: ring.width)
+    }
+
+    private static let shaders = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Vertex { float4 position [[position]]; float2 uv; };
+        vertex Vertex avo_vertex(uint i [[vertex_id]]) {
+            float2 uv = float2(i & 1, i >> 1);
+            return { float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), uv };
+        }
+        fragment half4 avo_fragment(Vertex v [[stage_in]], texture2d<half> frame [[texture(0)]],
+                                    constant uint &rotation [[buffer(0)]]) {
+            constexpr sampler s(filter::linear, address::clamp_to_edge);
+            float2 uv = v.uv;
+            if (rotation == 1) uv = float2(1 - v.uv.y, v.uv.x);
+            else if (rotation == 2) uv = 1 - v.uv;
+            else if (rotation == 3) uv = float2(v.uv.y, 1 - v.uv.x);
+            return half4(frame.sample(s, uv).rgb, 1);
+        }
+        """
+}

@@ -76,6 +76,7 @@ impl DeviceLocks {
         }
     }
 
+    #[cfg(test)]
     pub fn is_locked(&self, device: Uuid) -> bool {
         self.held
             .lock()

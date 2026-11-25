@@ -30,6 +30,17 @@ Record any non-obvious source you used, so provenance can be audited later.
 
 | Date | Stream | Source | What it informed |
 |---|---|---|---|
+| 2026-11-24 | Avo M1 | Avo 的 Apache-2.0 宿主实现 `FrameBridge.swift`、`SharedMemory.swift`、`ADBAuthGate.swift`，以及 `avo-vmm` 的公开控制与共享帧协议 | 移植共享帧读取、IOSurface 布局和 ADB 握手，使用本机安装的 Avo 运行时。 |
+| 2026-11-24 | Avo M2 | Avo 的 BSD-3-Clause 引擎 `vmm/src/sparse.rs` 和 `virtio/input.rs` 的公开输入协议 | 准备 Android sparse 镜像的 raw 模板并使用 Avo 虚拟手柄状态格式。 |
+| 2026-11-25 | Avo M3 修复 | Avo 的 Apache-2.0 `guest/clipboard/src/com/avodroid/clipboard/Main.java` | 参考 IClipboard 接口，生成只负责设置 Android 剪贴板的小型 DEX。源文件和构建脚本位于 `crates/miko-backend/guest/`，日常 Rust 构建直接嵌入 DEX。 |
+| 2026-11-25 | Avo P0 | Avo 的 `DisplayView.swift`、`HostAgent.swift`、`FrameBridge.swift`、`guest/clipboard` 和 `guest/bridge-agent`，以及 Android 的 [ClipboardService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android16-release/services/core/java/com/android/server/clipboard/ClipboardService.java) 和 [UiAutomation](https://android.googlesource.com/platform/frameworks/base/+/master/core/java/android/app/UiAutomation.java) | 适配 Mac 编辑快捷键、daemon 共享内存抓帧和独立 vsock Guest Helper。日常 Rust 构建直接嵌入配套 DEX 和 arm64 JNI 库，源文件及再生成脚本在 `crates/miko-backend/guest/`。 |
+| 2026-11-25 | Avo P2 | Avo 的 `engine/hvf/vmm/src/gnss.rs`、`camera.rs`、`CameraFeed.swift`、`MacState.swift` 和 `guest/macstate` | 调用原生 GNSS 和相机控制协议，复用 Android 系统语言更新方式。 |
+| 2026-11-25 | Avo Guest HAL | Apache-2.0 的 `GuestComposer.swift` 和 `GuestCamera.swift` | 移植上游针对 AOSP Cuttlefish `16644040` 的兼容修复。仅在原文件和修复副本的 SHA-256 均匹配时挂载副本，挂载随本次 VM 运行结束。 |
+| 2026-11-25 | 逻辑显示坐标 | AOSP [LogicalDisplay](https://android.googlesource.com/platform/frameworks/base/+/61f01fe56bd8464acf3141212371a9176f3d6c9b/services/core/java/com/android/server/display/LogicalDisplay.java) | 按 Android 的居中显示区域将逻辑控件坐标投影到 scanout。 |
+| 2026-11-25 | Avo P1 | Avo 的 Apache-2.0 `SharedFolderBridge.swift`、`PackageInspector.swift` 和 `InstallPipeline.swift` | 移植 `avo_shared` 在 Android 媒体存储的挂载方式，复用 miko 的 ZIP、二进制 manifest 和 ADB 安装工具完成分包选择和 OBB 安装。 |
+| 2026-11-25 | Android 共享存储 | AOSP vold 的 [Utils.cpp](https://android.googlesource.com/platform/system/vold/+/master/Utils.cpp) 和 [EmulatedVolume.cpp](https://android.googlesource.com/platform/system/vold/+/refs/heads/main/model/EmulatedVolume.cpp)，以及隔离 VM 的挂载检查 | 对使用独立底层存储视图的镜像补齐 `avo_shared` 的绑定，维持 Android 的 FUSE 访问路径。 |
+| 2026-11-25 | Avo P1 录屏 | Avo 的 Apache-2.0 `ScreenRecorder.swift`、`RecordingAudio.swift` 和 `CaptureAudio.swift`，以及 `virtio/sound/tap.rs` 的公开共享内存布局 | 复用 Metal 帧和 virtio-snd 音频的宿主时钟，使用 AVAssetWriter 输出 MP4。 |
+| 2026-11-25 | Avo P1 输入与画质 | Avo 的 Apache-2.0 `EngineGamepad.swift` 和 `HostAgent.swift`，以及引擎 `display` 公开控制命令 | 通过 Android 的 virtio_input 驱动绑定虚拟手柄，由 scanout 布局反馈确认原地分辨率更新。 |
 | 2026-11-23 | Gamepad native host | macOS SDK 的 GameController、CoreHaptics 和 IOKit 公开接口；Android SDK `uinput` 反馈 | 使用单一 GameController 输入源和物理震动输出；IOKit 仅用于匹配手柄身份元数据。真实手柄和游戏兼容性尚未验证。 |
 | 2026-11-23 | Gamepad follower | Android 36 临时模拟器、SDK `InputDevice` / `Vibrator` API、播放器桥跟随端实现 | 验证跟随端 `uinput` 注册、按键与摇杆状态及震动启停输出；物理手柄驱动没有参与验证。 |
 | 2026-11-23 | Gamepad uinput | Android SDK `uinput` 公开命令及 Android 36 临时模拟器运行结果 | 独立验证虚拟手柄的按键、轴与震动启停事件；主控原生转发已接入，真实手柄驱动尚未接入。 |

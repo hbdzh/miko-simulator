@@ -3,7 +3,6 @@
 //! Studio's SDK and `~/.android` are never touched.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use miko_core::{ErrorCode, MikoError, MikoPaths, MikoResult, ResultExt};
 use serde::Serialize;
@@ -174,22 +173,10 @@ fn remove(p: &Path, home: &Path, removed: &mut Vec<PathBuf>) -> MikoResult<()> {
 pub struct Report {
     pub stopped_devices: Vec<String>,
     pub daemon_stopped: bool,
-    pub killed_emulators: Vec<u32>,
     pub mcp: Vec<McpCleanup>,
     pub removed: Vec<PathBuf>,
     pub kept: Vec<PathBuf>,
     pub purged: bool,
-}
-
-async fn alive(pid: u32) -> bool {
-    miko_backend::aosp::process_alive(pid).await
-}
-
-async fn kill(pid: u32, signal: &str) {
-    let _ = tokio::process::Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .await;
 }
 
 pub async fn run(paths: &MikoPaths, home: &Path, purge: bool) -> MikoResult<Report> {
@@ -199,55 +186,21 @@ pub async fn run(paths: &MikoPaths, home: &Path, purge: bool) -> MikoResult<Repo
     };
     let socket = paths.socket();
 
-    // 1. Stop devices gracefully through the daemon, then the daemon.
     if socket.exists() {
-        if let Ok(client) = miko_client::Client::connect(&socket, "cli").await
-            && let Ok(list) = client.call("device.list", serde_json::json!({})).await
-        {
-            for d in list.as_array().into_iter().flatten() {
-                let (Some(name), Some(state)) = (d["name"].as_str(), d["status"]["state"].as_str())
-                else {
-                    continue;
-                };
-                if !matches!(state, "stopped" | "crashed")
-                    && client
-                        .call("device.stop", serde_json::json!({ "device": name }))
-                        .await
-                        .is_ok()
-                {
-                    report.stopped_devices.push(name.to_string());
-                }
-            }
-        }
-        report.daemon_stopped = miko_client::shutdown_daemon(&socket).await.is_ok();
-        let _ = std::fs::remove_file(&socket);
+        let client = miko_client::Client::connect(&socket, "cli").await?;
+        let list = client.call("avo.list", serde_json::json!({})).await?;
+        client.call("daemon.quit", serde_json::json!({})).await?;
+        report.stopped_devices = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|device| device["device"].as_str().map(str::to_owned))
+            .collect();
+        report.daemon_stopped = true;
     }
 
-    // 2. Anything still running a Miko AVD (e.g. after a crashed daemon).
-    for d in miko_backend::discovery::scan() {
-        let Some(info) = miko_backend::adopt::instance_from(&d, &paths.avd_home()) else {
-            continue;
-        };
-        if !alive(info.pid).await {
-            continue;
-        }
-        kill(info.pid, "-TERM").await;
-        for _ in 0..50 {
-            if !alive(info.pid).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        if alive(info.pid).await {
-            kill(info.pid, "-KILL").await;
-        }
-        report.killed_emulators.push(info.pid);
-    }
-
-    // 3. MCP entries (D31).
     report.mcp = clean_mcp_configs(home);
 
-    // 4. Files.
     remove(&paths.cache, home, &mut report.removed)?;
     remove(&paths.logs, home, &mut report.removed)?;
     if purge {

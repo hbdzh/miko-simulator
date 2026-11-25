@@ -20,7 +20,7 @@ pub const MAX_SCRIPT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Editable action list and script metadata. Raw input events are expanded
 /// only when validating or playing the recording.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ActionDocument {
     metadata: Script,
     pub actions: Vec<crate::Action>,

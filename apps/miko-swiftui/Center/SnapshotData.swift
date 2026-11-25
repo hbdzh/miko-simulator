@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Snapshot wire types, sorting, formatting and the D29 refusal rules, split
-// out of SnapshotDialogs.swift so they are testable without SwiftUI. The
+// Snapshot wire types, sorting, formatting and the D29 refusal rules. The
 // Slint reference is crates/miko-ui/src/snapshots/mod.rs.
 import Foundation
 

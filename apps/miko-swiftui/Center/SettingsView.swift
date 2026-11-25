@@ -283,7 +283,10 @@ struct SettingsView: View {
                     switch result { case .success: message = model.text("下载缓存已清理。", "Download cache cleared."); load(); case .failure(let failure): message = failure.localizedDescription }
                 }
             }
-        } message: { Text("已下载的缓存文件会被删除，之后需要时可能重新下载。设备数据和快照不会删除。") }
+        } message: {
+            Text(model.text("清理后的文件可按需重新下载，设备数据会保留。",
+                            "Cleared files can be downloaded again when needed. Device data is kept."))
+        }
         .alert(model.text("迁移设备数据？", "Migrate device data?"),
                isPresented: Binding(get: { pendingStorageMigration != nil },
                                     set: { if !$0 { pendingStorageMigration = nil } }),
@@ -481,35 +484,6 @@ struct SettingsView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(WbColor.textPrimary)
 
-            HStack(alignment: .center, spacing: WbSpace.md) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(model.text("停止设备时保存快速启动快照", "Save quick-boot snapshot when stopping"))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(WbColor.textPrimary)
-                    Text(model.text("关闭后，停止设备时仅保存必要状态。", "When off, only essential state is saved on stop."))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(WbColor.textSecondary)
-                }
-                Spacer(minLength: WbSpace.sm)
-                HStack(spacing: 10) {
-                    Text(policy.quickBoot ? model.text("开启", "On") : model.text("关闭", "Off"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(policy.quickBoot ? WbColor.positive : WbColor.textSecondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(
-                            policy.quickBoot ? WbColor.positive.opacity(0.14) : Color.primary.opacity(0.06),
-                            in: Capsule()
-                        )
-                    Toggle(model.text("停止设备时保存快速启动快照", "Save quick-boot snapshot when stopping"), isOn: $policy.quickBoot)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .tint(WbColor.positive)
-                }
-            }
-
-            Divider().opacity(0.65)
-
             policyNumericRow(
                 title: model.text("模拟器总内存预算", "Total emulator memory budget"),
                 subtitle: model.text("所有设备共享的内存使用上限。", "Combined memory limit shared across all devices."),
@@ -519,19 +493,8 @@ struct SettingsView: View {
                 accessibilityLabel: model.text("模拟器总内存预算 (%)", "Total emulator memory budget (%)")
             )
 
-            Divider().opacity(0.65)
-
-            policyNumericRow(
-                title: model.text("自动休眠", "Idle sleep"),
-                subtitle: model.text("设备空闲达到设定时间后自动休眠，0 表示关闭。", "Sleep idle devices after this time; 0 disables it."),
-                text: $policy.idleMinutes,
-                unit: model.text("分钟", "min"),
-                field: .idle,
-                accessibilityLabel: model.text("自动休眠（分钟）", "Idle sleep (minutes)")
-            )
-
             if loaded && policy.parameters == nil {
-                Label(model.text("内存预算须为 10–100%，休眠分钟数须为非负整数。", "Use a 10–100% budget and a nonnegative whole number of idle minutes."), systemImage: WbIcon.warning)
+                Label(model.text("内存预算须为 10–100%。", "Use a 10–100% memory budget."), systemImage: WbIcon.warning)
                     .wbFont(WbType.caption).foregroundStyle(WbColor.negative)
             }
         }
@@ -541,9 +504,6 @@ struct SettingsView: View {
         .modifier(OnboardingCardMaterial())
         SettingsSection {
             HStack(alignment: .center, spacing: WbSpace.md) {
-                Text(model.text("快速启动和休眠策略也适用于未单独覆盖设置的已有设备。", "Quick boot and idle sleep also apply to existing devices that follow global settings."))
-                    .wbFont(WbType.caption)
-                    .foregroundStyle(WbColor.textSecondary)
                 Spacer(minLength: WbSpace.sm)
                 if policyDirty {
                     Text(model.text("有未保存的更改", "Unsaved changes"))
@@ -551,7 +511,7 @@ struct SettingsView: View {
                 }
                 Button(model.text("保存设置", "Save settings")) {
                     guard let parameters = policy.parameters else {
-                        message = model.text("内存预算必须为 10–100%，自动休眠时间必须为非负整数。", "Memory budget must be 10–100%; idle sleep must be a nonnegative integer."); return
+                        message = model.text("内存预算必须为 10–100%。", "Memory budget must be 10–100%."); return
                     }
                     let submittedPolicy = policy
                     saving = true

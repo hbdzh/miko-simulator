@@ -1,28 +1,18 @@
-//! Miko daemon: command registry, JSON-RPC 2.0 server, jobs, events and
-//! per-device locks. Registers the core provider plus any provider handed to
-//! the builder (`miko-widgets`, `miko-root`).
+//! Miko's Avo device supervisor and JSON-RPC daemon.
 
-pub mod budget;
-pub mod bundle;
-pub mod core_provider;
+mod avo;
+mod avo_images;
 mod flow;
 mod flow_device;
-pub mod hibernate;
-pub mod idle;
-mod input_ownership;
-pub mod input_sync;
 pub mod jobs;
-pub mod leases;
-pub mod lifecycle;
-pub mod locks;
-pub mod pool;
+mod lifecycle;
+mod locks;
 pub mod protocol_doc;
 pub mod registry;
 pub use miko_core::rpc;
 pub mod server;
-pub mod state;
-pub mod store;
-pub mod sync;
+mod state;
+#[doc(hidden)]
 pub mod testing;
 pub mod validate;
 
@@ -30,7 +20,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use miko_backend::Backend;
 use miko_core::MikoResult;
 use miko_core::provider::CommandProvider;
 
@@ -43,7 +32,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Daemon {
     pub(crate) state: Arc<State>,
+    pub(crate) avo: Arc<avo::AvoProvider>,
     pub(crate) jobs: Arc<jobs::JobManager>,
+    pub(crate) locks: locks::DeviceLocks,
     idle_timeout: Option<std::time::Duration>,
     /// Fired by `daemon.shutdown`.
     pub(crate) stop: tokio::sync::Notify,
@@ -69,10 +60,8 @@ impl std::fmt::Debug for Daemon {
 
 pub struct DaemonBuilder {
     config: DaemonConfig,
-    backend: Arc<dyn Backend>,
     providers: Vec<Arc<dyn CommandProvider>>,
     version: Option<String>,
-    host_memory: Option<miko_sdk::host::HostMemory>,
 }
 
 impl DaemonBuilder {
@@ -88,32 +77,23 @@ impl DaemonBuilder {
         self
     }
 
-    /// Pretends the host has this much RAM (budget tests).
-    pub fn host_memory(mut self, m: miko_sdk::host::HostMemory) -> Self {
-        self.host_memory = Some(m);
-        self
-    }
-
     pub fn build(self) -> MikoResult<Arc<Daemon>> {
         let idle_timeout = self.config.idle_timeout;
-        let state = State::new(self.config, self.backend, self.host_memory)?;
+        let avo = Arc::new(avo::AvoProvider::default());
+        let state = Arc::new(State::new(self.config.paths, avo.clone()));
         let jobs = Arc::new(jobs::JobManager::new());
         let mut registry = Registry::new();
-        let core: Arc<dyn CommandProvider> =
-            Arc::new(core_provider::CoreProvider::new(state.clone()));
-        registry.register(core)?;
         registry.register(Arc::new(jobs::JobsProvider::new(jobs.clone())))?;
-        registry.register(Arc::new(pool::PoolProvider::new(state.clone())))?;
-        registry.register(Arc::new(sync::SyncProvider::new(state.clone())))?;
-        registry.register(Arc::new(input_sync::InputSyncProvider::new(state.clone())))?;
-        registry.register(Arc::new(flow::FlowProvider::default()))?;
+        registry.register(Arc::new(flow::FlowProvider::with_avo(avo.clone())))?;
+        registry.register(avo.clone())?;
         for p in self.providers {
             registry.register(p)?;
         }
-        state.set_providers(registry.providers().to_vec());
         Ok(Arc::new(Daemon {
             state,
+            avo,
             jobs,
+            locks: locks::DeviceLocks::default(),
             idle_timeout,
             stop: tokio::sync::Notify::new(),
             closing: tokio::sync::watch::channel(false).0,
@@ -128,13 +108,11 @@ impl DaemonBuilder {
 }
 
 impl Daemon {
-    pub fn builder(config: DaemonConfig, backend: Arc<dyn Backend>) -> DaemonBuilder {
+    pub fn builder(config: DaemonConfig) -> DaemonBuilder {
         DaemonBuilder {
             config,
-            backend,
             providers: Vec::new(),
             version: None,
-            host_memory: None,
         }
     }
 
@@ -154,10 +132,11 @@ impl Daemon {
         id
     }
 
-    /// The connection's pool leases start their grace period (D42).
-    pub(crate) fn client_disconnected(&self, conn: u64) {
+    /// Releases the input held by this connection.
+    pub(crate) async fn client_disconnected(&self, conn: u64) {
         self.clients.fetch_sub(1, Ordering::Relaxed);
         self.state.connection_closed(conn);
+        self.avo.disconnected(conn).await;
     }
 
     pub fn client_count(&self) -> usize {
@@ -168,43 +147,21 @@ impl Daemon {
         &self.jobs
     }
 
-    /// No running devices, no connected clients, no active jobs and no pool
-    /// leases (D4).
     pub fn is_idle(&self) -> bool {
-        self.state.running_count() == 0
-            && self.client_count() == 0
-            && self.jobs.active() == 0
-            && self.state.lease_count() == 0
+        self.avo.is_idle() && self.client_count() == 0 && self.jobs.active() == 0
     }
 
-    /// Binds the socket, re-adopts running emulators and serves until
-    /// `shutdown` resolves or the daemon has been idle for `idle_timeout`.
-    /// The socket file is removed on exit.
+    /// Binds the socket and serves until shutdown or the configured idle timeout.
     pub async fn serve(self: Arc<Self>, shutdown: impl Future<Output = ()>) -> MikoResult<()> {
         let path = self.state.paths.socket();
+        std::fs::create_dir_all(&self.state.paths.data).map_err(|error| {
+            miko_core::MikoError::unexpected(format!("creating Miko data directory: {error}"))
+        })?;
+        let _lease = miko_core::storage_lease::StorageLease::acquire(&self.state.paths.data)
+            .map_err(|error| {
+                miko_core::MikoError::busy(format!("cannot open Miko storage: {error}"))
+            })?;
         let listener = server::bind(&path)?;
-        let lease = match miko_core::storage_lease::StorageLease::acquire(&self.state.paths.data) {
-            Ok(lease) => lease,
-            Err(error) => {
-                drop(listener);
-                let _ = std::fs::remove_file(&path);
-                return Err(miko_core::MikoError::busy(format!(
-                    "cannot open Miko storage: {error}"
-                )));
-            }
-        };
-        if self.state.storage_lease.set(lease).is_err() {
-            drop(listener);
-            let _ = std::fs::remove_file(&path);
-            return Err(miko_core::MikoError::busy("daemon is already serving"));
-        }
-        // Commit recovery only while owning the storage lease, before serving.
-        if let Err(error) = self.state.save_leases() {
-            drop(listener);
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
-        }
-        self.state.adopt_running().await;
         tracing::info!(socket = %path.display(), version = %self.version, "daemon listening");
         let idle = {
             let me = self.clone();
@@ -216,33 +173,13 @@ impl Daemon {
                 }
             }
         };
-        let sampler = {
-            let state = self.state.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(budget::SAMPLE_EVERY);
-                loop {
-                    tick.tick().await;
-                    state.sample_footprints().await;
-                }
-            })
-        };
-        let hibernator = {
-            let state = self.state.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(idle::CHECK_EVERY);
-                loop {
-                    tick.tick().await;
-                    state.auto_hibernate(std::time::Instant::now()).await;
-                }
-            })
-        };
         let reaper = {
-            let state = self.state.clone();
+            let avo = self.avo.clone();
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(leases::REAP_EVERY);
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 loop {
                     tick.tick().await;
-                    state.reap(chrono::Utc::now()).await;
+                    avo.reap().await;
                 }
             })
         };
@@ -267,11 +204,16 @@ impl Daemon {
                 },
             }
         }
-        sampler.abort();
-        hibernator.abort();
         reaper.abort();
-        let _ = std::fs::remove_file(&path);
+        self.quitting.store(true, Ordering::Release);
         self.closing.send_replace(true);
+        {
+            let _gate = self.command_gate.write().await;
+            self.jobs.cancel_all();
+        }
+        self.avo.stop().await;
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
         Ok(())
     }
 }

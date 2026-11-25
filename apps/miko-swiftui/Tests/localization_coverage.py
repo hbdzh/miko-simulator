@@ -1287,13 +1287,13 @@ def collect_sources() -> tuple[list[Source], list[Source], list[str]]:
     swift: list[Source] = []
     rust: list[Source] = []
     missing: list[str] = []
-    for sub in ("Center", "Sources", "Player"):
-        folder = APP_DIR / sub
-        if not folder.is_dir():
-            missing.append(str(folder))
+    manifest = APP_DIR / "production-sources.txt"
+    for relative_path in manifest.read_text(encoding="utf-8").splitlines():
+        path = APP_DIR / relative_path
+        if not path.is_file():
+            missing.append(str(path))
             continue
-        for path in sorted(folder.glob("*.swift")):
-            swift.append(build_source(path, _rel(path)))
+        swift.append(build_source(path, _rel(path)))
     bridge = APP_DIR / "bridge"
     if not bridge.is_dir():
         missing.append(str(bridge))
@@ -1311,7 +1311,7 @@ def _rel(path: Path) -> str:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Localization gate for the SwiftUI prototype")
+    parser = argparse.ArgumentParser(description="Localization gate for the shipped SwiftUI application")
     parser.add_argument(
         "--self-test",
         action="store_true",

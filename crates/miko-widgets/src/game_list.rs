@@ -203,13 +203,13 @@ pub async fn list(ctx: &CallCtx, p: DeviceParams) -> MikoResult<Value> {
     let adb = t.adb();
     let packages = adb.shell("pm list packages -3").await?;
     let launchers = adb.shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER").await?;
-    let aapt = find_aapt(&t.info.adb_path).or_else(|| find_aapt_root(&t.device.sdk_root));
+    let aapt = find_aapt(&t.info.adb_path);
     let cache = ctx
         .daemon
         .paths()
         .cache
         .join("game-icons")
-        .join(t.device.id.to_string());
+        .join(t.name.to_ascii_lowercase());
     let mut apps = Vec::new();
     let mut incomplete_metadata = false;
     for package in launchable_packages(&packages, &launchers) {
@@ -233,7 +233,7 @@ pub async fn list(ctx: &CallCtx, p: DeviceParams) -> MikoResult<Value> {
     }
     apps.sort_by_key(|entry| entry["name"].as_str().unwrap_or_default().to_lowercase());
     Ok(
-        json!({"device": t.device.id, "apps": apps, "metadata_available": aapt.is_some(), "incomplete_metadata": incomplete_metadata}),
+        json!({"device": t.name, "apps": apps, "metadata_available": aapt.is_some(), "incomplete_metadata": incomplete_metadata}),
     )
 }
 
@@ -275,13 +275,10 @@ mod tests {
             .find_map(|line| line.strip_prefix("package:"))
             .unwrap();
         let info = ConnectInfo {
-            device: uuid::Uuid::nil(),
-            grpc_endpoint: String::new(),
-            grpc_port: 0,
-            grpc_token: String::new(),
+            boot_id: uuid::Uuid::nil(),
+            frame: None,
             adb_serial: serial,
             adb_path: adb_path.clone(),
-            console_port: 0,
         };
         let cache = tempfile::tempdir().unwrap();
         let (label, icon) = metadata(

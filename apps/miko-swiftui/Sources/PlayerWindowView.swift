@@ -388,8 +388,8 @@ struct ContentView: View {
             if transport.stoppingDevice {
                 ProgressView().controlSize(.small)
                 Text(t("正在停止设备…", "Stopping the device…", language)).wbFont(WbType.body)
-                Text(t("正在等待模拟器退出，保存快速启动状态可能需要一些时间。",
-                       "Waiting for the emulator to exit. Saving quick-boot state may take some time.", language))
+                Text(t("正在等待模拟器退出。",
+                       "Waiting for the emulator to exit.", language))
                     .wbFont(WbType.caption).foregroundStyle(Color.white.opacity(0.72)).multilineTextAlignment(.center)
             } else { switch linkState {
             case .running:
@@ -873,6 +873,17 @@ struct ContentView: View {
                         Label(t("画面原始像素大小", "Original pixel size", language), systemImage: chrome.pixelPerfect ? "checkmark" : WbIcon.pixelPerfect)
                     }
                     .disabled(!linkState.isRunning)
+                    if let session = transport.avoSession {
+                        Picker(t("画质", "Display quality", language), selection: Binding(
+                            get: { transport.windowQuality },
+                            set: { session.setWindowQuality($0) }
+                        )) {
+                            Text(t("流畅", "Smooth", language)).tag(UInt8(0))
+                            Text(t("清晰", "Sharp", language)).tag(UInt8(1))
+                            Text(t("节能", "Power saving", language)).tag(UInt8(2))
+                        }
+                        .disabled(!linkState.isRunning || transport.windowQualityPending)
+                    }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: PlayerChromeMetrics.toolGlyph, weight: .medium))
@@ -1503,7 +1514,7 @@ private struct KeyMappingSidePanel: View {
                                 Text(t("取消位置 Y：\(Int(binding.endY * 100))%", "Cancel Y: \(Int(binding.endY * 100))%", language)).font(.caption)
                                 Slider(value: Binding(get: { binding.endY }, set: { _ = mapping.setAim(key: key, rotation: rotation, sensitivity: binding.sensitivity, radius: binding.aimRadius, cancelX: binding.endX, cancelY: $0) }), in: 0...1)
                             } else {
-                                Text(MappingKey.isGamepad(key) ? t("按绑定手柄键切换视角，使用右摇杆移动。", "Toggle the view with the bound button and move with the right stick.", language) : t("按绑定键捕获或释放鼠标。", "Press the bound key to capture or release the mouse.", language)).font(.caption).foregroundStyle(.secondary)
+                                Text(MappingKey.isGamepad(key) ? t("按绑定手柄键切换视角，使用右摇杆移动。", "Toggle the view with the bound button and move with the right stick.", language) : t("按绑定键切换鼠标捕获，按 Esc 释放。", "Toggle mouse capture with the bound key. Press Esc to release.", language)).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                     }.padding(12)

@@ -62,7 +62,6 @@ extension CenterModel {
         case .restartDevice(let id): restart(id)
         case .editDevice(let id): presentDeviceSheet(.edit, device: id)
         case .deleteDevice(let id): requestDeletion(id)
-        case .snapshots(let id): select(id); present(.snapshots)
         case .folderSync(let id):
             if selected != id { select(id) }
             present(.folderSync)

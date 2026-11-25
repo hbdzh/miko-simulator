@@ -1,10 +1,12 @@
 //! Device I/O for workflow jobs. All injected downs are tracked for release.
-use miko_adb::Adb;
+use crate::avo::{AvoProvider, InputEvent, InputOwner, UiDump};
+#[cfg(test)]
+use miko_adb::display_orientation;
 use miko_automation::{
     Event, FlowAction, Image, Locator, Point, ScriptStore, find_template_cancellable, find_ui,
+    find_ui_json,
 };
-use miko_core::{Cancel, ConnectInfo, MikoError, MikoResult};
-use miko_proto::{Controller, control as pb};
+use miko_core::{Cancel, DisplaySize, MikoError, MikoResult};
 use std::{
     path::PathBuf,
     sync::{
@@ -15,11 +17,6 @@ use std::{
 };
 use tokio::time::Instant;
 
-#[derive(Clone)]
-enum Held {
-    Touch(i32, i32, i32),
-    Key(i32, i32, String),
-}
 struct MatchCancellation(Arc<AtomicBool>);
 impl Drop for MatchCancellation {
     fn drop(&mut self) {
@@ -47,52 +44,57 @@ fn finish_action(
     };
     release.map_err(fatal_input).and(result)
 }
-pub struct FlowDevice {
-    adb: Adb,
-    controller: Controller,
+pub struct FlowDevice<'a> {
+    provider: &'a AvoProvider,
+    boot: uuid::Uuid,
+    run: uuid::Uuid,
     data: PathBuf,
-    held: Vec<Held>,
+    touches: std::collections::BTreeSet<i32>,
+    keys: std::collections::BTreeSet<String>,
     panel: Option<(u32, u32, u32)>,
     input_attempted: bool,
 }
-impl FlowDevice {
-    pub async fn new(info: ConnectInfo, data: PathBuf) -> MikoResult<Self> {
-        let controller = miko_backend::grpc::connect_port(info.grpc_port, &info.grpc_token)
-            .await?
-            .0;
-        let adb = Adb::new(&info.adb_path)
-            .device(&info.adb_serial)
-            .with_timeout(Duration::from_secs(60));
-        Ok(Self {
-            adb,
-            controller,
+
+impl<'a> FlowDevice<'a> {
+    pub(crate) fn new(
+        provider: &'a AvoProvider,
+        boot: uuid::Uuid,
+        run: uuid::Uuid,
+        data: PathBuf,
+    ) -> Self {
+        Self {
+            provider,
+            boot,
+            run,
             data,
-            held: vec![],
+            touches: Default::default(),
+            keys: Default::default(),
             panel: None,
             input_attempted: false,
-        })
+        }
     }
+
+    async fn input(&self, event: InputEvent) -> MikoResult<()> {
+        self.provider
+            .submit(self.boot, InputOwner::Flow(self.run), event)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn reconnect(&mut self) -> MikoResult<()> {
+        self.provider.geometry(self.boot).await?;
+        self.panel = None;
+        Ok(())
+    }
+
     async fn dimensions(&self) -> MikoResult<(u32, u32, u32)> {
-        let output = self.adb.shell("wm size").await?;
-        let parse = |label: &str| {
-            output.lines().find_map(|line| {
-                let (w, h) = line.trim().strip_prefix(label)?.trim().split_once('x')?;
-                Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
-            })
-        };
-        let (w, h) = parse("Override size:")
-            .or_else(|| parse("Physical size:"))
-            .ok_or_else(|| MikoError::unexpected("cannot read display size"))?;
-        let orientation = self.adb.shell("dumpsys display").await?;
-        let rotation = display_orientation(&orientation)
-            .ok_or_else(|| MikoError::unexpected("cannot read display orientation"))?;
-        Ok((w, h, rotation))
+        self.provider.geometry(self.boot).await
     }
     fn position(p: Point, (w, h, r): (u32, u32, u32)) -> MikoResult<(i32, i32)> {
         if w == 0 || h == 0 {
             return Err(MikoError::unexpected("empty display"));
         }
-        let (sw, sh) = if r % 2 == 0 { (w, h) } else { (h, w) };
+        let (sw, sh) = if r.is_multiple_of(2) { (w, h) } else { (h, w) };
         let x = (p.x * f64::from(sw)).min(f64::from(sw - 1)) as i32;
         let y = (p.y * f64::from(sh)).min(f64::from(sh - 1)) as i32;
         let (right, bottom) = (w as i32 - 1, h as i32 - 1);
@@ -103,173 +105,72 @@ impl FlowDevice {
             _ => (x, y),
         })
     }
-    async fn touch_at(&mut self, id: i32, x: i32, y: i32, down: bool) -> MikoResult<()> {
-        if down {
-            if let Some(held) = self
-                .held
-                .iter_mut()
-                .find(|h| matches!(h,Held::Touch(i,_,_) if *i == id))
-            {
-                *held = Held::Touch(id, x, y);
-            } else {
-                self.held.push(Held::Touch(id, x, y));
-            }
-        }
-        let event = pb::TouchEvent {
-            touches: vec![pb::Touch {
-                x,
-                y,
-                identifier: id,
-                pressure: if down { 100 } else { 0 },
-                touch_major: if down { 5 } else { 0 },
-                expiration: pb::touch::EventExpiration::NeverExpire as i32,
-                ..Default::default()
-            }],
-            display: 0,
-        };
-        self.input_attempted = true;
-        self.controller
-            .send_touch(event)
-            .await
-            .map_err(|e| fatal_input(miko_backend::grpc::status_error("flow touch", e)))?;
-        if !down {
-            self.held
-                .retain(|h| !matches!(h,Held::Touch(i,_,_) if *i == id));
-        }
-        Ok(())
-    }
     async fn touch(&mut self, id: i32, p: Point, down: bool) -> MikoResult<()> {
-        if down && !self.held.iter().any(|h| matches!(h, Held::Touch(..))) {
+        if down && self.touches.is_empty() {
             self.panel = Some(self.dimensions().await?);
         }
-        let held = if !down {
-            self.held.iter().find_map(|h| {
-                if let Held::Touch(i, x, y) = h {
-                    if *i == id { Some((*x, *y)) } else { None }
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-        let (x, y) = if let Some(point) = held {
-            point
-        } else {
-            let panel = match self.panel {
-                Some(panel) => panel,
-                None => self.dimensions().await?,
+        let (x, y) = if down {
+            let panel = self
+                .panel
+                .ok_or_else(|| MikoError::unexpected("missing touch geometry"))?;
+            let (x, y) = Self::position(p, panel)?;
+            let scale = |value: i32, size: u32| {
+                (i64::from(value) * 32767 / i64::from(size.saturating_sub(1).max(1))) as u16
             };
-            Self::position(p, panel)?
-        };
-        self.touch_at(id, x, y, down).await
-    }
-    async fn key(&mut self, code_type: i32, code: i32, key: String, down: bool) -> MikoResult<()> {
-        if down
-            && !self
-                .held
-                .iter()
-                .any(|h| matches!(h,Held::Key(t,c,k) if *t == code_type && *c == code && *k == key))
-        {
-            self.held.push(Held::Key(code_type, code, key.clone()));
-        }
-        let event = pb::KeyboardEvent {
-            code_type,
-            key_code: code,
-            key: key.clone(),
-            event_type: if down {
-                pb::keyboard_event::KeyEventType::Keydown as i32
-            } else {
-                pb::keyboard_event::KeyEventType::Keyup as i32
-            },
-            ..Default::default()
+            self.touches.insert(id);
+            (scale(x, panel.0), scale(y, panel.1))
+        } else {
+            // Avo releases a contact by its ID; the lift needs no coordinates.
+            (0, 0)
         };
         self.input_attempted = true;
-        self.controller
-            .send_key(event)
-            .await
-            .map_err(|e| fatal_input(miko_backend::grpc::status_error("flow key", e)))?;
+        self.input(InputEvent::Touch {
+            id: id as u32,
+            x,
+            y,
+            down,
+        })
+        .await?;
         if !down {
-            self.held.retain(
-                |h| !matches!(h,Held::Key(t,c,k) if *t == code_type && *c == code && *k == key),
-            );
+            self.touches.remove(&id);
         }
         Ok(())
     }
-    pub async fn release(&mut self) -> MikoResult<()> {
-        let held = self.held.clone();
-        let mut failure = None;
-        for item in held.into_iter().rev() {
-            let result = tokio::time::timeout(Duration::from_secs(1), async {
-                match item {
-                    Held::Touch(id, x, y) => self.touch_at(id, x, y, false).await,
-                    Held::Key(t, c, k) => self.key(t, c, k, false).await,
-                }
-            })
-            .await
-            .map_err(|_| MikoError::unexpected("input release timed out"))
-            .and_then(|result| result);
-            if let Err(error) = result
-                && failure.is_none()
-            {
-                failure = Some(error);
-            }
+
+    async fn key(&mut self, key: String, down: bool) -> MikoResult<()> {
+        if down {
+            self.keys.insert(key.clone());
         }
-        failure.map_or(Ok(()), Err)
+        self.input_attempted = true;
+        self.input(InputEvent::NamedKey {
+            key: key.clone(),
+            down,
+        })
+        .await?;
+        if !down {
+            self.keys.remove(&key);
+        }
+        Ok(())
     }
+
+    pub async fn release(&mut self) -> MikoResult<()> {
+        if self.touches.is_empty() && self.keys.is_empty() {
+            return Ok(());
+        }
+        self.input(InputEvent::Release).await?;
+        self.touches.clear();
+        self.keys.clear();
+        Ok(())
+    }
+
     async fn text(&mut self, text: &str) -> MikoResult<()> {
         self.input_attempted = true;
-        self.controller
-            .set_clipboard(pb::ClipData {
-                text: text.to_owned(),
-            })
-            .await
-            .map_err(|e| fatal_input(miko_backend::grpc::status_error("flow clipboard", e)))?;
-        let evdev = pb::keyboard_event::KeyCodeType::Evdev as i32;
-        for (code, down) in [(29, true), (47, true), (47, false), (29, false)] {
-            self.key(evdev, code, String::new(), down).await?;
-        }
-        Ok(())
+        self.input(InputEvent::Text { text: text.into() }).await
     }
+
     async fn keypress(&mut self, key: &str) -> MikoResult<()> {
-        let code = match key {
-            "mute" => Some(113),
-            "volume_down" => Some(114),
-            "volume_up" => Some(115),
-            "power" => Some(116),
-            "menu" => Some(139),
-            "back" => Some(158),
-            "recents" | "app_switch" => Some(580),
-            "play_pause" => Some(164),
-            "next" => Some(163),
-            "previous" => Some(165),
-            _ => None,
-        };
-        let (kind, code, name) = if let Some(code) = code {
-            (
-                pb::keyboard_event::KeyCodeType::Evdev as i32,
-                code,
-                String::new(),
-            )
-        } else {
-            let key = match key {
-                "home" => "GoHome",
-                "enter" | "dpad_center" => "Enter",
-                "delete" => "Backspace",
-                "dpad_up" => "ArrowUp",
-                "dpad_down" => "ArrowDown",
-                "dpad_left" => "ArrowLeft",
-                "dpad_right" => "ArrowRight",
-                other => other,
-            };
-            (
-                pb::keyboard_event::KeyCodeType::Usb as i32,
-                0,
-                key.to_owned(),
-            )
-        };
-        self.key(kind, code, name.clone(), true).await?;
-        self.key(kind, code, name, false).await
+        self.key(key.to_owned(), true).await?;
+        self.key(key.to_owned(), false).await
     }
     async fn sleep(ms: u64, cancel: &Cancel) -> MikoResult<()> {
         let until = Instant::now() + Duration::from_millis(ms);
@@ -284,21 +185,20 @@ impl FlowDevice {
         let mut previous = 0;
         for item in script.events {
             wait_script_interval(&mut previous, item.t, cancel).await?;
-            let usb = pb::keyboard_event::KeyCodeType::Usb as i32;
-            match item.event {
-                Event::Touch { x, y, down } => self.touch(1, Point { x, y }, down).await?,
-                Event::MappedTouch { id, x, y, down } => {
-                    self.touch(id, Point { x, y }, down).await?
-                }
-                Event::Key { key, down } => self.key(usb, 0, key, down).await?,
-                Event::Text { text } | Event::Paste { text } => self.text(&text).await?,
-                Event::ToolKey { key } => self.keypress(&key).await?,
-                Event::ScriptCall { .. } => {
-                    return Err(MikoError::unexpected("unresolved script call"));
-                }
-            }
+            self.script_event(item.event).await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn script_event(&mut self, event: Event) -> MikoResult<()> {
+        match event {
+            Event::Touch { x, y, down } => self.touch(1, Point { x, y }, down).await,
+            Event::MappedTouch { id, x, y, down } => self.touch(id, Point { x, y }, down).await,
+            Event::Key { key, down } => self.key(key, down).await,
+            Event::Text { text } | Event::Paste { text } => self.text(&text).await,
+            Event::ToolKey { key } => self.keypress(&key).await,
+            Event::ScriptCall { .. } => Err(MikoError::unexpected("unresolved script call")),
+        }
     }
     pub async fn action(&mut self, action: &FlowAction, cancel: &Cancel) -> MikoResult<()> {
         self.input_attempted = false;
@@ -319,17 +219,6 @@ impl FlowDevice {
         finish_action(result, release, attempted)
     }
 
-    pub async fn reconnect(&mut self, info: &ConnectInfo) -> MikoResult<()> {
-        let controller = miko_backend::grpc::connect_port(info.grpc_port, &info.grpc_token)
-            .await?
-            .0;
-        self.controller = controller;
-        self.adb = Adb::new(&info.adb_path)
-            .device(&info.adb_serial)
-            .with_timeout(Duration::from_secs(60));
-        self.panel = None;
-        Ok(())
-    }
     async fn action_inner(&mut self, action: &FlowAction, cancel: &Cancel) -> MikoResult<()> {
         cancel.check()?;
         match action {
@@ -368,51 +257,46 @@ impl FlowDevice {
             }
         }
     }
-    async fn screenshot(&mut self, format: pb::image_format::ImgFormat) -> MikoResult<pb::Image> {
-        let img = self
-            .controller
-            .get_screenshot(pb::ImageFormat {
-                format: format as i32,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| miko_backend::grpc::status_error("flow screenshot", e))?
-            .into_inner();
-        if img.image.is_empty() {
-            return Err(MikoError::unexpected("empty screenshot"));
-        }
-        Ok(img)
-    }
-    pub async fn screenshot_png(&mut self) -> MikoResult<Vec<u8>> {
-        Ok(self
-            .screenshot(pb::image_format::ImgFormat::Png)
-            .await?
-            .image)
+    pub async fn screenshot_png(&self) -> MikoResult<Vec<u8>> {
+        self.provider.screenshot(self.boot).await
     }
     pub async fn find(&mut self, locator: &Locator) -> MikoResult<Option<Point>> {
         match locator {
             Locator::Ui { text, resource_id } => {
-                let xml=self.adb.shell("uiautomator dump /sdcard/miko_ui.xml >/dev/null && cat /sdcard/miko_ui.xml").await?;
-                let start = xml
-                    .find("<?xml")
-                    .or_else(|| xml.find("<hierarchy"))
-                    .ok_or_else(|| MikoError::unexpected("UI dump returned no hierarchy"))?;
-                let (w, h, r) = self.dimensions().await?;
-                let (w, h) = if r % 2 == 0 { (w, h) } else { (h, w) };
-                find_ui(&xml[start..], text.as_deref(), resource_id.as_deref(), w, h)
+                let (screen, found) = match self.provider.ui_dump(self.boot).await? {
+                    UiDump::Json { tree, screen } => (
+                        screen,
+                        find_ui_json(
+                            &tree,
+                            text.as_deref(),
+                            resource_id.as_deref(),
+                            screen.width,
+                            screen.height,
+                        )?,
+                    ),
+                    UiDump::Xml { xml, screen } => (
+                        screen,
+                        find_ui(
+                            &xml,
+                            text.as_deref(),
+                            resource_id.as_deref(),
+                            screen.width,
+                            screen.height,
+                        )?,
+                    ),
+                };
+                let Some(point) = found else { return Ok(None) };
+                let (width, height, rotation) = self.dimensions().await?;
+                let (width, height) = if rotation.is_multiple_of(2) {
+                    (width, height)
+                } else {
+                    (height, width)
+                };
+                let (x, y) = screen.project((point.x, point.y), DisplaySize { width, height });
+                Ok(Some(Point { x, y }))
             }
             Locator::Template { path, threshold } => {
-                let img = self
-                    .screenshot(pb::image_format::ImgFormat::Rgba8888)
-                    .await?;
-                let format = img
-                    .format
-                    .ok_or_else(|| MikoError::unexpected("screenshot has no format"))?;
-                let screen = Image {
-                    width: format.width,
-                    height: format.height,
-                    pixels: img.image,
-                };
+                let screen = decode_png(&self.screenshot_png().await?)?;
                 let data = tokio::fs::read(path)
                     .await
                     .map_err(|e| MikoError::usage(format!("reading template: {e}")))?;
@@ -442,15 +326,6 @@ async fn wait_script_interval(
     FlowDevice::sleep(interval, cancel).await
 }
 
-pub(crate) fn display_orientation(output: &str) -> Option<u32> {
-    output.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("mCurrentOrientation=")?
-            .parse::<u32>()
-            .ok()
-            .filter(|rotation| *rotation < 4)
-    })
-}
 fn decode_png(bytes: &[u8]) -> MikoResult<Image> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);

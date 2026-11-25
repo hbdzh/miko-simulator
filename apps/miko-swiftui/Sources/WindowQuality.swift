@@ -16,9 +16,14 @@ struct WindowQualityStore {
     private let directory: URL
     private let device: String
 
-    init(dataDirectory: String, device: String) throws {
-        guard let id = UUID(uuidString:device) else { throw QualityError.invalidDevice }
-        self.device = id.uuidString.lowercased()
+    init(dataDirectory: String, device: String, avo: Bool = false) throws {
+        if avo, device.range(of: #"^[a-z0-9_-]{1,48}$"#, options: .regularExpression) != nil {
+            self.device = device
+        } else if let id = UUID(uuidString: device) {
+            self.device = id.uuidString.lowercased()
+        } else {
+            throw QualityError.invalidDevice
+        }
         directory = URL(fileURLWithPath:dataDirectory, isDirectory:true).appendingPathComponent("window-state", isDirectory:true)
     }
     private var qualityURL: URL { directory.appendingPathComponent("\(device).quality.json") }

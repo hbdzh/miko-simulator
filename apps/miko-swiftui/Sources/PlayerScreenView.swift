@@ -10,6 +10,17 @@ import UniformTypeIdentifiers
 final class ScreenView: NSView, NSTextInputClient {
     var transport: PlayerTransport?
     var image: CGImage? { didSet { needsDisplay = true } }
+    var metalSize: NSSize? { didSet { needsDisplay = true } }
+    func setAvoGeometry(_ size: NSSize, rotation next: Int) {
+        if next != rotation {
+            releaseHeldInputs()
+            rotation = next
+            transport?.mapping.rotationChanged(to: next)
+        }
+        metalSize = size
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { metalSize != nil }
+
     private enum EditingDrag {
         case binding(key: String, rotation: Int, start: NSPoint, moved: Bool)
         case joystick(index: Int, start: NSPoint, moved: Bool)
@@ -40,7 +51,7 @@ final class ScreenView: NSView, NSTextInputClient {
     private var marked = NSMutableAttributedString(string: "")
     private var markedSelection = NSRange(location: 0, length: 0)
     private var dragging = false
-    private var lastTouch: (CGFloat, CGFloat)?
+    private var lastTouch: (Double, Double)?
     private var gesture: PlayerGesture = .single
     private var secondFingerDown = false
     private var secondFinger: (x: Double, y: Double)?
@@ -84,6 +95,7 @@ final class ScreenView: NSView, NSTextInputClient {
                 guard let self else { return }
                 if self.transport?.scriptPlaybackActive == true { self.transport?.scriptPlayStop() }
                 self.releaseHeldInputs()
+                self.transport?.avoSession?.release()
             }
         } else {
             windowObserver = nil
@@ -95,15 +107,16 @@ final class ScreenView: NSView, NSTextInputClient {
     }
 
     private var imageRect: NSRect {
-        guard let image, image.width > 0, image.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
-        let imageAspect = CGFloat(image.width) / CGFloat(image.height)
+        guard let size = metalSize ?? image.map({ NSSize(width: $0.width, height: $0.height) }),
+              size.width > 0, size.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
+        let imageAspect = size.width / size.height
         let boundsAspect = bounds.width / bounds.height
         if abs(boundsAspect - imageAspect) / imageAspect < 0.01 {
             return bounds
         }
-        let scale = min(bounds.width / CGFloat(image.width), bounds.height / CGFloat(image.height))
-        let size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
-        return NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
+        let scale = min(bounds.width / size.width, bounds.height / size.height)
+        let fitted = NSSize(width: size.width * scale, height: size.height * scale)
+        return NSRect(x: (bounds.width - fitted.width) / 2, y: (bounds.height - fitted.height) / 2, width: fitted.width, height: fitted.height)
     }
     override func draw(_ dirtyRect: NSRect) {
         // AppKit can request drawing outside a view's bounds. Keep the video
@@ -111,8 +124,10 @@ final class ScreenView: NSView, NSTextInputClient {
         NSGraphicsContext.saveGraphicsState()
         bounds.clip()
         defer { NSGraphicsContext.restoreGraphicsState() }
-        NSColor.black.setFill()
-        dirtyRect.fill()
+        if transport?.avoSession == nil {
+            NSColor.black.setFill()
+            dirtyRect.fill()
+        }
         if let image {
             let backing = window?.backingScaleFactor ?? 1
             let exact = abs(imageRect.width * backing - CGFloat(image.width)) < 0.5 && abs(imageRect.height * backing - CGFloat(image.height)) < 0.5
@@ -215,8 +230,8 @@ final class ScreenView: NSView, NSTextInputClient {
         let rect = imageRect, point = convert(event.locationInWindow, from: nil)
         guard rect.width > 0, rect.height > 0 else { return }
         if !dragging && !rect.contains(point) { return }
-        let x = min(1, max(0, (point.x - rect.minX) / rect.width))
-        let y = min(1, max(0, (point.y - rect.minY) / rect.height))
+        let x = Double(min(1, max(0, (point.x - rect.minX) / rect.width)))
+        let y = Double(min(1, max(0, (point.y - rect.minY) / rect.height)))
         lastTouch = (x, y)
         transport?.noteInput()
         transport?.send(["type": "touch", "x": x, "y": y, "down": down])
@@ -224,9 +239,10 @@ final class ScreenView: NSView, NSTextInputClient {
     /// ⌥ drag = pinch, ⇧⌥ drag = two-finger pan. The second finger travels as a
     /// mapped touch (identifier 3) and goes through the same rotation mapping.
     private func secondFingerPoint(_ event: NSEvent) -> (x: Double, y: Double)? {
-        guard let image, let (x, y) = normalized(event) else { return nil }
+        guard let (x, y) = normalized(event) else { return nil }
+        let size = metalSize ?? image.map { NSSize(width: $0.width, height: $0.height) } ?? .zero
         return PlayerTouch.secondFinger(gesture, x: Double(x), y: Double(y),
-                                        shownWidth: Double(image.width), shownHeight: Double(image.height))
+                                        shownWidth: size.width, shownHeight: size.height)
     }
     private func sendSecondFinger(_ point: (x: Double, y: Double), down: Bool) {
         transport?.noteInput()
@@ -267,6 +283,7 @@ final class ScreenView: NSView, NSTextInputClient {
         return (3...9).first { !used.contains($0) }
     }
     private var imageAspect: Double {
+        if let size = metalSize, size.height > 0 { return size.width / size.height }
         if let image, image.height > 0 { return Double(image.width) / Double(image.height) }
         let rect = imageRect
         return rect.height > 0 ? Double(rect.width / rect.height) : 1.0
@@ -673,6 +690,7 @@ final class ScreenView: NSView, NSTextInputClient {
     }
     override func resignFirstResponder() -> Bool {
         releaseHeldInputs()
+        transport?.avoSession?.release()
         return super.resignFirstResponder()
     }
     override func flagsChanged(with event: NSEvent) {
@@ -703,11 +721,48 @@ final class ScreenView: NSView, NSTextInputClient {
         return true
     }
 
+    // Like Avo's DisplayView, intercept editing shortcuts while Android has focus.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, handleAvoEditingShortcut(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    private func handleAvoEditingShortcut(_ event: NSEvent) -> Bool {
+        guard let transport, transport.avoSession != nil, !inputBlocked, !hasMarkedText(),
+              event.modifierFlags.contains(.command),
+              !event.modifierFlags.contains(.option), !event.modifierFlags.contains(.control) else { return false }
+        let key: String
+        switch event.keyCode {
+        case 51: key = "delete_line_start"
+        case 123: key = "line_start"
+        case 124: key = "line_end"
+        case 125: key = "document_end"
+        case 126: key = "document_start"
+        default:
+            guard let value = event.charactersIgnoringModifiers?.lowercased(),
+                  ["a", "c", "v", "x", "z"].contains(value) else { return false }
+            key = value
+        }
+        if event.isARepeat && ["a", "c", "v", "x", "z"].contains(key) { return true }
+        var message: [String: Any] = ["type": "editing_shortcut", "key": key]
+        if key == "v", let text = NSPasteboard.general.string(forType: .string) { message["text"] = text }
+        transport.noteInput()
+        transport.send(message)
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
         if syncFollowerLocked {
             transport?.showSyncLockedHint()
             return
         }
+        if event.keyCode == 53, let aim = mouseAim, aim.binding.action == .fpsView {
+            consumedCancelKeys.insert(event.keyCode)
+            stopMappedControl(aim.key)
+            return
+        }
+        if consumedCancelKeys.contains(event.keyCode) { return }
+        if handleAvoEditingShortcut(event) { return }
         if handleSkillCancelKeyDown(event) { return }
         if let mapping = transport?.mapping, mapping.editing, mapping.placementMode != .none {
             let lang = transport?.language ?? 1
@@ -755,6 +810,7 @@ final class ScreenView: NSView, NSTextInputClient {
         if mouseAim?.binding.action != .fpsView { releaseMappedKeys() }
         if event.isARepeat && pressedKeys[event.keyCode] != nil { return }
         if event.modifierFlags.contains(.command), let key = event.charactersIgnoringModifiers?.lowercased() {
+            if transport?.avoSession != nil { return }
             switch key {
             case "v": transport?.paste(); return
             case "c": transport?.copy(cut: false); return
@@ -968,7 +1024,7 @@ final class ScreenView: NSView, NSTextInputClient {
 
 struct PlayerView: NSViewRepresentable {
     let transport: PlayerTransport
-    func makeNSView(context: Context) -> ScreenView {
+    func makeNSView(context: Context) -> PlayerScreenContainer {
         let view = ScreenView()
         view.transport = transport
         transport.onReleasePlayerInput = { [weak view] in view?.releaseHeldInputs() }
@@ -980,10 +1036,36 @@ struct PlayerView: NSViewRepresentable {
             view.needsDisplay = true
         }
         transport.onFrame = { [weak view] image, rotation in view?.present(image, rotation: rotation) }
-        return view
+        let container = PlayerScreenContainer(screen: view, video: transport.avoSession?.video)
+        transport.avoSession?.onGeometry = { [weak view] size, rotation in
+            view?.setAvoGeometry(size, rotation: rotation)
+        }
+        return container
     }
-    func updateNSView(_ view: ScreenView, context: Context) {
+    func updateNSView(_ container: PlayerScreenContainer, context: Context) {
+        let view = container.screen
         view.setScriptPlaybackBlocked(transport.scriptPlaybackActive)
         view.setSyncState(role: transport.syncRole, locked: transport.syncFollowerLocked)
     }
+}
+
+
+final class PlayerScreenContainer: NSView {
+    let screen: ScreenView
+
+    init(screen: ScreenView, video: AvoPlayerView?) {
+        self.screen = screen
+        super.init(frame: .zero)
+        if let video {
+            video.frame = bounds
+            video.autoresizingMask = [.width, .height]
+            addSubview(video)
+        }
+        screen.frame = bounds
+        screen.autoresizingMask = [.width, .height]
+        addSubview(screen)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
 }

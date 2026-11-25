@@ -1,11 +1,11 @@
 //! JSON-RPC 2.0 over newline-delimited JSON on a Unix socket.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use miko_adb::Adb;
-use miko_core::provider::{BytesFn, CallCtx, DaemonContext, InputLease, ProgressFn, parse_params};
+use miko_core::provider::{BytesFn, CallCtx, DaemonContext, ProgressFn, parse_params};
 use miko_core::rpc::Notification;
 use miko_core::{ErrorCode, MikoError, MikoResult, ResultExt};
 use schemars::JsonSchema;
@@ -27,89 +27,6 @@ use crate::rpc::{
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
 /// macOS limits Unix socket paths to 104 bytes.
 const MAX_SOCKET_PATH: usize = 100;
-
-struct InputGuard {
-    state: Arc<crate::state::State>,
-    device: uuid::Uuid,
-    connection: u64,
-    token: uuid::Uuid,
-    released: bool,
-    release_on_success: bool,
-}
-impl InputGuard {
-    fn complete(&mut self, device_stopped: bool) -> MikoResult<()> {
-        if self.release_on_success {
-            let mut ownership = crate::state::lock(&self.state.input_ownership);
-            if !device_stopped || ownership.owns(self.device, self.connection, self.token) {
-                ownership.release(self.device, self.connection, self.token)?;
-            }
-        }
-        self.released = true;
-        Ok(())
-    }
-}
-impl Drop for InputGuard {
-    fn drop(&mut self) {
-        if !self.released {
-            crate::state::lock(&self.state.input_ownership).abandon(
-                self.device,
-                self.connection,
-                self.token,
-            );
-        }
-    }
-}
-
-struct GamepadCaptureGuard {
-    state: Arc<crate::state::State>,
-    device: uuid::Uuid,
-}
-
-impl Drop for GamepadCaptureGuard {
-    fn drop(&mut self) {
-        crate::state::lock(&self.state.input_ownership).end_gamepad_capture(self.device);
-    }
-}
-
-struct ResumableInput {
-    guard: Mutex<InputGuard>,
-    cancel: miko_core::Cancel,
-}
-
-impl InputLease for ResumableInput {
-    fn suspend(&self) -> MikoResult<()> {
-        let mut guard = crate::state::lock(&self.guard);
-        if guard.released {
-            return Err(MikoError::unexpected("input lease is already suspended"));
-        }
-        guard.complete(false)
-    }
-
-    fn resume(&self) -> MikoResult<()> {
-        let mut guard = crate::state::lock(&self.guard);
-        if !guard.released {
-            return Err(MikoError::unexpected("input lease is already active"));
-        }
-        self.cancel.check()?;
-        let state = guard.state.clone();
-        let mut ownership = crate::state::lock(&state.input_ownership);
-        let token = ownership.reacquire_job(guard.device, guard.connection)?;
-        guard.token = token;
-        guard.released = false;
-        ownership.pin_job(guard.device, guard.connection, token)?;
-        ownership.set_job_cancel(guard.device, guard.connection, token, self.cancel.clone())?;
-        Ok(())
-    }
-}
-
-fn input_failed_before_injection(error: &MikoError) -> bool {
-    matches!(error.code, ErrorCode::Usage | ErrorCode::NotFound)
-        && error
-            .data
-            .as_ref()
-            .and_then(|data| data.get("grpc_code"))
-            .is_none()
-}
 
 /// Binds the daemon socket (mode 0600), replacing a stale one. Fails with
 /// `busy` if another daemon is listening.
@@ -253,7 +170,7 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
                 continue;
             }
             // Allowed before hello, so a newer client can replace a stale
-            // daemon. Running emulators keep running and are re-adopted.
+            // daemon, which releases its VM processes on exit.
             let _ = tx.send(line(&Response::ok(id, json!({ "stopping": true }))));
             daemon.stop.notify_one();
             continue;
@@ -327,7 +244,7 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
     }
     drop(tx);
     let _ = writer.await;
-    daemon.client_disconnected(conn);
+    daemon.client_disconnected(conn).await;
 }
 
 impl Daemon {
@@ -339,44 +256,19 @@ impl Daemon {
         if self.quitting.swap(true, Ordering::AcqRel) {
             return Err(MikoError::busy("orderly quit is in progress"));
         }
-        let result = self.stop_for_quit().await;
-        if result.is_err() {
+        if self
+            .jobs
+            .list(false)
+            .iter()
+            .any(|job| !matches!(job.kind.as_str(), "device.start" | "avo.start"))
+        {
             self.quitting.store(false, Ordering::Release);
-        }
-        result
-    }
-
-    async fn stop_for_quit(&self) -> MikoResult<()> {
-        if self.jobs.active() != 0 {
             return Err(MikoError::busy(
-                "Wait for active Miko tasks to finish before quitting",
+                "wait for active Miko tasks to finish before quitting",
             ));
         }
-        let devices = self.state.devices().await;
-        if devices
-            .iter()
-            .any(|d| d.status.is_active() && !matches!(d.status, miko_core::DeviceStatus::Running))
-        {
-            return Err(MikoError::busy("A device is still changing state"));
-        }
-        for device in devices
-            .into_iter()
-            .filter(|d| matches!(d.status, miko_core::DeviceStatus::Running))
-        {
-            let _guard = self
-                .state
-                .locks
-                .try_lock(device.id, &device.name, "daemon.quit", None)?;
-            self.state.stop_for_quit(device.id).await?;
-        }
-        if self.state.running_count() != 0 || self.jobs.active() != 0 {
-            return Err(MikoError::busy("A device or task is still running"));
-        }
-        let paths = self.state.paths.clone();
-        tokio::task::spawn_blocking(move || miko_sdk::migration::ensure_avds_quiescent(&paths))
-            .await
-            .map_err(|e| MikoError::unexpected(format!("device verification failed: {e}")))?
-            .map_err(|e| MikoError::unexpected(format!("device is still in use: {e}")))?;
+        self.jobs.cancel_all();
+        self.avo.stop().await;
         Ok(())
     }
 
@@ -415,6 +307,17 @@ impl Daemon {
                 RpcError::from_miko(&MikoError::busy("orderly quit is in progress")),
             );
         }
+        if method == "daemon.status" {
+            return Response::ok(
+                id,
+                json!({
+                    "version": self.version,
+                    "pid": std::process::id(),
+                    "socket": self.state.paths.socket(),
+                    "running": self.avo.running_count().await,
+                }),
+            );
+        }
         if method == "commands.list" {
             return Response::ok(
                 id,
@@ -438,208 +341,49 @@ impl Daemon {
                 std::time::Instant::now(),
             )
         });
-        // Any command naming a device is activity on it (auto-hibernate).
-        if method != "input.gamepad.get"
-            && let Some(sel) = params.get("device").and_then(Value::as_str)
-            && let Ok(d) = self.state.device(sel).await
-        {
-            self.state.touch(d.id);
-        }
         let result: MikoResult<Value> = async {
             crate::validate::validate(&spec.params, &params)?;
-            let mut input_guard = if method == "key.press"
-                || method == "input.gamepad.connect"
-                || method == "flow.run"
-            {
-                let selector = params
-                    .get("device")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| MikoError::usage("missing input device"))?;
-                let device = self.state.device(selector).await?;
-                let mut ownership = crate::state::lock(&self.state.input_ownership);
-                if let Some(raw) = params.get("input_lease").and_then(Value::as_str) {
-                    let token = uuid::Uuid::parse_str(raw)
-                        .map_err(|_| MikoError::usage("invalid input token"))?;
-                    if !ownership.owns(device.id, conn, token) {
-                        return Err(MikoError::busy("input ownership changed"));
-                    }
-                    Some(InputGuard {
-                        state: self.state.clone(),
-                        device: device.id,
-                        connection: conn,
-                        token,
-                        released: false,
-                        release_on_success: false,
-                    })
-                } else {
-                    // A direct key press is handed off only after its paired
-                    // key-up; long-running input jobs cooperate with cancel.
-                    let token = ownership.acquire(device.id, conn, true)?;
-                    Some(InputGuard {
-                        state: self.state.clone(),
-                        device: device.id,
-                        connection: conn,
-                        token,
-                        released: false,
-                        release_on_success: true,
-                    })
-                }
+            let selector = params.get("device").and_then(Value::as_str);
+            let device = match selector {
+                Some(name) => self.avo.target(name).await?.map(|(boot, _)| boot),
+                None => None,
+            };
+            let guard = if spec.locks_device {
+                let name = selector.ok_or_else(|| MikoError::usage("a device is required"))?;
+                let boot = device.ok_or_else(|| MikoError::not_found(format!("Avo device {name} is not running")))?;
+                Some(self.locks.try_lock(boot, name, &method, None)?)
             } else {
                 None
-            };
-            let capture = if method == "input.gamepad.capture" {
-                let selector = params["device"]
-                    .as_str()
-                    .ok_or_else(|| MikoError::usage("missing input device"))?;
-                let device = self.state.device(selector).await?.id;
-                crate::state::lock(&self.state.input_ownership).begin_gamepad_capture(device)?;
-                Some(GamepadCaptureGuard {
-                    state: self.state.clone(),
-                    device,
-                })
-            } else {
-                None
-            };
-            let (guard, device) = if spec.locks_device {
-                let selector = params
-                    .get("device")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| MikoError::usage("invalid params: missing field `device`"))?;
-                let device = self.state.device(selector).await?;
-                let guard = self
-                    .state
-                    .locks
-                    .try_lock(device.id, &device.name, &method, None)?;
-                (Some(guard), Some(device.id))
-            } else if method == "flow.run" {
-                (None, input_guard.as_ref().map(|guard| guard.device))
-            } else {
-                (None, capture.as_ref().map(|guard| guard.device))
             };
             let daemon: Arc<dyn DaemonContext> = self.state.clone();
             if !spec.long_running {
-                let result = provider
-                    .call(&CallCtx::new(daemon).on_connection(conn), &method, params)
-                    .await;
-                if (result.is_ok() || result.as_ref().is_err_and(input_failed_before_injection))
-                    && let Some(guard) = input_guard.as_mut()
-                {
-                    guard.complete(false)?;
-                }
-                return result;
-            }
-            // Long-running: answer now with the job; the lock moves into it.
-            if let Some(guard) = input_guard.as_ref() {
-                crate::state::lock(&guard.state.input_ownership).pin_job(
-                    guard.device,
-                    guard.connection,
-                    guard.token,
-                )?;
+                let ctx = CallCtx::new(daemon).on_connection(conn);
+                return provider.call(&ctx, &method, params).await;
             }
             let (job, cancel) = self.jobs.create(&method, device);
-            if matches!(method.as_str(), "flow.run" | "input.gamepad.connect")
-                && let Some(guard) = input_guard.as_ref()
-            {
-                crate::state::lock(&self.state.input_ownership).set_job_cancel(
-                    guard.device,
-                    guard.connection,
-                    guard.token,
-                    cancel.clone(),
-                )?;
-            }
-            if let Some(d) = device.filter(|_| spec.locks_device) {
-                self.state.locks.set_job(d, job);
+            if let Some(device) = device.filter(|_| spec.locks_device) {
+                self.locks.set_job(device, job);
             }
             let (jobs, events) = (self.jobs.clone(), daemon.clone());
             let progress: ProgressFn = Arc::new(move |fraction, message| {
                 jobs.progress(job, fraction, message);
-                events.emit(
-                    "job.progress",
-                    json!({ "job": job, "progress": fraction, "message": message }),
-                );
+                events.emit("job.progress", json!({ "job": job, "progress": fraction, "message": message }));
             });
             let (jobs, events) = (self.jobs.clone(), daemon.clone());
             let bytes: BytesFn = Arc::new(move |fraction, message, done, total| {
                 jobs.progress_bytes(job, fraction, message, done, total);
-                events.emit(
-                    "job.progress",
-                    json!({
-                        "job": job,
-                        "progress": fraction,
-                        "message": message,
-                        "bytes": { "done": done, "total": total },
-                    }),
-                );
+                events.emit("job.progress", json!({ "job": job, "progress": fraction, "message": message, "bytes": {"done": done, "total": total} }));
             });
-            let shared_input = input_guard.take().map(|guard| {
-                Arc::new(ResumableInput {
-                    guard: Mutex::new(guard),
-                    cancel: cancel.clone(),
-                })
-            });
-            let input_lease = if method == "input.gamepad.connect" {
-                shared_input
-                    .as_ref()
-                    .map(|guard| guard.clone() as Arc<dyn InputLease>)
-            } else {
-                None
-            };
-            let ctx = CallCtx {
-                daemon: daemon.clone(),
-                progress,
-                bytes,
-                cancel,
-                connection: Some(conn),
-                input_lease,
-            };
+            let ctx = CallCtx { daemon: daemon.clone(), progress, bytes, cancel, connection: Some(conn) };
             let jobs = self.jobs.clone();
-            daemon.emit(
-                "job.started",
-                json!({ "job": job, "kind": method, "device": device }),
-            );
+            daemon.emit("job.started", json!({"job": job, "kind": method, "device": device}));
             tokio::spawn(async move {
                 let _guard = guard;
                 let result = provider.call(&ctx, &method, params).await;
-                drop(capture);
-                let result = match (result, shared_input.as_ref()) {
-                    (Ok(value), Some(lease)) => {
-                        let mut guard = crate::state::lock(&lease.guard);
-                        if guard.released {
-                            Ok(value)
-                        } else {
-                            let stopped = method == "input.gamepad.connect"
-                                && value["ended"] == "device_stopped";
-                            guard.complete(stopped).map(|()| value)
-                        }
-                    }
-                    (Err(error), Some(lease))
-                        if if matches!(method.as_str(), "flow.run" | "input.gamepad.connect") {
-                            error
-                                .data
-                                .as_ref()
-                                .and_then(|data| data.get("input_released"))
-                                .and_then(Value::as_bool)
-                                == Some(true)
-                                || (method == "input.gamepad.connect"
-                                    && input_failed_before_injection(&error))
-                        } else {
-                            input_failed_before_injection(&error)
-                        } =>
-                    {
-                        let mut guard = crate::state::lock(&lease.guard);
-                        if guard.released {
-                            Err(error)
-                        } else {
-                            guard.complete(false).and(Err(error))
-                        }
-                    }
-                    (result, _) => result,
-                };
                 crate::jobs::run_job(jobs, daemon, job, async { result }).await;
             });
             Ok(json!({ "job": job, "pending": true }))
-        }
-        .await;
+        }.await;
         match result {
             Ok(v) => Response::ok(id, v),
             Err(mut e) => {
@@ -704,14 +448,13 @@ impl Daemon {
         tx: mpsc::UnboundedSender<String>,
     ) -> MikoResult<(Value, JoinHandle<()>)> {
         let p: LogcatFollowParams = parse_params(params)?;
-        let device = self.state.device(&p.device).await?;
-        let info = self.state.connect_info(device.id).await?;
+        let info = self.state.connect_info(&p.device).await?;
         let mut args = vec!["-v", "threadtime"];
         args.extend(p.filter.iter().map(String::as_str));
         let mut stream = Adb::new(info.adb_path)
             .device(info.adb_serial)
             .logcat_follow(&args)?;
-        let id = device.id;
+        let id = info.boot_id;
         let task = tokio::spawn(async move {
             while let Some(l) = stream.lines.recv().await {
                 let ev = json!({ "topic": "logcat", "data": { "device": id, "line": l } });
@@ -748,17 +491,6 @@ pub struct LogcatFollowParams {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn grpc_input_errors_are_never_treated_as_pre_injection_validation() {
-        assert!(input_failed_before_injection(&MikoError::usage("bad key")));
-        assert!(input_failed_before_injection(&MikoError::not_found(
-            "device stopped"
-        )));
-        let failure = MikoError::new(ErrorCode::NotFound, "release failed")
-            .with_data(json!({"grpc_code":"NotFound"}));
-        assert!(!input_failed_before_injection(&failure));
-    }
 
     #[test]
     fn borrowed_event_encoding_preserves_notification_bytes() {

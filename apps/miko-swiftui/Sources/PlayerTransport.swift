@@ -22,7 +22,10 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     enum RecordingState { case idle, starting, recording, stopping }
 
     @Published var recording: RecordingState = .idle {
-        didSet { if recording == .idle { recordingStartedAt = nil } }
+        didSet {
+            if recording == .idle { recordingStartedAt = nil }
+            if recording != oldValue { onRecordingChange?(recording) }
+        }
     }
     @Published var connectionEnded = false
     @Published var stoppingDevice = false
@@ -36,6 +39,8 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     @Published private(set) var reinstallPrompt: PlayerReinstallPrompt?
     @Published private(set) var frameWidth = 0
     @Published private(set) var frameHeight = 0
+    @Published var windowQuality: UInt8 = 1
+    @Published var windowQualityPending = false
     @Published private(set) var device: String?
     @Published private(set) var dataDirectory: String?
 
@@ -222,6 +227,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     var onForegroundChanged: (() -> Void)?
     private(set) var lastFrame: CGImage?
     var onStatus: ((String) -> Void)?
+    var onRecordingChange: ((RecordingState) -> Void)?
     var onFrameSize: ((Int, Int) -> Void)?
     /// Optional measurement hooks. Normal app launches leave these nil.
     /// Decode runs on the reader queue; draw runs on the main queue.
@@ -230,6 +236,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     var onFrameDrawn: (() -> Void)?
     var onFrameReplaced: (() -> Void)?
     var bridgeProcessIdentifier: Int32? { process?.processIdentifier }
+    var avoSession: AvoPlayerSession?
     var onReconnect: (() -> Void)?
     var onAdvanced: (() -> Void)?
     var onPixelPerfect: (() -> Void)?
@@ -336,6 +343,13 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     }
 
     private func launch() throws {
+        if let avoSession {
+            if !avoSession.isActive {
+                linkState = .connecting
+                avoSession.start()
+            }
+            return
+        }
         guard let parameters = startParameters, process == nil else { return }
         stopping = false
         connectionEnded = false
@@ -574,6 +588,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
             else { onReleasePlayerInput?() }
         }
         inputObserver?(message)
+        if let avoSession { avoSession.receive(message); return }
         guard JSONSerialization.isValidJSONObject(message),
               let data = try? JSONSerialization.data(withJSONObject: message) else { return }
         inputQueue.async { [weak self] in
@@ -587,6 +602,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     /// Writes one command synchronously; only used while tearing the bridge
     /// down so a pending async write cannot lose the final script stop.
     private func sendBestEffort(_ message: [String: Any]) {
+        if let avoSession { avoSession.receive(message); return }
         guard JSONSerialization.isValidJSONObject(message),
               let data = try? JSONSerialization.data(withJSONObject: message),
               let process, process.isRunning, let input else { return }
@@ -637,12 +653,12 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
             let includeAudio = recordAudio
             recording = .starting
             recordingStartedAt = Date()
-            send(["type": "start_recording", "path": url.path, "audio": includeAudio])
             onStatus?(t("正在启动录屏…", "Starting the recording…", language))
+            send(["type": "start_recording", "path": url.path, "audio": includeAudio])
         case .recording:
             recording = .stopping
-            send(["type": "stop_recording"])
             onStatus?(t("正在保存录屏…", "Saving the recording…", language))
+            send(["type": "stop_recording"])
         case .starting, .stopping:
             break
         }
@@ -652,7 +668,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        if apkOnly, let apk = UTType(filenameExtension: "apk") { panel.allowedContentTypes = [apk] }
+        if apkOnly { panel.allowedContentTypes = PlayerDrop.packageTypes }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         sendFile(url)
     }
@@ -664,7 +680,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         }
         if url.pathExtension.lowercased() == "apk" { reinstallAPK = url }
         send(["type": "send_file", "path": url.path])
-        onStatus?(url.pathExtension.lowercased() == "apk"
+        onStatus?(PlayerDrop.isPackage(url)
                   ? t("正在安装应用…", "Installing the app…", language)
                   : t("正在发送文件…", "Sending the file…", language))
     }
@@ -813,7 +829,43 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         return true
     }
 
+    func avoPresentedFrame() {
+        linkState = .running
+        connectionEnded = false
+        didReceiveFrame = true
+        onStatus?("")
+    }
+
+    func avoFrameSize(_ size: NSSize) {
+        frameWidth = Int(size.width)
+        frameHeight = Int(size.height)
+        onFrameSize?(frameWidth, frameHeight)
+    }
+
+    func avoRecordingStarted() {
+        recording = .recording
+        onStatus?(t("正在录屏", "Recording", language))
+    }
+
+    func avoRecordingFinished(_ result: Result<AvoScreenRecorder.Saved, Error>, includeAudio: Bool) {
+        recording = .idle
+        recordingStateUnknown = false
+        switch result {
+        case .success(let movie):
+            if includeAudio && !movie.audio {
+                onStatus?(t("录屏已保存，但设备音频不可用。", "Recording saved, but device audio was unavailable.", language))
+            } else if includeAudio && !movie.audioReceived {
+                onStatus?(t("录屏已保存，但未收到设备音频。", "Recording saved, but no device audio was received", language))
+            } else {
+                onStatus?(t("录屏已保存", "Recording saved", language))
+            }
+        case .failure(let error):
+            onStatus?(t("录屏失败：", "Recording failed: ", language) + error.localizedDescription)
+        }
+    }
+
     private func stopProcess() {
+        avoSession?.stop()
         stopping = true
         generation = UUID()
         frames?.fileHandleForReading.readabilityHandler = nil

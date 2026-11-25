@@ -75,6 +75,15 @@ fn strings(b: &[u8], at: usize) -> MikoResult<Vec<String>> {
 
 /// The `package` attribute of `<manifest>` in a binary manifest.
 pub fn manifest_package(b: &[u8]) -> MikoResult<String> {
+    Ok(manifest_info(b)?.package)
+}
+
+pub(crate) struct Manifest {
+    pub(crate) package: String,
+    pub(crate) split: Option<String>,
+}
+
+fn manifest_info(b: &[u8]) -> MikoResult<Manifest> {
     if u16_at(b, 0) != Some(RES_XML) {
         return Err(bad("missing XML header"));
     }
@@ -96,12 +105,19 @@ pub fn manifest_package(b: &[u8]) -> MikoResult<String> {
                     let attr_size = u16_at(b, at + 26).ok_or_else(|| bad("attributes"))? as usize;
                     let count = u16_at(b, at + 28).ok_or_else(|| bad("attributes"))? as usize;
                     let base = at + header.min(16) + attr_start;
+                    let mut package = None;
+                    let mut split = None;
                     for k in 0..count {
                         let a = base + k * attr_size.max(20);
-                        let aname = u32_at(b, a + 4).ok_or_else(|| bad("attribute"))? as usize;
-                        if pool.get(aname).map(String::as_str) != Some("package") {
+                        if u32_at(b, a) != Some(u32::MAX) {
                             continue;
                         }
+                        let aname = u32_at(b, a + 4).ok_or_else(|| bad("attribute"))? as usize;
+                        let dest = match pool.get(aname).map(String::as_str) {
+                            Some("package") => &mut package,
+                            Some("split") => &mut split,
+                            _ => continue,
+                        };
                         let raw = u32_at(b, a + 8).ok_or_else(|| bad("attribute"))?;
                         let dtype = *b.get(a + 15).ok_or_else(|| bad("attribute"))?;
                         let data = u32_at(b, a + 16).ok_or_else(|| bad("attribute"))?;
@@ -110,14 +126,19 @@ pub fn manifest_package(b: &[u8]) -> MikoResult<String> {
                         } else if dtype == TYPE_STRING {
                             data
                         } else {
-                            return Err(bad("package isn't a string"));
+                            return Err(bad("manifest attribute isn't a string"));
                         };
-                        return pool
-                            .get(idx as usize)
-                            .cloned()
-                            .ok_or_else(|| bad("package string"));
+                        *dest = Some(
+                            pool.get(idx as usize)
+                                .ok_or_else(|| bad("attribute string"))?
+                                .clone(),
+                        );
                     }
-                    return Err(bad("<manifest> has no package"));
+                    let package = package.ok_or_else(|| bad("<manifest> has no package"))?;
+                    return Ok(Manifest {
+                        package,
+                        split: split.filter(|value| !value.is_empty()),
+                    });
                 }
             }
             _ => {}
@@ -129,6 +150,10 @@ pub fn manifest_package(b: &[u8]) -> MikoResult<String> {
 
 /// Package name of an APK file.
 pub fn package_name(apk: &Path) -> MikoResult<String> {
+    Ok(read_manifest(apk)?.package)
+}
+
+pub(crate) fn read_manifest(apk: &Path) -> MikoResult<Manifest> {
     let file = std::fs::File::open(apk)
         .map_err(|e| MikoError::usage(format!("cannot open {}: {e}", apk.display())))?;
     let mut zip = zip::ZipArchive::new(file)
@@ -140,7 +165,7 @@ pub fn package_name(apk: &Path) -> MikoResult<String> {
     entry
         .read_to_end(&mut bytes)
         .map_err(|e| MikoError::usage(format!("reading the manifest: {e}")))?;
-    manifest_package(&bytes)
+    manifest_info(&bytes)
 }
 
 #[cfg(test)]

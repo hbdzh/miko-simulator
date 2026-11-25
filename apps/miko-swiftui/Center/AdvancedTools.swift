@@ -197,12 +197,13 @@ struct AdvancedToolsView: View {
     private var toolTitles: [String] {
         [t("电池", "Battery"), "GPS", t("网络与传感器", "Network & sensors"), "Logcat",
          t("Root 管理", "Root"), t("电话与短信", "Calls & SMS"),
-         t("剪贴板", "Clipboard"), t("指纹", "Fingerprint"), t("摄像头", "Cameras"), t("开发者选项", "Developer options"), t("麦克风", "Microphone")]
+         t("剪贴板", "Clipboard"), t("指纹", "Fingerprint"), t("摄像头", "Cameras"), t("开发者选项", "Developer options"), t("麦克风", "Microphone"),
+         t("视频录屏", "Screen recording")]
     }
 
     private var toolDescriptions: [String] {
         [t("模拟设备电量与充电状态。", "Simulate charge and charging state."),
-         t("设置位置或回放路线。", "Set a location or play a route."),
+         model.usesCenterFixture ? t("设置位置或回放路线。", "Set a location or play a route.") : t("设置设备的 GPS 位置。", "Set the device’s GPS location."),
          t("控制网络连接、代理和传感器。", "Control connectivity, proxy and sensors."),
          t("查看并筛选设备日志。", "View and filter device logs."),
          t("管理 Root、证书和系统属性。", "Manage root, certificates and system properties."),
@@ -211,7 +212,8 @@ struct AdvancedToolsView: View {
          t("测试已注册和未注册的指纹。", "Test enrolled and unrecognized fingerprints."),
          t("配置前后置摄像头来源。", "Choose sources for the front and back cameras."),
          t("检查触摸反馈、布局与动画。", "Inspect touch feedback, layouts and animations."),
-         t("将音频文件播放为设备的麦克风输入。", "Play an audio file into the device's microphone.")]
+         t("将音频文件播放为设备的麦克风输入。", "Play an audio file into the device's microphone."),
+         t("将设备画面和声音录制为 MP4。", "Save the device screen and sound as an MP4.")]
     }
 
     private var navigation: some View {
@@ -226,6 +228,7 @@ struct AdvancedToolsView: View {
             .init(section: 7, title: toolTitles[7], symbol: "touchid"),
             .init(section: 8, title: toolTitles[8], symbol: "camera"),
             .init(section: 10, title: toolTitles[10], symbol: "mic"),
+            .init(section: 11, title: toolTitles[11], symbol: "video"),
             .init(section: nil, title: t("开发与调试", "Development")),
             .init(section: 3, title: toolTitles[3], symbol: WbIcon.logcat),
             .init(section: 4, title: toolTitles[4], symbol: WbIcon.rootTab),
@@ -273,6 +276,17 @@ struct AdvancedToolsView: View {
             DeviceToolPageGroup { logs }
         case 4: RootDevToolsView(model: model, id: id, running: running, embedded: true)
         case 10: MicrophoneToolsView(model: model, id: id)
+        case 11:
+            DeviceToolPageGroup {
+                LabeledContent(t("设备音频", "Device audio")) {
+                    Text(model.recordAudio ? t("录制", "Included") : t("关闭", "Off"))
+                }
+            } footer: {
+                Button(model.recording.contains(id) ? t("停止录屏", "Stop recording") : t("开始录屏", "Start recording")) {
+                    model.toggleRecording(device: id)
+                }
+                .buttonStyle(WbPillButtonStyle())
+            }
         case 5:
             DeviceToolPageGroup { phoneTools }
         case 6:
@@ -284,8 +298,11 @@ struct AdvancedToolsView: View {
                 footer: {
                     VStack(alignment: .leading, spacing: 12) {
                         cameraActions
-                        Text(t("摄像头切换在下次启动设备时生效。虚拟场景只支持后置摄像头。",
-                               "Camera changes apply the next time the device starts. The virtual scene is a back camera only."))
+                        Text(model.usesCenterFixture
+                             ? t("摄像头切换在下次启动设备时生效。虚拟场景只支持后置摄像头。",
+                                 "Camera changes apply the next time the device starts. The virtual scene is a back camera only.")
+                             : t("摄像头配置在下次启动生效。文件来源需要镜像支持外部 V4L2 摄像头。前后均选默认值可恢复系统摄像头。",
+                                 "Camera settings apply at the next start. Camera files require an image with external V4L2 camera support. Set both cameras to Device default to restore Android’s cameras."))
                             .foregroundStyle(WbColor.textSecondary)
                     }
                 }
@@ -382,11 +399,26 @@ struct AdvancedToolsView: View {
                     toolField(t("经度（°）", "Longitude (°)"), placeholder: "−180 … 180", text: $lon, width: 180, alignment: .trailing)
                 }
                 DeviceToolActions {
-                    Button(t("读取当前位置", "Read current location")) { call("gps.get") { value in if let d = value as? [String:Any], let a = d["latitude"] as? Double, let o = d["longitude"] as? Double { lat = String(a); lon = String(o) } } }
+                    Button(model.usesCenterFixture ? t("读取当前位置", "Read current location") : t("读取已设置的位置", "Read set location")) {
+                        call("gps.get") { value in
+                            guard let data = value as? [String: Any] else { return }
+                            lat = (data["latitude"] as? Double).map { String($0) } ?? ""
+                            lon = (data["longitude"] as? Double).map { String($0) } ?? ""
+                            if lat.isEmpty { message = t("当前没有设置位置覆盖。", "No location override is set.") }
+                        }
+                    }
                     Button(t("设置位置", "Set location")) {
                         guard let a = Double(lat), a.isFinite, (-90...90).contains(a), let o = Double(lon), o.isFinite, (-180...180).contains(o) else { message = t("请输入有效的经纬度。", "Enter valid latitude and longitude."); return }
                         call("gps.set",["latitude":a,"longitude":o])
                     }.buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
+                    if !model.usesCenterFixture {
+                        Button(t("清除位置覆盖", "Clear location override")) {
+                            call("gps.reset") { _ in
+                                lat = ""; lon = ""
+                                message = t("已清除位置覆盖。", "Cleared the location override.")
+                            }
+                        }
+                    }
                     Button(t("显示地图", "Show map")) { showingMap = true }
                         .sheet(isPresented:$showingMap) {
                             GPSMapSheet(model:model, device:id, latitude:Double(lat) ?? 0, longitude:Double(lon) ?? 0, tileURL:model.tileURL) { latitude, longitude in
@@ -400,31 +432,33 @@ struct AdvancedToolsView: View {
                         }
                 }
             } header: { Text(t("位置", "Location")) }
-            DeviceToolPageGroup(t("路线回放", "Route playback")) {
-                HStack { Button(t("选择 GPX / KML", "Choose GPX / KML")) { choose(["gpx","kml"]) { routePath = $0.path } }.buttonStyle(WbPillButtonStyle()); Text(routePath.isEmpty ? t("未选择文件", "No file selected") : URL(fileURLWithPath:routePath).lastPathComponent).lineLimit(1) }
-                Group {
-                    toolField(t("速度倍率", "Speed"), placeholder: "1", text: $routeSpeed, width: 110, alignment: .trailing)
-                    Toggle(t("循环", "Loop"), isOn: $routeLoop)
-                }
-                DeviceToolActions {
-                    Button(t("播放", "Play")) {
-                        guard let speed = OperationMessages.routeSpeed(routeSpeed) else { message = t("请输入大于 0 且不超过 64 的速度倍率。", "Enter a speed greater than 0 and no greater than 64."); return }
-                        let token = routePlayback.start()
-                        model.call("gps.route",["device":id,"path":routePath,"speed":speed,"loop":routeLoop]) { result in
-                            guard token == routePlayback.token else { return }
-                            routePlayback.complete(token)
-                            switch result { case .success: message = t("路线播放结束。", "Route playback ended."); case .failure(let error): message = OperationMessages.error(error.localizedDescription,language:model.language) }
-                        }
-                    }.disabled(routePath.isEmpty || routeRunning)
-                    Button(routePlayback.isPaused ? t("继续", "Resume") : t("暂停", "Pause")) {
-                        let token = routePlayback.token
-                        let paused = !routePlayback.isPaused
-                        call("gps.route_control", ["paused": paused]) { _ in routePlayback.setPaused(paused, token: token) }
-                    }.disabled(!routeRunning)
-                    Button(t("停止", "Stop")) {
-                        let token = routePlayback.token
-                        call("gps.route_stop") { _ in routePlayback.stop(token) }
-                    }.disabled(!routeRunning)
+            if model.usesCenterFixture {
+                DeviceToolPageGroup(t("路线回放", "Route playback")) {
+                    HStack { Button(t("选择 GPX / KML", "Choose GPX / KML")) { choose(["gpx","kml"]) { routePath = $0.path } }.buttonStyle(WbPillButtonStyle()); Text(routePath.isEmpty ? t("未选择文件", "No file selected") : URL(fileURLWithPath:routePath).lastPathComponent).lineLimit(1) }
+                    Group {
+                        toolField(t("速度倍率", "Speed"), placeholder: "1", text: $routeSpeed, width: 110, alignment: .trailing)
+                        Toggle(t("循环", "Loop"), isOn: $routeLoop)
+                    }
+                    DeviceToolActions {
+                        Button(t("播放", "Play")) {
+                            guard let speed = OperationMessages.routeSpeed(routeSpeed) else { message = t("请输入大于 0 且不超过 64 的速度倍率。", "Enter a speed greater than 0 and no greater than 64."); return }
+                            let token = routePlayback.start()
+                            model.call("gps.route",["device":id,"path":routePath,"speed":speed,"loop":routeLoop]) { result in
+                                guard token == routePlayback.token else { return }
+                                routePlayback.complete(token)
+                                switch result { case .success: message = t("路线播放结束。", "Route playback ended."); case .failure(let error): message = OperationMessages.error(error.localizedDescription,language:model.language) }
+                            }
+                        }.disabled(routePath.isEmpty || routeRunning)
+                        Button(routePlayback.isPaused ? t("继续", "Resume") : t("暂停", "Pause")) {
+                            let token = routePlayback.token
+                            let paused = !routePlayback.isPaused
+                            call("gps.route_control", ["paused": paused]) { _ in routePlayback.setPaused(paused, token: token) }
+                        }.disabled(!routeRunning)
+                        Button(t("停止", "Stop")) {
+                            let token = routePlayback.token
+                            call("gps.route_stop") { _ in routePlayback.stop(token) }
+                        }.disabled(!routeRunning)
+                    }
                 }
             }
         }
@@ -637,7 +671,9 @@ struct AdvancedToolsView: View {
     }
     private var clipboardActions: some View {
         DeviceToolActions {
-            Button(t("读取设备剪贴板", "Read device clipboard")) { call("clipboard.get") { value in if let data = value as? [String:Any], let text = data["text"] as? String { clipboard = text } } }
+            Button(t("读取设备剪贴板", "Read device clipboard")) {
+                call("clipboard.get") { value in clipboard = (value as? [String: Any])?["text"] as? String ?? "" }
+            }
             Button(t("写入设备剪贴板", "Write device clipboard")) { call("clipboard.set",["text":clipboard]) }
         }
     }
@@ -729,10 +765,13 @@ struct AdvancedToolsView: View {
     }
 
     private var cameraBackOptions: [(String, String)] {
-        [("default", t("跟随设备默认值", "Device default")), ("emulated", t("模拟", "Emulated")), ("virtualscene", t("虚拟场景", "Virtual scene")),
-         ("webcam0", t("Mac 摄像头 1", "Mac camera 1")), ("webcam1", t("Mac 摄像头 2", "Mac camera 2")),
-         ("image", t("图片文件", "Image file")), ("video", t("视频文件", "Video file")),
-         ("none", t("禁用", "None"))]
+        let options = [("default", t("跟随设备默认值", "Device default")),
+                       ("image", t("图片文件", "Image file")), ("video", t("视频文件", "Video file")),
+                       ("none", t("禁用", "None"))]
+        if !model.usesCenterFixture { return options }
+        return [options[0], ("emulated", t("模拟", "Emulated")), ("virtualscene", t("虚拟场景", "Virtual scene")),
+                ("webcam0", t("Mac 摄像头 1", "Mac camera 1")), ("webcam1", t("Mac 摄像头 2", "Mac camera 2"))]
+            + options.dropFirst()
     }
     private var cameraFrontOptions: [(String, String)] {
         cameraBackOptions.filter { $0.0 != "virtualscene" }

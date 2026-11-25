@@ -13,8 +13,6 @@ publish.workspace = true
 miko-core.workspace = true
 miko-client.workspace = true
 miko-adb.workspace = true
-miko-proto.workspace = true
-miko-backend.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-io"] }
 tokio.workspace = true
 serde.workspace = true

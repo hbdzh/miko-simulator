@@ -1,6 +1,5 @@
 name: Release
 
-# Formal packaging is blocked until runtime redistribution review is complete.
 # Developer ID signing and notarization are not yet implemented for all helpers.
 # MCP Registry publication is not performed by this workflow.
 on:
@@ -52,15 +51,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formal release policy before preparing inputs
         run: cargo xtask release --preflight
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Prepare release inputs
-        uses: ./.github/actions/prepare-release-inputs
-        with:
-          core-url: ${{ vars.MIKO_RUNTIME_CORE_URL }}
-
       - name: Build, package and scan
         run: cargo xtask release --scan --out dist
 
@@ -88,28 +78,11 @@ jobs:
             '.version = $v | .packages[0].identifier = $u | .packages[0].fileSha256 = $s' \
             server.json > dist/mcp-registry.json
 
-      # Attach pinned source-review materials; this does not bypass the
-      # independent runtime redistribution review in cargo xtask release.
-      - name: Prepare runtime source-review materials
-        run: cargo xtask prepare-runtime-sources --out dist
-
       - name: Upload to the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: gh release upload "$RELEASE_TAG" dist/miko-simulator-*-arm64.dmg dist/miko-mcp-*.mcpb dist/SHA256SUMS.txt dist/mcp-registry.json dist/miko-runtime-source-review-0.10.0.tar.gz dist/miko-runtime-source-projects-0.10.0.tar dist/miko-runtime-dependency-sources-0.10.0.tar.gz --clobber
-
-      - name: Add Magisk source directions
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          notes="$RUNNER_TEMP/miko-release-notes.md"
-          gh release view "$RELEASE_TAG" --json body --jq '.body // ""' > "$notes"
-          if ! grep -Fq '<!-- miko-magisk-source-v30.7 -->' "$notes"; then
-            printf '\n\n%s\n%s\n' '<!-- miko-magisk-source-v30.7 -->' '内置的 Magisk v30.7 采用 GPL-3.0-or-later；[对应源码及子模块](https://github.com/topjohnwu/Magisk/tree/e8a58776f1d7bdf852072ad0baa6eceb9a1e4aac)，获取与构建说明见应用内许可证。' >> "$notes"
-            gh release edit "$RELEASE_TAG" --notes-file "$notes"
-          fi
+        run: gh release upload "$RELEASE_TAG" dist/miko-simulator-*-arm64.dmg dist/miko-mcp-*.mcpb dist/SHA256SUMS.txt dist/mcp-registry.json --clobber
 
       - name: Publish the completed draft release
         env:

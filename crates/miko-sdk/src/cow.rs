@@ -1,4 +1,4 @@
-//! Copy-on-write directory copies (D42, Phase 13b): a cloned AVD shares
+//! Copy-on-write directory copies: a cloned directory shares
 //! every block with its source until either side writes it, so a clone with
 //! a ~1 GB snapshot is instant and free.
 //!
@@ -12,6 +12,32 @@ use std::process::Command;
 
 use miko_core::{ErrorCode, MikoError, MikoResult, ResultExt};
 use serde::Serialize;
+
+/// The Avo writable disks are a flat directory. Use the same APFS clone
+/// operation as `cow_copy`, with ordinary copying disabled for these disks.
+#[cfg(target_os = "macos")]
+pub(crate) fn clone_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    #[allow(unsafe_code)]
+    // SAFETY: both paths are NUL-terminated and live until clonefile returns.
+    let status = unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn clone_file(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Avo disks require APFS",
+    ))
+}
 
 /// How a tree was copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -34,7 +60,7 @@ pub fn cow_copy(from: &Path, to: &Path) -> MikoResult<CopyMethod> {
     }
     // A failed clone may leave a partial tree behind.
     let _ = std::fs::remove_dir_all(to);
-    let needed = crate::avd::disk_usage(from);
+    let needed = disk_usage(from);
     let free = crate::host::free_space(to)?;
     full_copy(from, to, needed, free)?;
     tracing::warn!(
@@ -97,6 +123,31 @@ fn copy_dir(from: &Path, to: &Path) -> MikoResult<()> {
         }
     }
     Ok(())
+}
+
+pub fn disk_usage(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    let own = allocated(&meta);
+    if !meta.is_dir() {
+        return own;
+    }
+    std::fs::read_dir(path)
+        .map(|rd| rd.flatten().map(|e| disk_usage(&e.path())).sum::<u64>())
+        .unwrap_or(0)
+        + own
+}
+
+#[cfg(unix)]
+fn allocated(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.blocks() * 512
+}
+
+#[cfg(not(unix))]
+fn allocated(meta: &std::fs::Metadata) -> u64 {
+    meta.len()
 }
 
 #[cfg(test)]

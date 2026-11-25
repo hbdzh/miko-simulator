@@ -3,8 +3,7 @@
 //! Generic tools cover every protocol command (`command_list`,
 //! `command_run`, `jobs_*`); typed tools cover the hot paths of driving a
 //! device (`screenshot`, `tap`, `swipe`, `type_text`, `press_key`, `ui_dump`,
-//! `logcat_tail`) and of a proxy for security testing (`proxy_set`,
-//! `proxy_clear`, `ca_cert_install`). Destructive commands follow D5.
+//! `logcat_tail`). Destructive commands follow D5.
 
 pub mod device;
 
@@ -14,7 +13,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use miko_client::Client;
 use miko_core::provider::CommandSpec;
-use miko_core::{ConnectInfo, Device, MikoError, MikoResult};
+use miko_core::{ConnectInfo, MikoError, MikoResult};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -34,205 +33,10 @@ const NOT_CALLABLE: &[&str] = &[
     "events.subscribe",
     "logcat.follow",
     "daemon.shutdown",
-    "input.acquire",
-    "input.release",
+    "daemon.quit",
 ];
 const DEFAULT_RUN_TIMEOUT_S: u64 = 900;
 const UI_DUMP_LIMIT: usize = 400_000;
-/// The Mac as the emulator sees it: where Burp or mitmproxy listens.
-const PROXY_HOST: &str = "10.0.2.2";
-
-#[cfg(test)]
-mod handoff_tests {
-    use super::*;
-    use miko_daemon::testing::TestDaemon;
-    use tokio::sync::oneshot;
-
-    #[tokio::test]
-    async fn server_shutdown_cancels_and_waits_for_input_cleanup() {
-        let tmp = tempfile::tempdir().unwrap();
-        let daemon = TestDaemon::start(tmp.path()).await.unwrap();
-        let agent = Client::connect(&daemon.paths.socket(), "agent")
-            .await
-            .unwrap();
-        let player = Client::connect(&daemon.paths.socket(), "player")
-            .await
-            .unwrap();
-        player
-            .call("device.create", json!({"name":"P","image":"35"}))
-            .await
-            .unwrap();
-        let mcp = MikoMcp::new(agent, McpOptions::default());
-        let tasks = mcp.input_tasks.clone();
-        let (started_tx, started_rx) = oneshot::channel();
-        let (cancelled_tx, cancelled_rx) = oneshot::channel();
-        let (released_tx, released_rx) = oneshot::channel();
-        let request = tokio::spawn(async move {
-            mcp.run_input("P", move |mut cancel| async move {
-                let _ = started_tx.send(());
-                cancel.changed().await.unwrap();
-                let _ = cancelled_tx.send(());
-                released_rx.await.unwrap();
-                Ok(())
-            })
-            .await
-        });
-        started_rx.await.unwrap();
-        let shutdown = tokio::spawn({
-            let tasks = tasks.clone();
-            async move { tasks.shutdown().await }
-        });
-        tokio::time::timeout(Duration::from_secs(2), cancelled_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!shutdown.is_finished());
-        assert!(tasks.begin().is_none());
-        released_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), shutdown)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(request.await.unwrap().is_err());
-        let lease = player
-            .call("input.acquire", json!({"device":"P"}))
-            .await
-            .unwrap();
-        player
-            .call(
-                "input.release",
-                json!({"device":"P","token":lease["token"]}),
-            )
-            .await
-            .unwrap();
-        daemon.stop().await;
-    }
-
-    #[tokio::test]
-    async fn dropped_request_finishes_release_before_unlocking() {
-        let tmp = tempfile::tempdir().unwrap();
-        let daemon = TestDaemon::start(tmp.path()).await.unwrap();
-        let agent = Client::connect(&daemon.paths.socket(), "agent")
-            .await
-            .unwrap();
-        let player = Client::connect(&daemon.paths.socket(), "player")
-            .await
-            .unwrap();
-        player
-            .call("device.create", json!({"name":"P","image":"35"}))
-            .await
-            .unwrap();
-        let mcp = MikoMcp::new(agent, McpOptions::default());
-        let tasks = mcp.input_tasks.clone();
-        let (started_tx, started_rx) = oneshot::channel();
-        let (cancelled_tx, cancelled_rx) = oneshot::channel();
-        let (released_tx, released_rx) = oneshot::channel();
-        let request = tokio::spawn(async move {
-            mcp.run_input("P", move |mut cancel| async move {
-                let _ = started_tx.send(());
-                cancel.changed().await.unwrap();
-                let _ = cancelled_tx.send(());
-                released_rx.await.unwrap();
-                Ok(())
-            })
-            .await
-        });
-        started_rx.await.unwrap();
-        request.abort();
-        tokio::time::timeout(Duration::from_secs(2), cancelled_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            player
-                .call("input.acquire", json!({"device":"P"}))
-                .await
-                .unwrap_err()
-                .code,
-            miko_core::ErrorCode::Busy
-        );
-        released_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), tasks.shutdown())
-            .await
-            .unwrap();
-        let lease = player
-            .call("input.acquire", json!({"device":"P"}))
-            .await
-            .unwrap();
-        player
-            .call(
-                "input.release",
-                json!({"device":"P","token":lease["token"]}),
-            )
-            .await
-            .unwrap();
-        daemon.stop().await;
-    }
-
-    #[tokio::test]
-    async fn takeover_waits_for_cancelled_operation_to_finish_releasing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let daemon = TestDaemon::start(tmp.path()).await.unwrap();
-        let agent = Client::connect(&daemon.paths.socket(), "agent")
-            .await
-            .unwrap();
-        let player = Arc::new(
-            Client::connect(&daemon.paths.socket(), "player")
-                .await
-                .unwrap(),
-        );
-        player
-            .call("device.create", json!({"name":"P","image":"35"}))
-            .await
-            .unwrap();
-        let mcp = MikoMcp::new(agent, McpOptions::default());
-        let (started_tx, started_rx) = oneshot::channel();
-        let (cancelled_tx, cancelled_rx) = oneshot::channel();
-        let (released_tx, released_rx) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            mcp.run_input("P", move |mut cancel| async move {
-                let _ = started_tx.send(());
-                cancel.changed().await.unwrap();
-                let _ = cancelled_tx.send(());
-                released_rx.await.unwrap();
-                Ok(())
-            })
-            .await
-        });
-        started_rx.await.unwrap();
-        let takeover = {
-            let player = player.clone();
-            tokio::spawn(async move {
-                player
-                    .call("input.acquire", json!({"device":"P","takeover":true}))
-                    .await
-            })
-        };
-        tokio::time::timeout(Duration::from_secs(2), cancelled_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            !takeover.is_finished(),
-            "input must remain owned until release completes"
-        );
-        released_tx.send(()).unwrap();
-        assert!(task.await.unwrap().is_err());
-        let lease = tokio::time::timeout(Duration::from_secs(2), takeover)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        player
-            .call(
-                "input.release",
-                json!({"device":"P","token":lease["token"]}),
-            )
-            .await
-            .unwrap();
-        daemon.stop().await;
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct McpOptions {
@@ -341,31 +145,6 @@ struct CommandRunArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct PoolGetArgs {
-    /// Base name or id (`command_run base.list`).
-    base: String,
-    /// Lease lifetime in seconds. Without it the device is yours until this
-    /// MCP session ends (plus 2 minutes).
-    #[serde(default)]
-    ttl_s: Option<u64>,
-    /// How long to wait for room when the machine is full (default 120 s).
-    #[serde(default)]
-    timeout_s: Option<u64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct PoolReleaseArgs {
-    /// The lease id from pool_get.
-    #[serde(default)]
-    lease: Option<String>,
-    /// Or the pool device's name.
-    #[serde(default)]
-    device: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 struct JobsListArgs {
     /// Include finished jobs.
     #[serde(default)]
@@ -426,7 +205,7 @@ struct SwipeArgs {
 #[serde(deny_unknown_fields)]
 struct TypeArgs {
     device: String,
-    /// Text to type into the focused field (ASCII is reliable).
+    /// Unicode text to paste into the focused field via the Guest Helper.
     text: String,
     /// Press Enter afterwards.
     #[serde(default)]
@@ -456,53 +235,13 @@ struct LogcatArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ProxyArgs {
-    device: String,
-    /// Proxy host as the device sees it (default `10.0.2.2`, this Mac).
-    #[serde(default)]
-    host: Option<String>,
-    /// Proxy port, e.g. 8080 for Burp.
-    port: u16,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct CameraArgs {
-    device: String,
-    /// default, emulated, virtualscene (back only), webcam0, webcam1, none, image or video.
-    back: Option<String>,
-    /// default, emulated, webcam0, webcam1, none, image or video.
-    front: Option<String>,
-    /// Absolute local file for an image or video back camera.
-    back_file: Option<String>,
-    /// Absolute local file for an image or video front camera.
-    front_file: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct CaCertArgs {
-    /// A running Full-root (Magisk) device.
-    device: String,
-    /// Path on this Mac to the CA certificate, PEM or DER (Burp's
-    /// `cacert.der`, `~/.mitmproxy/mitmproxy-ca-cert.pem`).
-    path: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 struct EmptyArgs {}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SyncStartArgs {
-    /// Running leader device (name or id). Input flows while its player window is open.
     leader: String,
-    /// Running follower devices (names or ids).
     followers: Vec<String>,
-    /// Optional sync options (`adaptation`, `sync_keyboard`, `sync_text`, `sync_tool_keys`, `lock_followers`, `jitter_ms`).
-    #[serde(default)]
-    options: Option<Value>,
 }
 
 fn schema<T: JsonSchema>() -> JsonObject {
@@ -584,7 +323,7 @@ impl MikoMcp {
         vec![
             tool::<CommandListArgs>(
                 "command_list",
-                "List every Miko command (devices, SDK, images, root, sensors, snapshots…) with its params schema and flags. Use with command_run.",
+                "List Avo device, app, file and workflow commands with their schemas and flags. Use with command_run.",
                 read_only(),
             ),
             tool::<CommandRunArgs>(
@@ -594,24 +333,6 @@ impl MikoMcp {
                     .read_only(false)
                     .destructive(true)
                     .idempotent(false)
-                    .open_world(false),
-            ),
-            tool::<PoolGetArgs>(
-                "pool_get",
-                "Get your own throwaway Android device: a fresh clone of a base, booted in seconds. Returns its serial; use that device, never the user's (e.g. not emulator-5554). Call pool_release when done.",
-                ToolAnnotations::new()
-                    .read_only(false)
-                    .destructive(false)
-                    .idempotent(false)
-                    .open_world(false),
-            ),
-            tool::<PoolReleaseArgs>(
-                "pool_release",
-                "Give back a device from pool_get: it is stopped and deleted.",
-                ToolAnnotations::new()
-                    .read_only(false)
-                    .destructive(true)
-                    .idempotent(true)
                     .open_world(false),
             ),
             tool::<JobsListArgs>(
@@ -630,7 +351,7 @@ impl MikoMcp {
             ),
             tool::<DeviceArgs>(
                 "screenshot",
-                "PNG of a running device's screen, fitted in 1024×1024. tap/swipe take coordinates in this image by default.",
+                "PNG of a running Avo device at native resolution. tap/swipe take coordinates in this image.",
                 read_only(),
             ),
             tool::<TapArgs>("tap", "Tap a point on a running device.", interacts()),
@@ -651,38 +372,13 @@ impl MikoMcp {
             ),
             tool::<DeviceArgs>(
                 "ui_dump",
-                "The on-screen UI hierarchy (uiautomator XML: text, resource-id, bounds) of a running device. Use bounds to find where to tap.",
+                "The on-screen UI hierarchy, normally JSON with text, resource-id and bounds, or fallback XML. Pass coords=device when using bounds with tap or swipe.",
                 read_only(),
             ),
             tool::<LogcatArgs>(
                 "logcat_tail",
                 "Recent device log lines, optionally filtered.",
                 read_only(),
-            ),
-            tool::<ProxyArgs>(
-                "proxy_set",
-                "Send a running device's HTTP(S) traffic through a proxy on this Mac (Burp, mitmproxy): host defaults to 10.0.2.2.",
-                idempotent(),
-            ),
-            tool::<DeviceArgs>(
-                "proxy_clear",
-                "Remove a running device's HTTP proxy.",
-                idempotent(),
-            ),
-            tool::<DeviceArgs>(
-                "camera_get",
-                "Read camera sources for the next device start.",
-                read_only(),
-            ),
-            tool::<CameraArgs>(
-                "camera_set",
-                "Set camera sources for the next device start, including local image and video files.",
-                idempotent(),
-            ),
-            tool::<CaCertArgs>(
-                "ca_cert_install",
-                "Trust a CA certificate (Burp, mitmproxy) as a system cert on a running Full-root device, so apps accept the proxy. Restarts the device (about a minute) and verifies; root.cacert.list / .remove through command_run.",
-                idempotent(),
             ),
             tool::<SyncStartArgs>(
                 "sync_start",
@@ -706,134 +402,46 @@ impl MikoMcp {
         self.client.call_as("commands.list", json!({})).await
     }
 
-    async fn device(&self, selector: &str) -> MikoResult<Device> {
-        let d: Value = self
-            .client
-            .call("device.details", json!({ "device": selector }))
-            .await?;
-        serde_json::from_value(d["device"].clone())
-            .map_err(|e| MikoError::unexpected(e.to_string()))
-    }
-
     async fn io(&self, selector: &str) -> MikoResult<DeviceIo> {
-        let info: ConnectInfo = self
+        let info: Option<ConnectInfo> = self
             .client
-            .call_as("device.connect_info", json!({ "device": selector }))
+            .call_as("avo.status", json!({"device":selector}))
             .await?;
-        Ok(DeviceIo::new(info))
+        let info = info
+            .ok_or_else(|| MikoError::not_found(format!("Avo device {selector} is not running")))?;
+        Ok(DeviceIo::new(info, self.client.clone()))
     }
 
-    async fn run_input<T, F, Fut>(&self, device: &str, operation: F) -> MikoResult<T>
+    async fn run_input<T, F, Fut>(&self, operation: F) -> MikoResult<T>
     where
         T: Send + 'static,
         F: FnOnce(tokio::sync::watch::Receiver<bool>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = MikoResult<T>> + Send + 'static,
     {
-        let socket = self.client.socket().to_owned();
-        let device = device.to_owned();
-        // Dropping the request signals cancellation but must not drop the
-        // input future: it may still need to send a touch-up to Android.
+        // Keep the input connection alive long enough to lift the final touch.
         let (request_alive, mut request_closed) = tokio::sync::oneshot::channel::<()>();
         let tasks = self.input_tasks.clone();
         let mut shutdown = tasks.shutdown.subscribe();
         let guard = tasks.begin().ok_or_else(miko_core::cancel::cancelled)?;
         let task = tokio::spawn(async move {
             let _guard = guard;
-            Self::run_owned_input(
-                &socket,
-                &device,
-                operation,
-                &mut request_closed,
-                &mut shutdown,
-            )
-            .await
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            let operation = operation(receiver);
+            tokio::pin!(operation);
+            tokio::select! {
+                result = &mut operation => return result,
+                _ = &mut request_closed => {},
+                _ = shutdown.wait_for(|closing| *closing) => {},
+            }
+            cancel.send_replace(true);
+            let _ = operation.await;
+            Err(miko_core::cancel::cancelled())
         });
         let result = task
             .await
             .map_err(|error| MikoError::unexpected(format!("input task failed: {error}")))?;
         drop(request_alive);
         result
-    }
-
-    async fn run_owned_input<T, F, Fut>(
-        socket: &std::path::Path,
-        device: &str,
-        operation: F,
-        request_closed: &mut tokio::sync::oneshot::Receiver<()>,
-        shutdown: &mut tokio::sync::watch::Receiver<bool>,
-    ) -> MikoResult<T>
-    where
-        F: FnOnce(tokio::sync::watch::Receiver<bool>) -> Fut,
-        Fut: std::future::Future<Output = MikoResult<T>>,
-    {
-        // A separate connection makes cancellation and parallel MCP calls
-        // independently owned. A failed action leaves the owner abandoned.
-        let client = Client::connect(socket, "miko-mcp-input").await?;
-        let mut events = client.subscribe(&["input.revoke"]).await?;
-        let acquired = client
-            .call("input.acquire", json!({"device":device,"preemptible":true}))
-            .await?;
-        let token = acquired["token"]
-            .as_str()
-            .ok_or_else(|| MikoError::unexpected("invalid input ownership reply"))?;
-        if *shutdown.borrow()
-            || matches!(
-                request_closed.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-            )
-        {
-            client
-                .call("input.release", json!({"device":device,"token":token}))
-                .await?;
-            return Err(miko_core::cancel::cancelled());
-        }
-        let (cancel, cancelled) = tokio::sync::watch::channel(false);
-        let operation = operation(cancelled);
-        tokio::pin!(operation);
-        let mut revoked = false;
-        let mut connection_error = None;
-        let result = loop {
-            tokio::select! {
-                result = &mut operation => break result?,
-                _ = &mut *request_closed, if !revoked => {
-                    revoked = true;
-                    let _ = cancel.send(true);
-                },
-                changed = shutdown.changed(), if !revoked => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        revoked = true;
-                        let _ = cancel.send(true);
-                    }
-                },
-                event = events.recv(), if !revoked => match event {
-                    Ok(event) if event.topic == "input.revoke" && event.data["token"].as_str() == Some(token) => {
-                        revoked = true;
-                        let _ = cancel.send(true);
-                    }
-                    Ok(_) => {},
-                    Err(error) => {
-                        revoked = true;
-                        connection_error = Some(MikoError::unexpected(format!("input handoff event failed: {error}")));
-                        let _ = cancel.send(true);
-                    },
-                },
-                () = client.wait_closed(), if connection_error.is_none() => {
-                    revoked = true;
-                    connection_error = Some(MikoError::unexpected("input ownership connection closed"));
-                    let _ = cancel.send(true);
-                },
-            }
-        };
-        if let Some(error) = connection_error {
-            return Err(error);
-        }
-        client
-            .call("input.release", json!({"device":device,"token":token}))
-            .await?;
-        if revoked {
-            return Err(miko_core::cancel::cancelled());
-        }
-        Ok(result)
     }
 
     /// D5: destructive commands need `--allow-destructive` or an agent-owned device.
@@ -843,12 +451,16 @@ impl MikoMcp {
         }
         let selector = params.get("device").and_then(Value::as_str);
         if let Some(sel) = selector
-            && self.device(sel).await?.agent_owned
+            && self
+                .client
+                .call("device.details", json!({"device":sel}))
+                .await?["agent_owned"]
+                == true
         {
             return Ok(());
         }
         Err(MikoError::usage(format!(
-            "{} is destructive and {} isn't agent-owned; ask the user to run it, to start `miko mcp --allow-destructive`, or to mark the device agent-owned (`miko device edit <name> --agent-owned true`)",
+            "{} is destructive and {} isn't agent-owned; ask the user to run it, to start `miko mcp --allow-destructive`",
             spec.id,
             selector.unwrap_or("the target")
         ))
@@ -906,11 +518,8 @@ impl MikoMcp {
         }
     }
 
-    async fn point(&self, io: &DeviceIo, x: f64, y: f64, coords: Coords) -> MikoResult<(u32, u32)> {
-        match coords {
-            Coords::Device => Ok((x.max(0.0).round() as u32, y.max(0.0).round() as u32)),
-            Coords::Screenshot => Ok(device::to_device((x, y), io.screen_size().await?)),
-        }
+    fn point(x: f64, y: f64) -> (u32, u32) {
+        (x.max(0.0).round() as u32, y.max(0.0).round() as u32)
     }
 
     async fn dispatch(&self, name: &str, args: Option<JsonObject>) -> MikoResult<CallToolResult> {
@@ -926,36 +535,6 @@ impl MikoMcp {
                 Ok(ok_json(json!({ "commands": specs })))
             }
             "command_run" => Ok(ok_json(self.command_run(parse(args)?).await?)),
-            "pool_get" => {
-                let a: PoolGetArgs = parse(args)?;
-                let mut params = json!({ "base": a.base });
-                if let Some(t) = a.ttl_s {
-                    params["ttl_s"] = json!(t);
-                }
-                if let Some(t) = a.timeout_s {
-                    params["timeout_s"] = json!(t);
-                }
-                let run = CommandRunArgs {
-                    command: "pool.get".into(),
-                    params: Some(params),
-                    timeout_s: a.timeout_s.map(|t| t + 300),
-                };
-                Ok(ok_json(self.command_run(run).await?))
-            }
-            "pool_release" => {
-                let a: PoolReleaseArgs = parse(args)?;
-                let params = match (a.lease, a.device) {
-                    (Some(l), None) => json!({ "lease": l }),
-                    (None, Some(d)) => json!({ "device": d }),
-                    _ => return Err(MikoError::usage("give either lease or device")),
-                };
-                let run = CommandRunArgs {
-                    command: "pool.release".into(),
-                    params: Some(params),
-                    timeout_s: None,
-                };
-                Ok(ok_json(self.command_run(run).await?))
-            }
             "jobs_list" => {
                 let a: JobsListArgs = parse(args)?;
                 Ok(ok_json(
@@ -974,41 +553,37 @@ impl MikoMcp {
                 let a: DeviceArgs = parse(args)?;
                 let io = self.io(&a.device).await?;
                 let (png, w, h) = io.screenshot().await?;
-                let screen = io.screen_size().await.unwrap_or((w, h));
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-                let note = format!(
-                    "Screenshot {w}×{h} of a {}×{} screen (×{:.3} to device pixels). tap/swipe use this image's coordinates by default.",
-                    screen.0,
-                    screen.1,
-                    device::shot_scale(screen.0, screen.1)
-                );
+                let note = format!("Screenshot {w}×{h}. tap/swipe accept these pixel coordinates.");
                 let mut r = CallToolResult::success(vec![
                     ContentBlock::image(b64, "image/png"),
                     ContentBlock::text(note),
                 ]);
-                r.structured_content = Some(
-                    json!({ "width": w, "height": h, "screen": { "width": screen.0, "height": screen.1 } }),
-                );
+                r.structured_content =
+                    Some(json!({ "width": w, "height": h, "screen": { "width": w, "height": h } }));
                 Ok(r)
             }
             "tap" => {
                 let a: TapArgs = parse(args)?;
                 let io = self.io(&a.device).await?;
-                let (x, y) = self.point(&io, a.x, a.y, a.coords).await?;
-                self.run_input(&a.device, move |_| async move { io.tap(x, y).await })
-                    .await?;
+                let (x, y) = Self::point(a.x, a.y);
+                self.run_input(
+                    move |_| async move { io.tap(x, y, a.coords == Coords::Device).await },
+                )
+                .await?;
                 Ok(ok_json(json!({ "tapped": { "x": x, "y": y } })))
             }
             "swipe" => {
                 let a: SwipeArgs = parse(args)?;
                 let io = self.io(&a.device).await?;
-                let from = self.point(&io, a.x1, a.y1, a.coords).await?;
-                let to = self.point(&io, a.x2, a.y2, a.coords).await?;
-                self.run_input(&a.device, move |cancel| async move {
+                let from = Self::point(a.x1, a.y1);
+                let to = Self::point(a.x2, a.y2);
+                self.run_input(move |cancel| async move {
                     io.swipe(
                         from,
                         to,
                         a.duration_ms.unwrap_or(300).clamp(10, 10_000),
+                        a.coords == Coords::Device,
                         cancel,
                     )
                     .await
@@ -1020,11 +595,10 @@ impl MikoMcp {
             }
             "type_text" => {
                 let a: TypeArgs = parse(args)?;
-                device::validate_input_text(&a.text)?;
                 let io = self.io(&a.device).await?;
                 let text = a.text.clone();
                 let enter = a.enter;
-                self.run_input(&a.device, move |cancel| async move {
+                self.run_input(move |cancel| async move {
                     io.type_text(&text).await?;
                     if enter && !*cancel.borrow() {
                         io.press_key("Enter").await?;
@@ -1038,22 +612,35 @@ impl MikoMcp {
                 let a: KeyArgs = parse(args)?;
                 let io = self.io(&a.device).await?;
                 let key = a.key.clone();
-                self.run_input(&a.device, move |_| async move { io.press_key(&key).await })
+                self.run_input(move |_| async move { io.press_key(&key).await })
                     .await?;
                 Ok(ok_json(json!({ "pressed": a.key })))
             }
             "ui_dump" => {
                 let a: DeviceArgs = parse(args)?;
-                let mut xml = self.io(&a.device).await?.ui_dump().await?;
-                if xml.len() > UI_DUMP_LIMIT {
-                    let cut = (0..=UI_DUMP_LIMIT)
-                        .rev()
-                        .find(|i| xml.is_char_boundary(*i))
-                        .unwrap_or(0);
-                    xml.truncate(cut);
-                    xml.push_str("\n<!-- truncated -->");
-                }
-                Ok(CallToolResult::success(vec![ContentBlock::text(xml)]))
+                let dump = self.io(&a.device).await?.ui_dump().await?;
+                let text = if let Some(tree) = dump.get("tree") {
+                    tree.to_string()
+                } else {
+                    let mut xml = dump["xml"]
+                        .as_str()
+                        .ok_or_else(|| MikoError::unexpected("UI hierarchy is missing"))?
+                        .to_owned();
+                    if xml.len() > UI_DUMP_LIMIT {
+                        let cut = (0..=UI_DUMP_LIMIT)
+                            .rev()
+                            .find(|i| xml.is_char_boundary(*i))
+                            .unwrap_or(0);
+                        xml.truncate(cut);
+                        xml.push_str("\n<!-- truncated -->");
+                    }
+                    xml
+                };
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+                result.structured_content = Some(json!({
+                    "format": dump["format"], "screen": dump["screen"], "coords": "device"
+                }));
+                Ok(result)
             }
             "logcat_tail" => {
                 let a: LogcatArgs = parse(args)?;
@@ -1065,64 +652,28 @@ impl MikoMcp {
                     v["text"].as_str().unwrap_or_default(),
                 )]))
             }
-            "proxy_set" => {
-                let a: ProxyArgs = parse(args)?;
-                let host = a.host.as_deref().unwrap_or(PROXY_HOST);
-                Ok(ok_json(
-                    self.client
-                        .call(
-                            "network.proxy.set",
-                            json!({ "device": a.device, "host": host, "port": a.port }),
-                        )
-                        .await?,
-                ))
-            }
-            "proxy_clear" => {
-                let a: DeviceArgs = parse(args)?;
-                Ok(ok_json(
-                    self.client
-                        .call("network.proxy.clear", json!({ "device": a.device }))
-                        .await?,
-                ))
-            }
-            "camera_get" => {
-                let a: DeviceArgs = parse(args)?;
-                Ok(ok_json(
-                    self.client
-                        .call("camera.get", json!({"device": a.device}))
-                        .await?,
-                ))
-            }
-            "camera_set" => {
-                let a: CameraArgs = parse(args)?;
-                Ok(ok_json(self.client.call("camera.set", json!({"device":a.device,"back":a.back,"front":a.front,"back_file":a.back_file,"front_file":a.front_file})).await?))
-            }
-            "ca_cert_install" => {
-                let a: CaCertArgs = parse(args)?;
-                Ok(ok_json(
-                    self.command_run(CommandRunArgs {
-                        command: "root.cacert.install".into(),
-                        params: Some(json!({ "device": a.device, "path": a.path })),
-                        timeout_s: None,
-                    })
-                    .await?,
-                ))
-            }
             "sync_start" => {
                 let a: SyncStartArgs = parse(args)?;
-                let mut params = json!({ "leader": a.leader, "followers": a.followers });
-                if let Some(opts) = a.options {
-                    params["options"] = opts;
+                let leader = self.io(&a.leader).await?.boot_id();
+                let mut followers = Vec::with_capacity(a.followers.len());
+                for name in a.followers {
+                    followers.push(self.io(&name).await?.boot_id());
                 }
-                Ok(ok_json(self.client.call("sync.start", params).await?))
+                Ok(ok_json(
+                    self.client
+                        .call("avo.sync", json!({"leader": leader, "followers":followers}))
+                        .await?,
+                ))
             }
             "sync_stop" => {
                 let _: EmptyArgs = parse(args)?;
-                Ok(ok_json(self.client.call("sync.stop", json!({})).await?))
+                Ok(ok_json(self.client.call("avo.sync", json!({})).await?))
             }
             "sync_status" => {
                 let _: EmptyArgs = parse(args)?;
-                Ok(ok_json(self.client.call("sync.status", json!({})).await?))
+                Ok(ok_json(
+                    self.client.call("avo.sync_status", json!({})).await?,
+                ))
             }
             other => Err(MikoError::usage(format!("unknown tool {other}"))),
         }
@@ -1134,13 +685,7 @@ impl ServerHandler for MikoMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("miko", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Miko runs Android emulators (optionally rooted). For a device of your own, call pool_get \
-                 {base} (command_run base.list shows the bases): it returns a throwaway device and its serial in \
-                 seconds; use that serial, never the user's devices, and call pool_release when done. For a device \
-                 that must persist, use command_run device.create {name, image: \"35\", profile: \"agent-lean\"} / \
-                 device.start. Then screenshot → tap/swipe/type_text → ui_dump to find elements. If a start fails \
-                 with resource_exhausted the machine is full: wait, release or hibernate devices you own \
-                 (device.hibernate). command_list shows every command. Devices you create are yours to delete.",
+                "Miko runs Cuttlefish arm64 Android devices with Avo. Use command_run with device.list to find a saved device and device.start to start it. screenshot, tap, swipe, type_text and ui_dump work without a player window. command_list lists the available lifecycle and workflow commands.",
             )
     }
 

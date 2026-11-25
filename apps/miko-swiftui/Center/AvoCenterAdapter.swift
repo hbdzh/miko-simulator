@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import AppKit
+import Foundation
+
+extension CenterModel {
+    var usesCenterFixture: Bool { ProcessInfo.processInfo.environment["MIKO_CENTER_FIXTURE"] != nil }
+
+    func callAvoCenter(_ method: String, _ params: [String: Any],
+                       progress: CenterRequestTracker.Progress?, done: @escaping CenterRequestTracker.Completion) -> Bool {
+        func send(_ command: String, _ values: [String: Any] = [:],
+                  map: @escaping (Any) -> Any = { $0 }) {
+            sendCenterRequest(command, values, onProgress: progress, readTimeout: nil) { done($0.map(map)) }
+        }
+        func unavailable() {
+            done(.failure(CenterMessageError(message: text("此功能暂未接入 Avo。", "This feature is not available with Avo yet."))))
+        }
+        if usesCenterFixture { return false }
+        switch method {
+        case "device.list":
+            send(method) { value in
+                (value as? [[String: Any]] ?? []).map(Self.avoDevice)
+            }
+        case "device.details":
+            send(method, params) { value in
+                guard let item = value as? [String: Any] else { return value }
+                let hardware = item["hardware"] as? [String: Any] ?? [:]
+                return ["device": Self.avoDevice(item), "config": [
+                    "hw.cpu.ncore": String(hardware["cpus"] as? Int ?? 4),
+                    "hw.ramSize": String(hardware["memory_mib"] as? Int ?? 3072),
+                    "hw.lcd.width": String(hardware["width"] as? Int ?? 720),
+                    "hw.lcd.height": String(hardware["height"] as? Int ?? 1280),
+                    "hw.lcd.density": String(hardware["density"] as? Int ?? 320),
+                ], "sync_mac_environment": item["sync_mac_environment"] ?? false,
+                    "storage": item["storage"] ?? NSNull(), "shared_dir": item["shared_dir"] ?? NSNull(),
+                    "shared_guest_path": item["shared_guest_path"] ?? NSNull(), "shared_mount": item["shared_mount"] ?? NSNull()]
+            }
+        case "device.create":
+            guard let title = params["name"] as? String, let image = params["image"] as? String,
+                  let adb = avoAdb(), let runtime = avoRuntime() else {
+                done(.failure(CenterMessageError(message: text("请选择已安装的 Avo.app、ADB 和 Cuttlefish 镜像。", "Select an installed Avo.app, ADB and Cuttlefish image."))))
+                return true
+            }
+            guard (params["root_mode"] as? String ?? "none") == "none" else { unavailable(); return true }
+            let profile = params["profile"] as? String ?? "cuttlefish"
+            let size = Self.avoProfiles.first { $0.0 == profile } ?? Self.avoProfiles[0]
+            let hardware: [String: Any] = [
+                "cpus": params["cpus"] ?? 4, "memory_mib": params["ram_mb"] ?? 3072,
+                "width": params["width"] ?? size.2, "height": params["height"] ?? size.3,
+                "density": params["density"] ?? 320,
+                "profile": profile,
+            ]
+            send("device.create", ["device": Self.avoID(title), "display_name": title, "image_dir": image,
+                                   "adb_path": adb, "runtime_app": runtime, "hardware": hardware]) { value in
+                (value as? [String: Any]).map(Self.avoDevice) ?? value
+            }
+        case "device.clone_task", "device.clone":
+            guard let name = params["name"] as? String, let device = params["device"] else { return false }
+            send("device.clone", ["device": device, "name": Self.avoID(name), "display_name": name]) { value in
+                (value as? [String: Any]).map(Self.avoDevice) ?? value
+            }
+        case "device.stop_task":
+            send("device.stop", params.filter { $0.key == "device" })
+        case "file.install_task":
+            send("file.install", params)
+        case "device.start":
+            send(method, params.filter { $0.key == "device" })
+        case "profile.list":
+            done(.success(Self.avoProfiles.map { profile -> [String: Any] in
+                ["id": profile.0, "name": profile.1, "width": profile.2, "height": profile.3,
+                 "ram_mb": 3072, "cpus": 4, "data_mb": 8192, "audio": true,
+                 "form_factor": profile.0 == "pixel_tablet" ? "tablet" : "phone"]
+            }))
+        case "image.list":
+            if params["available"] as? Bool == true { done(.success([] as [Any])) }
+            else {
+                send("image.list") { value in
+                    (value as? [[String: Any]] ?? []).compactMap { item -> [String: Any]? in
+                        guard let path = item["path"] as? String else { return nil }
+                        return ["api": Self.avoAPI(path), "tag": "cuttlefish", "abi": "arm64-v8a", "installed_in": path, "avo_path": path]
+                    }
+                }
+            }
+        case "image.inventory":
+            send("image.list") { [weak self] value in
+                (value as? [[String: Any]] ?? []).compactMap { item -> [String: Any]? in
+                    guard let path = item["path"] as? String else { return nil }
+                    let users = self?.devices.filter { $0.image.path == path }.map { ["id": $0.id, "name": $0.name] } ?? []
+                    return ["api": Self.avoAPI(path), "tag": "cuttlefish", "abi": "arm64-v8a",
+                            "package": path, "source": "avo", "root": path, "can_delete": false, "used_by": users]
+                }
+            }
+        case "sdk.status":
+            var result: [String: Any] = ["runtime_needs_install": avoRuntime() == nil]
+            if let adb = avoAdb() {
+                result["tools_sdk"] = URL(fileURLWithPath: adb).deletingLastPathComponent().deletingLastPathComponent().path
+            }
+            done(.success(result))
+        case "settings.get":
+            done(.success(["default_root_mode": "none", "quick_boot": false, "budget_percent": 80, "auto_hibernate_minutes": 0] as [String: Any]))
+        case "cache.list":
+            done(.success([] as [Any]))
+        case "sync.status", "sync.start", "sync.stop", "sync.set_leader", "sync.set_options", "sync.add_follower", "sync.remove_follower", "sync.display", "sync.set_display", "sync.report":
+            routeAvoSync(method, params, done: done)
+        case "center.paths", "center.about", "center.prefs.get", "center.prefs.set", "center.quit",
+             "device.stop", "device.edit", "device.delete", "device.connect_info", "app.list", "app.inspect", "app.launch", "app.uninstall",
+             "file.install", "file.push", "file.pull", "logcat.dump", "logcat.clear", "logcat.follow",
+             "media.screenshot", "clipboard.get", "clipboard.set", "flow.validate", "flow.run", "flow.status", "flow.control",
+             "gps.get", "gps.set", "gps.reset", "camera.get", "camera.set",
+             "script.list", "script.rename", "script.delete", "script.import", "script.export", "script.actions", "script.edit", "script.play", "script.play_control",
+             "jobs.list", "jobs.get", "jobs.wait", "jobs.cancel", "daemon.status":
+            return false
+        default:
+            if method.hasPrefix("avo.") || method == "image.add" { return false }
+            unavailable()
+        }
+        return true
+    }
+
+    private static let avoProfiles = [
+        ("cuttlefish", "Cuttlefish", 720, 1280),
+        ("pixel7", "Pixel 7", 1080, 1920),
+        ("pixel_tablet", "Pixel Tablet", 1600, 1000),
+    ]
+
+    private static func avoDevice(_ item: [String: Any]) -> [String: Any] {
+        let id = item["device"] as? String ?? ""
+        let image = item["image_dir"] as? String ?? ""
+        let hardware = item["hardware"] as? [String: Any]
+        let runtime: Any = (item["adb_serial"] as? String).map { ["adb_serial": $0] as Any } ?? NSNull()
+        return ["id": id, "name": item["display_name"] as? String ?? id,
+                "profile": hardware?["profile"] as? String ?? "cuttlefish", "sdk_root": item["runtime_app"] as? String ?? "",
+                "root": ["mode": "none"], "launch": ["quick_boot": false],
+                "runtime": runtime,
+                "status": ["state": item["running"] as? Bool == true ? "running" : "stopped"],
+                "image": ["api": avoAPI(image), "tag": "cuttlefish", "path": image]]
+    }
+
+    private static func avoAPI(_ path: String) -> Int {
+        let version = URL(fileURLWithPath: path).lastPathComponent.split(separator: "-").dropFirst().first.flatMap { Int($0) }
+        return [12: 31, 13: 33, 14: 34, 15: 35, 16: 36, 17: 37][version ?? 0] ?? 0
+    }
+
+    private static func avoID(_ title: String) -> String {
+        let name = title.lowercased().map { char in
+            char.isASCII && (char.isLetter || char.isNumber || char == "-" || char == "_") ? char : "-"
+        }
+        let slug = String(name.prefix(48)).trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
+        if title.unicodeScalars.allSatisfy(\.isASCII), !slug.isEmpty { return slug }
+        return "device-" + UUID().uuidString.prefix(8).lowercased()
+    }
+
+    func avoRuntime() -> String? {
+        let appDirectory = Bundle.main.bundleURL.deletingLastPathComponent()
+        return [ProcessInfo.processInfo.environment["MIKO_AVO_RUNTIME_APP"],
+                appDirectory.appendingPathComponent("Avo.app").path,
+                "/Volumes/External/Applications/Avo.app", "/Applications/Avo.app"].compactMap { $0 }
+            .first { FileManager.default.isExecutableFile(atPath: $0 + "/Contents/MacOS/avo-vmm") }
+    }
+
+    func avoAdb() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        return [env["MIKO_AVO_ADB"], env["ANDROID_HOME"].map { $0 + "/platform-tools/adb" },
+                env["ANDROID_SDK_ROOT"].map { $0 + "/platform-tools/adb" },
+                "/Volumes/External/SDK/android-sdk/platform-tools/adb",
+                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Android/sdk/platform-tools/adb").path,
+                "/opt/homebrew/bin/adb", "/usr/local/bin/adb"].compactMap { $0 }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    func chooseAvoImage(_ completion: @escaping (Bool) -> Void) {
+        let panel = NSOpenPanel()
+        panel.message = text("选择已解包的 Cuttlefish arm64 镜像目录", "Select an unpacked Cuttlefish arm64 image")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        guard panel.runModal() == .OK, let url = panel.url else { completion(false); return }
+        call("image.add", ["image_dir": url.path]) { [weak self] result in
+            if case .failure(let error) = result { self?.showError(error.localizedDescription); completion(false) }
+            else { completion(true) }
+        }
+    }
+}
+
+final class AvoClipboard {
+    private weak var model: CenterModel?
+    private let pasteboard = NSPasteboard.general
+    private var timer: Timer?
+    private var changeCount: Int?
+    private var syncing = false
+
+    init(model: CenterModel) { self.model = model }
+
+    func setRunning(_ running: Bool) {
+        if !running {
+            timer?.invalidate()
+            timer = nil
+            changeCount = nil
+        } else if timer == nil {
+            let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.poll() }
+            self.timer = timer
+            RunLoop.main.add(timer, forMode: .common)
+            poll()
+        }
+    }
+
+    private func poll() {
+        guard !syncing, changeCount != pasteboard.changeCount else { return }
+        changeCount = pasteboard.changeCount
+        guard let text = pasteboard.string(forType: .string) else { return }
+        syncing = true
+        model?.call("avo.clipboard_sync", ["text": text]) { [weak self] _ in self?.syncing = false }
+    }
+
+    func receive(_ topic: String, data: [String: Any]) {
+        guard let model, let boot = data["boot_id"] as? String else { return }
+        if topic == "device.clipboard.ready" {
+            if let text = pasteboard.string(forType: .string) {
+                model.call("avo.clipboard_sync", ["text": text, "only_boot_id": boot]) { _ in }
+            }
+            return
+        }
+        guard let device = data["device"] as? String, changeCount == pasteboard.changeCount else { return }
+        let before = pasteboard.changeCount
+        model.call("clipboard.get", ["device": device]) { [weak self] result in
+            guard let self, before == self.pasteboard.changeCount,
+                  let reply = try? result.get() as? [String: Any], reply["boot_id"] as? String == boot,
+                  let text = reply["text"] as? String, text != self.pasteboard.string(forType: .string) else { return }
+            self.pasteboard.clearContents()
+            self.pasteboard.setString(text, forType: .string)
+            self.changeCount = self.pasteboard.changeCount
+            self.model?.call("avo.clipboard_sync", ["text": text, "except_boot_id": boot]) { _ in }
+        }
+    }
+}

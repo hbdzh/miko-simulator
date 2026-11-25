@@ -2,26 +2,18 @@
 #![allow(dead_code)]
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-use miko_backend::fake::FakeBackend;
 use miko_core::MikoPaths;
-use miko_daemon::Daemon;
 use miko_daemon::testing::TestDaemon;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-#[cfg(feature = "emulator")]
-pub mod emulator;
-
 pub struct Harness {
     pub tmp: tempfile::TempDir,
     pub paths: MikoPaths,
-    pub backend: Arc<FakeBackend>,
-    pub daemon: Arc<Daemon>,
     inner: TestDaemon,
 }
 
@@ -32,24 +24,9 @@ impl Harness {
         Self::wrap(tmp, inner)
     }
 
-    /// A daemon on a host with `total_mb` of RAM (D42 budget tests).
-    pub async fn start_with_memory(total_mb: u64) -> Self {
-        let tmp = tempfile::tempdir().unwrap();
-        let mem = miko_sdk::host::HostMemory {
-            total_mb,
-            available_mb: total_mb / 2,
-        };
-        let inner = TestDaemon::start_with_memory(tmp.path(), mem)
-            .await
-            .unwrap();
-        Self::wrap(tmp, inner)
-    }
-
     fn wrap(tmp: tempfile::TempDir, inner: TestDaemon) -> Self {
         Self {
             paths: inner.paths.clone(),
-            backend: inner.backend.clone(),
-            daemon: inner.daemon.clone(),
             tmp,
             inner,
         }

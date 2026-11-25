@@ -20,7 +20,7 @@ fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 source "$root/apps/miko-swiftui/swift-target.sh"
-cargo build -p miko-swiftui-bridge --bin miko-center-bridge --bin miko-swiftui-bridge
+cargo build -p miko-swiftui-bridge --bin miko-center-bridge
 out="$root/target/swiftui-snapshot"
 mkdir -p "$out/module-cache"
 # Same source set as build-center.sh, but without Center/main.swift: this
@@ -54,10 +54,11 @@ home="$(mktemp -d "${TMPDIR:-/tmp}/miko-snapshot-home.XXXXXX")"
 trap 'rm -rf "$home"' EXIT
 mkdir -p "$home/data"
 cp "$root/apps/miko-swiftui/Tests/CenterUI/center-fixture.py" "$home/ui-fixture"
-chmod +x "$home/ui-fixture"
+cp "$root/apps/miko-swiftui/Tests/Snapshot/player-fixture.py" "$home/player-fixture"
+chmod +x "$home/ui-fixture" "$home/player-fixture"
 MIKO_HOME="$home" "$out/miko-snapshot" \
   --center-bridge "$root/target/debug/miko-center-bridge" \
-  --player-bridge "$root/target/debug/miko-swiftui-bridge" \
+  --player-bridge "$home/player-fixture" \
   --ui-fixture "$home/ui-fixture" \
   --golden "$root/apps/miko-swiftui/Tests/golden" \
   --fonts "$root/apps/miko-swiftui/Resources/fonts" \

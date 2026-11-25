@@ -7,6 +7,7 @@ enum BatchDeviceOperation {
     case stop
     case install(path: String)
     case clone
+    case delete
 }
 
 enum BatchCloneNaming {

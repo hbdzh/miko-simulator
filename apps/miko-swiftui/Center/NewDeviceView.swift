@@ -11,8 +11,9 @@ struct HardwareProfile: Decodable, Identifiable {
 }
 struct AvailableImage: Decodable, Identifiable {
     let api: Int; let tag: String; let abi: String; let installed_in: String?
-    var id: String { "\(api):\(tag):\(abi)" }
-    var package: String { "system-images;android-\(api);\(tag);\(abi)" }
+    let avo_path: String?
+    var id: String { avo_path ?? "\(api):\(tag):\(abi)" }
+    var package: String { avo_path ?? "system-images;android-\(api);\(tag);\(abi)" }
 }
 typealias OnboardingCardMaterial = WbCardMaterial
 
@@ -374,7 +375,7 @@ struct NewDeviceView: View {
         guard resolvingInitialRoute, initialImagesChecked, initialSDKChecked else { return }
         directDeviceSetup = DeviceOnboardingRoute.useDeviceSetup(hasTools: environmentStatus?.tools_sdk != nil && !preparesRuntime,
                                                                   installedImageCount: images.count)
-        if directDeviceSetup { step = 3 }
+        if directDeviceSetup || !model.usesCenterFixture { step = 3 }
         initialRouteResolved = true
     }
 
@@ -539,7 +540,8 @@ struct NewDeviceView: View {
                 if let data = try? result.get(), let value = try? model.decode(data, as: DaemonSettings.self) { root = value.default_root_mode }
             }
             loadImages()
-            if initialImageInstall { openImageInstaller() } else { loadEnvironment() }
+            loadEnvironment()
+            if initialImageInstall { openImageInstaller() }
         }
         .alert(model.text("更改存储位置？", "Change storage location?"),
                isPresented: Binding(get: { onboardingStorageEstimate != nil }, set: { if !$0 { onboardingStorageEstimate = nil } }),
@@ -914,6 +916,10 @@ struct NewDeviceView: View {
     }
 
     private func openImageInstaller() {
+        if !model.usesCenterFixture {
+            model.chooseAvoImage { added in if added { loadImages() } }
+            return
+        }
         imageInstallReturnStep = 3
         directDeviceSetup = true
         environmentError = ""; error = ""

@@ -67,7 +67,8 @@ struct ImageManagementView: View {
     }
 
     private func sourceLabel(_ image: ManagedSystemImage) -> String {
-        image.source == "external" ? model.text("外部 SDK · 只读", "External SDK · read-only") : model.text("miko SDK", "miko SDK")
+        if image.source == "avo" { return model.text("Cuttlefish · 本地镜像", "Cuttlefish · local image") }
+        return image.source == "external" ? model.text("外部 SDK · 只读", "External SDK · read-only") : model.text("miko SDK", "miko SDK")
     }
 
     private func imageRow(_ image: ManagedSystemImage) -> some View {
@@ -124,7 +125,10 @@ struct ImageManagementView: View {
                         .font(.system(size: 12)).foregroundStyle(WbColor.textSecondary)
                 }
                 Spacer(minLength: 12)
-                Button(model.text("安装镜像…", "Install image…")) { installing = true }
+                Button(model.text("安装镜像…", "Install image…")) {
+                    if model.usesCenterFixture { installing = true }
+                    else { model.chooseAvoImage { added in if added { load() } } }
+                }
                     .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent).disabled(loading || removing)
             }
             .padding(.horizontal, 24).padding(.vertical, 20)

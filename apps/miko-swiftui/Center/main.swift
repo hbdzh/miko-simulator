@@ -21,21 +21,19 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var menuController: CenterMenuController?
     /// The Rust helpers shipped in a packaged app: this executable's `Contents/Helpers`.
     /// Returns nil when that layout is incomplete, so the caller prints the usage line.
-    private static func helpersInBundle() -> (center: String, bridge: String)? {
+    private static func helpersInBundle() -> String? {
         guard let executable = Bundle.main.executableURL ?? CommandLine.arguments.first.map({ URL(fileURLWithPath:$0) }) else { return nil }
         let helpers = executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers")
         let center = helpers.appendingPathComponent("miko-center-bridge")
-        let bridge = helpers.appendingPathComponent("miko-swiftui-bridge")
         let daemon = helpers.appendingPathComponent("miko")
         let files = FileManager.default
         guard files.isExecutableFile(atPath:center.path),
-              files.isExecutableFile(atPath:bridge.path),
               files.isExecutableFile(atPath:daemon.path) else { return nil }
         // The daemon auto-start in miko-client already resolves Contents/Helpers/miko
         // next to the bridge; point it explicitly so the package never falls back to
         // a `miko` on PATH or a development build.
         if ProcessInfo.processInfo.environment["MIKO_DAEMON_BIN"] == nil { setenv("MIKO_DAEMON_BIN", daemon.path, 1) }
-        return (center.path, bridge.path)
+        return center.path
     }
     /// The data directory a plain (`MIKO_HOME` unset) launch resolves to: the same
     /// `~/Library/Application Support/miko` the CLI and daemon use.
@@ -45,7 +43,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
-        let usage = "usage: MIKO_HOME=<isolated-home> Center CENTER_BRIDGE PLAYER_BRIDGE\n       or launch the packaged app (its Contents/Helpers are found automatically)\n"
+        let usage = "usage: MIKO_HOME=<isolated-home> Center CENTER_BRIDGE\n       or launch the packaged app (its Contents/Helpers are found automatically)\n"
         // A packaged production app is launched without
         // arguments: leave MIKO_HOME unset so the bridge and daemon use the same
         // standard paths as the CLI (`~/Library/Application Support/miko` as the
@@ -71,8 +69,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // The explicit two-path form used by run-center.sh keeps its behaviour;
         // without arguments the packaged app resolves the helpers inside its bundle.
         let paths: (center: String, bridge: String)?
-        if args.count == 3 { paths = (args[1], args[2]) }
-        else if args.count == 1 { paths = Self.helpersInBundle() }
+        if args.count == 2 { paths = (args[1], "") }
+        else if args.count == 3, ProcessInfo.processInfo.environment["MIKO_CENTER_FIXTURE"] != nil { paths = (args[1], args[2]) }
+        else if args.count == 1, let helper = Self.helpersInBundle() { paths = (helper, "") }
         else { paths = nil }
         guard let paths else { fputs(usage,stderr); NSApp.terminate(nil); return }
         do {
@@ -191,8 +190,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.reply(toApplicationShouldTerminate:false)
         }
         quitWatchdog = watchdog
-        // Each running emulator may need a guest sync, a bounded shutdown
-        // request and up to two minutes to finish writing its snapshot.
         let timeout = 30.0 + 160.0 * Double(model.devices.filter(\.running).count)
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: watchdog)
         model.call("center.quit") { [weak self] result in
@@ -203,13 +200,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .success: NSApp.reply(toApplicationShouldTerminate:true)
             case .failure(let error):
                 model.resumeAfterFailedQuit()
-                if (error as? CenterMessageError)?.isQuickBootSaveFailure == true {
-                    model.notice = model.quickBootFailureMessage(error)
-                    model.showError(model.notice)
-                } else {
-                    model.notice = model.text("无法安全退出：", "Unable to quit safely: ") + error.localizedDescription
-                    model.showError(model.notice)
-                }
+                model.notice = model.text("无法安全退出", "Unable to quit safely") + " " + error.localizedDescription
+                model.showError(model.notice)
                 NSApp.reply(toApplicationShouldTerminate:false)
             }
         }
@@ -229,6 +221,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 extension Delegate: CenterWindowPresenting {
     var centerWindow: NSWindow? { window }
+}
+if CommandLine.arguments.dropFirst().first == "--avo-camera-feed" {
+    do {
+        try AvoCameraFeed.run(Array(CommandLine.arguments.dropFirst(2)))
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("Avo camera feed: \(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
 }
 let app = NSApplication.shared
 let delegate = Delegate()

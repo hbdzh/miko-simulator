@@ -1,31 +1,46 @@
-Jidr (جذر)
+miko simulator
 Copyright 2026 Jidr contributors
 
 Licensing (decision D18):
 - Project code is licensed under the Apache License 2.0 (LICENSE-APACHE),
   except as stated below. Third-party license texts and source patches retain
   their own upstream licences:
-- apps/jidr-swiftui, whose SwiftUI/AppKit sources are licensed under
-  the GNU General Public License v3.0 only (see apps/jidr-swiftui/LICENSE-GPL);
+- apps/miko-swiftui, whose SwiftUI/AppKit sources are licensed under
+  the GNU General Public License v3.0 only (see apps/miko-swiftui/LICENSE-GPL);
   its Rust bridge under bridge/ is Apache-2.0.
 
 The CLI, daemon and MCP server never link GPL code; `cargo xtask license-check`
 enforces this.
 
-The macOS app bundles Android Emulator and platform-tools alongside their
-notices, and the unmodified official Magisk APK as a separate component with
-its GPL-3.0-or-later licence and instructions for obtaining its source. Android system images are not
-bundled and are downloaded separately after user consent.
+The macOS app and MCP package use a separately installed Avo.app and
+Android platform-tools. Users supply their own Cuttlefish system images.
 
-Jidr is not affiliated with or endorsed by Google, the Android Open Source
+miko simulator is not affiliated with or endorsed by Google, the Android Open Source
 Project, Genymobile/Genymotion or the Magisk project. Android is a trademark
 of Google LLC; Genymotion is a trademark of Genymobile SAS.
 
 Third-party attributions:
+- Avo, Copyright 2026 Avo contributors, Apache License 2.0
+  (https://github.com/nizwar/avo). The Avo player and ADB relay adapt its
+  shared-memory reader, IOSurface layout, and ADB authentication handshake.
+  The guest helper adapts Avo's IClipboard and AF_VSOCK bridges.
+  Shared folder mounting and bundle selection adapt Avo's SharedFolderBridge.swift
+  and PackageInspector.swift.
+  macOS screen recording adapts Avo's ScreenRecorder.swift, RecordingAudio.swift
+  and CaptureAudio.swift.
+  Android gamepad hotplug adapts Avo's EngineGamepad.swift.
+  Virtual camera framing and system language sync adapt Avo's CameraFeed.swift
+  and guest/macstate, respectively.
+  Android 17 guest display and camera compatibility scripts adapt Avo's
+  GuestComposer.swift and GuestCamera.swift.
+- crates/miko-sdk/src/cuttlefish.rs adapts Android sparse expansion from
+  Avo's BSD 3-Clause engine. Its license is reproduced below.
 - Geist, Geist Mono (c) 2021 Vercel, and Noto Kufi Arabic (c) Google, are
   distributed with the app under the SIL Open Font License 1.1 (see
-  apps/jidr-swiftui/Resources/fonts/OFL-*.txt).
-(ported MIT/Apache code must be listed here with its copyright notice)
+  apps/miko-swiftui/Resources/fonts/OFL-*.txt).
+- Lucide icon references are ISC licensed; see assets/lucide/LICENSE-lucide.txt.
+
+Attributions retained for earlier releases:
 - crates/jidr-proto/proto/*.proto: the Android Emulator's public gRPC
   definitions, Copyright (C) 2018 The Android Open Source Project, licensed
   under the Apache License 2.0.
@@ -38,7 +53,34 @@ Third-party attributions:
   machine-observable ramdisk layout is reproduced in Miko's own code
   (see docs/clean-room.md).
 
-- Lucide icon references are ISC licensed; see assets/lucide/LICENSE-lucide.txt.
 - The on-device helper statically includes musl libc, Copyright 2005-2020
   Rich Felker and contributors, licensed under the MIT License
   (see LICENSE-MUSL; https://musl.libc.org, COPYRIGHT file).
+
+Avo VMM sparse image code (BSD 3-Clause License)
+Copyright 2026 Avo contributors
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

@@ -222,7 +222,7 @@ func snapshotRequestCount() -> Int {
         return request["method"] as? String == "snapshot.list"
     }.count
 }
-for sheet: CenterSheet in [.newDevice, .snapshots, .folderSync, .edit, .imageManagement] {
+for sheet: CenterSheet in [.newDevice, .folderSync, .edit, .imageManagement] {
     model.present(sheet)
     eventually("device panel is attached") { model.deviceSheetPanel?.window != nil }
     guard let child = model.deviceSheetPanel?.window else { fatalError("missing device panel") }
@@ -285,14 +285,6 @@ for sheet: CenterSheet in [.newDevice, .snapshots, .folderSync, .edit, .imageMan
     }
     child.makeKeyAndOrderFront(nil)
     pump(0.1)
-    // Drain the manager's own initial request before counting the refresh
-    // caused by closing the panel.
-    var requestBarrier = false
-    model.call("device.list") { _ in requestBarrier = true }
-    eventually("panel requests have reached the fixture") { requestBarrier }
-    let requestsBeforeClose = snapshotRequestCount()
-    let delaySnapshotURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["MIKO_HOME"]!).appendingPathComponent("slow-snapshot-list")
-    if sheet == .snapshots { try Data().write(to: delaySnapshotURL) }
     require(child.delegate?.windowShouldClose?(child) == false,
             "native window closing cannot bypass the form's cancel policy")
     if sheet == .edit {
@@ -324,13 +316,6 @@ for sheet: CenterSheet in [.newDevice, .snapshots, .folderSync, .edit, .imageMan
         require(searchFrame == searchFrameBeforePanels && toolbarFrame == toolbarFrameBeforePanels && overviewFrame == overviewMoreFrameBeforePanels,
                 "closing \(sheet) moved main content at sample \(sample): search \(searchFrameBeforePanels) -> \(searchFrame), toolbar \(toolbarFrameBeforePanels) -> \(toolbarFrame), overview \(overviewMoreFrameBeforePanels) -> \(overviewFrame); \(windowChrome(window))")
     }
-    if sheet == .snapshots {
-        eventually("closing snapshot management refreshes the overview") { snapshotRequestCount() == requestsBeforeClose + 1 }
-        try? FileManager.default.removeItem(at: delaySnapshotURL)
-    } else {
-        require(snapshotRequestCount() == requestsBeforeClose,
-                "closing an unrelated panel does not reload snapshots")
-    }
     eventually("device panel closes with Escape") { model.deviceSheetPanel == nil && model.sheet == nil }
     eventually("dismissed panel is removed from the center window") { child.parent == nil }
     pump(0.2)
@@ -353,6 +338,7 @@ for sheet: CenterSheet in [.newDevice, .snapshots, .folderSync, .edit, .imageMan
     }
     window.makeFirstResponder(nil)
 }
+require(snapshotRequestCount() == 0, "the device center no longer requests runtime snapshots")
 if ProcessInfo.processInfo.environment["MIKO_GLASS_PANEL_TEST_ONLY"] == "1" {
     final class TrackingPanel: LightweightPanel {
         var framesSet: [NSRect] = []

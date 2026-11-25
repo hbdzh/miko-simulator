@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 
 struct Device: Identifiable, Decodable, Equatable {
     struct Status: Decodable, Equatable { let state: String }
-    struct ImageInfo: Decodable, Equatable { let api: Int; let tag: String }
+    struct ImageInfo: Decodable, Equatable { let api: Int; let tag: String; let path: String? }
     struct Root: Decodable, Equatable {
         let mode: String
         let health: String?
@@ -66,6 +66,7 @@ struct Details: Decodable {
     let device: Device
     let config: [String:String]
     let disk_usage: UInt64?
+    let sync_mac_environment: Bool?
 }
 struct DeviceHardware: Equatable {
     let width: String
@@ -125,7 +126,6 @@ enum CenterSheet: String, Identifiable {
     case newDevice
     case setupSDK
     case settings
-    case snapshots
     case folderSync
     case edit
     case imageManagement

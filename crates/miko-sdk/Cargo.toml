@@ -1,6 +1,6 @@
 [package]
 name = "miko-sdk"
-description = "Android SDK discovery and install, license consent, AVD lifecycle, hardware profiles and download cache."
+description = "Cuttlefish images and APFS device storage."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,34 +8,22 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish.workspace = true
+autoexamples = false
 
 [dependencies]
 miko-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+fs4 = "1.1"
 schemars.workspace = true
-toml.workspace = true
-tokio.workspace = true
 tracing.workspace = true
-uuid.workspace = true
-chrono.workspace = true
-dirs.workspace = true
 hex.workspace = true
 sha2.workspace = true
-sha1.workspace = true
-roxmltree = "0.21"
-zip.workspace = true
-fs4 = "1.1"
-rustix = { version = "1.1.5", features = ["fs"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
-
-[dev-dependencies]
 tempfile.workspace = true
-miko-backend.workspace = true
+rustix = { version = "1.1.5", features = ["fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true
-
-[features]
-# Tests that need a running Android emulator (Linux KVM in CI, arm64 on an Apple Silicon Mac).
-emulator = []

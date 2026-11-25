@@ -11,21 +11,66 @@ pub fn find_ui(
     width: u32,
     height: u32,
 ) -> MikoResult<Option<Point>> {
+    let document = roxmltree::Document::parse(xml)
+        .map_err(|e| MikoError::unexpected(format!("invalid UI hierarchy: {e}")))?;
+    let nodes = document
+        .descendants()
+        .filter(|n| n.has_tag_name("node"))
+        .map(|node| {
+            (
+                node.attribute("text"),
+                node.attribute("resource-id"),
+                node.attribute("bounds"),
+            )
+        });
+    find_ui_node(nodes, text, resource_id, width, height)
+}
+
+pub fn find_ui_json(
+    tree: &serde_json::Value,
+    text: Option<&str>,
+    resource_id: Option<&str>,
+    width: u32,
+    height: u32,
+) -> MikoResult<Option<Point>> {
+    let mut pending = vec![tree];
+    let nodes = std::iter::from_fn(|| {
+        while let Some(node) = pending.pop() {
+            if let Some(children) = node["children"].as_array() {
+                pending.extend(children);
+            }
+            if node["visible"].as_bool() == Some(true) {
+                return Some((
+                    node["text"].as_str(),
+                    node["resource-id"].as_str(),
+                    node["bounds"].as_str(),
+                ));
+            }
+        }
+        None
+    });
+    find_ui_node(nodes, text, resource_id, width, height)
+}
+
+fn find_ui_node<'a>(
+    nodes: impl Iterator<Item = (Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
+    text: Option<&str>,
+    resource_id: Option<&str>,
+    width: u32,
+    height: u32,
+) -> MikoResult<Option<Point>> {
     if text.is_none_or(str::is_empty) && resource_id.is_none_or(str::is_empty) {
         return Err(MikoError::usage("UI selector is empty"));
     }
-    let document = roxmltree::Document::parse(xml)
-        .map_err(|e| MikoError::unexpected(format!("invalid UI hierarchy: {e}")))?;
     let mut found = None;
-    for node in document.descendants().filter(|n| n.has_tag_name("node")) {
-        if text.is_some_and(|value| node.attribute("text") != Some(value))
-            || resource_id.is_some_and(|value| node.attribute("resource-id") != Some(value))
+    for (node_text, node_id, bounds) in nodes {
+        if text.is_some_and(|value| node_text != Some(value))
+            || resource_id.is_some_and(|value| node_id != Some(value))
         {
             continue;
         }
-        let bounds = node
-            .attribute("bounds")
-            .ok_or_else(|| MikoError::unexpected("matching UI element has no bounds"))?;
+        let bounds =
+            bounds.ok_or_else(|| MikoError::unexpected("matching UI element has no bounds"))?;
         let coordinates = bounds
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))

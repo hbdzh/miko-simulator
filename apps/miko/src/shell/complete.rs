@@ -184,7 +184,7 @@ mod tests {
         Vocab {
             devices: vec!["Phone".into(), "Tablet".into()],
             known: Vec::new(),
-            methods: vec!["device.list".into(), "gps.set".into()],
+            methods: vec!["device.list".into(), "media.screenshot".into()],
             device_methods: Vec::new(),
         }
     }
@@ -203,26 +203,24 @@ mod tests {
     #[test]
     fn completes_commands_devices_and_methods() {
         let first = words("", "");
-        for w in ["use", "source", "device", "proxy", "call", "exit"] {
+        for w in ["use", "source", "device", "input-sync", "call", "exit"] {
             assert!(first.contains(&w.to_string()), "{w} in {first:?}");
         }
-        assert_eq!(words("", "pro"), vec!["profile", "proxy"]);
+        assert_eq!(words("", "in"), vec!["install", "input-sync"]);
         assert!(words("device", "").contains(&"start".to_string()));
-        assert_eq!(words("proxy set", ""), vec!["Phone", "Tablet"]);
-        assert_eq!(words("device start Phone", ""), vec!["Phone", "Tablet"]);
+        assert_eq!(words("device start", ""), vec!["Phone", "Tablet"]);
+        assert!(words("device start Phone", "").is_empty());
         assert_eq!(words("use", "T"), vec!["Tablet"]);
-        assert_eq!(words("call", "gp"), vec!["gps.set"]);
-        assert_eq!(words("root set Phone", ""), vec!["none", "adb", "magisk"]);
-        assert_eq!(
-            words("device create X --root", ""),
-            vec!["none", "adb", "magisk"]
-        );
+        assert_eq!(words("call", "med"), vec!["media.screenshot"]);
+        assert!(words("device create X", "--").contains(&"--image-dir".to_string()));
         assert_eq!(words("install Phone", ""), vec!["<files>"]);
         assert_eq!(words("source", ""), vec!["<files>"]);
-        assert!(words("device start", "--").contains(&"--cold-boot".to_string()));
         assert!(words("device start", "--").contains(&"--json".to_string()));
         assert_eq!(words("help device", "sta"), vec!["start"]);
-        assert_eq!(words("miko proxy", "s"), vec!["set", "show"]);
+        assert_eq!(
+            words("miko input-sync", "s"),
+            vec!["start", "stop", "status"]
+        );
         assert!(words("device list", "").is_empty());
     }
 }

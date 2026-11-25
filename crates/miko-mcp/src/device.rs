@@ -1,82 +1,115 @@
 //! Typed device tools: screenshot, touch, keys, UI dump. They reach the
-//! emulator directly (gRPC + adb) using `device.connect_info`, like the player.
+//! device through the connections advertised by the daemon.
 
-use std::time::Duration;
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
 
-use miko_adb::Adb;
-use miko_core::{ConnectInfo, ErrorCode, MikoError, MikoResult};
-use miko_proto::Controller;
-use miko_proto::control::{
-    ImageFormat, KeyboardEvent, image_format::ImgFormat, keyboard_event::KeyEventType,
-};
-
+use base64::Engine as _;
+use miko_client::Client;
+use miko_core::{ConnectInfo, DisplaySize, MAX_GUEST_TEXT_BYTES, MikoError, MikoResult};
 /// Screenshots are fitted in a box of this size (plan: PNG ≤ 1024 px).
 pub const SHOT_BOX: u32 = 1024;
 
 pub struct DeviceIo {
-    pub info: ConnectInfo,
-    pub adb: Adb,
+    boot: Uuid,
+    client: Arc<Client>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+struct Geometry {
+    width: u32,
+    height: u32,
+    rotation: u32,
+    logical_screen: Option<DisplaySize>,
 }
 
 impl DeviceIo {
-    pub fn new(info: ConnectInfo) -> Self {
-        let adb = Adb::new(&info.adb_path)
-            .device(&info.adb_serial)
-            .with_timeout(Duration::from_secs(60));
-        Self { info, adb }
-    }
-
-    async fn grpc(&self) -> MikoResult<Controller> {
-        Ok(
-            miko_backend::grpc::connect_port(self.info.grpc_port, &self.info.grpc_token)
-                .await?
-                .0,
-        )
-    }
-
-    /// The current screen size in device pixels, rotation applied.
-    pub async fn screen_size(&self) -> MikoResult<(u32, u32)> {
-        let wm = self.adb.shell("wm size").await?;
-        let (w, h) = parse_wm_size(&wm).ok_or_else(|| {
-            MikoError::unexpected(format!("can't read the screen size from {wm:?}"))
-        })?;
-        let display = self.adb.shell("dumpsys display").await?;
-        let rotated = display_orientation(&display)
-            .ok_or_else(|| MikoError::unexpected("cannot read display orientation"))?
-            % 2
-            == 1;
-        Ok(if rotated { (h, w) } else { (w, h) })
-    }
-
-    /// PNG fitted in `SHOT_BOX`; returns (png, width, height).
-    pub async fn screenshot(&self) -> MikoResult<(Vec<u8>, u32, u32)> {
-        let mut c = self.grpc().await?;
-        // ADR-0001: ask for width *and* height, or the emulator ignores the size.
-        let fmt = ImageFormat {
-            format: ImgFormat::Png as i32,
-            width: SHOT_BOX,
-            height: SHOT_BOX,
-            ..Default::default()
-        };
-        let img = c
-            .get_screenshot(fmt)
-            .await
-            .map_err(|s| miko_backend::grpc::status_error("screenshot", s))?
-            .into_inner();
-        if img.image.is_empty() {
-            return Err(MikoError::unexpected(
-                "the display is off (empty screenshot); press_key Power to wake it",
-            ));
+    pub(crate) fn new(info: ConnectInfo, client: Arc<Client>) -> Self {
+        Self {
+            boot: info.boot_id,
+            client,
         }
-        let (w, h) = png_size(&img.image).unwrap_or((0, 0));
-        Ok((img.image, w, h))
     }
 
-    pub async fn tap(&self, x: u32, y: u32) -> MikoResult<()> {
-        self.adb
-            .shell(&format!("input tap {x} {y}"))
+    pub(crate) fn boot_id(&self) -> Uuid {
+        self.boot
+    }
+
+    async fn input_client(&self) -> MikoResult<Client> {
+        Client::connect(self.client.socket(), "miko-mcp-input").await
+    }
+
+    async fn avo_input(client: &Client, boot: Uuid, event: Value) -> MikoResult<()> {
+        client
+            .call("avo.input", json!({"boot_id":boot, "event":event}))
             .await
             .map(|_| ())
+    }
+
+    async fn avo_geometry(&self, logical: bool) -> MikoResult<Geometry> {
+        let mut params = json!({"boot_id": self.boot});
+        if logical {
+            params["include_logical"] = json!(true);
+        }
+        let mut geometry: Geometry = self.client.call_as("avo.geometry", params).await?;
+        if !geometry.rotation.is_multiple_of(2) {
+            std::mem::swap(&mut geometry.width, &mut geometry.height);
+        }
+        Ok(geometry)
+    }
+
+    fn avo_touch(point: (u32, u32), geometry: Geometry, down: bool) -> Value {
+        let scanout = DisplaySize {
+            width: geometry.width,
+            height: geometry.height,
+        };
+        let coordinates = geometry.logical_screen.unwrap_or(scanout);
+        let normalize = |value: u32, dimension: u32| {
+            let last = dimension.saturating_sub(1).max(1);
+            f64::from(value.min(last)) / f64::from(last)
+        };
+        let point = (
+            normalize(point.0, coordinates.width),
+            normalize(point.1, coordinates.height),
+        );
+        let (x, y) = if let Some(logical) = geometry.logical_screen {
+            logical.project(point, scanout)
+        } else {
+            point
+        };
+        let (x, y) = ((x * 32767.0).round() as u16, (y * 32767.0).round() as u16);
+        let (x, y) = match geometry.rotation {
+            1 => (32767 - y, x),
+            2 => (32767 - x, 32767 - y),
+            3 => (y, 32767 - x),
+            _ => (x, y),
+        };
+        json!({"type":"touch","id":1,"x":x,"y":y,"down":down})
+    }
+
+    /// Current PNG and dimensions, in screenshot pixels.
+    pub async fn screenshot(&self) -> MikoResult<(Vec<u8>, u32, u32)> {
+        let value = self
+            .client
+            .call("avo.screenshot", json!({"boot_id":self.boot}))
+            .await?;
+        let encoded = value["png"]
+            .as_str()
+            .ok_or_else(|| MikoError::unexpected("Avo screenshot is missing"))?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| MikoError::unexpected(format!("invalid Avo screenshot: {e}")))?;
+        let (w, h) = png_size(&png)
+            .ok_or_else(|| MikoError::unexpected("invalid Avo screenshot dimensions"))?;
+        Ok((png, w, h))
+    }
+
+    pub async fn tap(&self, x: u32, y: u32, logical: bool) -> MikoResult<()> {
+        let client = self.input_client().await?;
+        let geometry = self.avo_geometry(logical).await?;
+        Self::avo_input(&client, self.boot, Self::avo_touch((x, y), geometry, true)).await?;
+        Self::avo_input(&client, self.boot, Self::avo_touch((x, y), geometry, false)).await
     }
 
     pub async fn swipe(
@@ -84,71 +117,53 @@ impl DeviceIo {
         from: (u32, u32),
         to: (u32, u32),
         ms: u32,
+        logical: bool,
         cancel: tokio::sync::watch::Receiver<bool>,
     ) -> MikoResult<()> {
-        swipe_events(from, to, ms, cancel, |action, point| async move {
-            self.adb
-                .shell(&format!(
-                    "input motionevent {action} {} {}",
-                    point.0, point.1
-                ))
-                .await
-                .map(|_| ())
+        let client = self.input_client().await?;
+        let geometry = self.avo_geometry(logical).await?;
+        swipe_events(from, to, ms, cancel, |action, point| {
+            Self::avo_input(
+                &client,
+                self.boot,
+                Self::avo_touch(point, geometry, action != "UP"),
+            )
         })
         .await
     }
 
-    /// Types into the focused field with `input text`. (gRPC `sendKey` text
-    /// was flaky here: in the agent tests it sometimes dismissed the Settings
-    /// search screen it was typing into; `input text` never did.)
     pub async fn type_text(&self, text: &str) -> MikoResult<()> {
         if text.is_empty() {
             return Ok(());
         }
         validate_input_text(text)?;
-        self.adb.shell(&input_text_command(text)).await.map(|_| ())
+        let client = self.input_client().await?;
+        Self::avo_input(&client, self.boot, json!({"type":"text","text":text})).await
     }
 
-    /// A key by its web name (`GoHome`, `GoBack`, `AppSwitch`, `Enter`, `Power`, …).
     pub async fn press_key(&self, key: &str) -> MikoResult<()> {
-        let mut c = self.grpc().await?;
-        let ev = KeyboardEvent {
-            key: key.to_string(),
-            event_type: KeyEventType::Keypress as i32,
-            ..Default::default()
-        };
-        c.send_key(ev)
-            .await
-            .map_err(|s| miko_backend::grpc::status_error("press_key", s))?;
+        let client = self.input_client().await?;
+        for down in [true, false] {
+            Self::avo_input(
+                &client,
+                self.boot,
+                json!({"type":"named_key","key":key,"down":down}),
+            )
+            .await?;
+        }
         Ok(())
     }
 
-    /// The UI hierarchy as uiautomator XML.
-    pub async fn ui_dump(&self) -> MikoResult<String> {
-        let out = self
-            .adb
-            .shell("uiautomator dump /sdcard/miko_ui.xml >/dev/null && cat /sdcard/miko_ui.xml")
-            .await?;
-        let start = out.find("<?xml").or_else(|| out.find("<hierarchy"));
-        match start {
-            Some(i) => Ok(out[i..].trim().to_string()),
-            None => Err(MikoError::new(
-                ErrorCode::Unexpected,
-                format!("uiautomator gave no hierarchy: {}", out.trim()),
-            )),
-        }
+    /// The UI hierarchy as guest JSON or fallback uiautomator XML.
+    pub async fn ui_dump(&self) -> MikoResult<Value> {
+        self.client
+            .call("avo.ui_dump", json!({"boot_id": self.boot}))
+            .await
     }
 }
 
-fn display_orientation(output: &str) -> Option<u32> {
-    output.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("mCurrentOrientation=")?
-            .parse::<u32>()
-            .ok()
-            .filter(|value| *value < 4)
-    })
-}
+#[cfg(test)]
+use miko_adb::display_orientation;
 
 async fn swipe_events<F, Fut>(
     from: (u32, u32),
@@ -195,13 +210,10 @@ where
 }
 
 pub fn validate_input_text(text: &str) -> MikoResult<()> {
-    if text.chars().all(|c| c.is_ascii() && !c.is_ascii_control()) {
-        Ok(())
-    } else {
-        Err(MikoError::usage(
-            "type_text supports printable ASCII; paste other text with command_run clipboard commands",
-        ))
+    if text.len() > MAX_GUEST_TEXT_BYTES {
+        return Err(MikoError::usage("text exceeds 256 KiB"));
     }
+    Ok(())
 }
 
 /// `input text '<text>'` for the device shell: spaces become `%s` (how
@@ -211,17 +223,7 @@ pub fn input_text_command(text: &str) -> String {
     format!("input text '{arg}'")
 }
 
-/// `Physical size: 1080x2400` / `Override size: 720x1600` (override wins).
-pub fn parse_wm_size(text: &str) -> Option<(u32, u32)> {
-    let pick = |label: &str| {
-        text.lines().find_map(|l| {
-            let rest = l.trim().strip_prefix(label)?.trim();
-            let (w, h) = rest.split_once('x')?;
-            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
-        })
-    };
-    pick("Override size:").or_else(|| pick("Physical size:"))
-}
+pub use miko_adb::parse_wm_size;
 
 /// Width and height from a PNG's IHDR chunk.
 pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
