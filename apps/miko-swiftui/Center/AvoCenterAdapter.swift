@@ -150,7 +150,11 @@ extension CenterModel {
     }
 
     func avoRuntime() -> String? {
-        let appDirectory = Bundle.main.bundleURL.deletingLastPathComponent()
+        let bundle = Bundle.main.bundleURL
+        if FileManager.default.isExecutableFile(atPath: bundle.appendingPathComponent("Contents/Helpers/avo-vmm").path) {
+            return bundle.path
+        }
+        let appDirectory = bundle.deletingLastPathComponent()
         return [ProcessInfo.processInfo.environment["MIKO_AVO_RUNTIME_APP"],
                 appDirectory.appendingPathComponent("Avo.app").path,
                 "/Volumes/External/Applications/Avo.app", "/Applications/Avo.app"].compactMap { $0 }
@@ -159,7 +163,8 @@ extension CenterModel {
 
     func avoAdb() -> String? {
         let env = ProcessInfo.processInfo.environment
-        return [env["MIKO_AVO_ADB"], env["ANDROID_HOME"].map { $0 + "/platform-tools/adb" },
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/adb").path
+        return [bundled, env["MIKO_AVO_ADB"], env["ANDROID_HOME"].map { $0 + "/platform-tools/adb" },
                 env["ANDROID_SDK_ROOT"].map { $0 + "/platform-tools/adb" },
                 "/Volumes/External/SDK/android-sdk/platform-tools/adb",
                 FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Android/sdk/platform-tools/adb").path,

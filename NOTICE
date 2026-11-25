@@ -12,8 +12,8 @@ Licensing (decision D18):
 The CLI, daemon and MCP server never link GPL code; `cargo xtask license-check`
 enforces this.
 
-The macOS app and MCP package use a separately installed Avo.app and
-Android platform-tools. Users supply their own Cuttlefish system images.
+The macOS app bundles avo-vmm, gfxstream, the Vulkan Loader, MoltenVK and
+adb. Users supply their own Cuttlefish system images.
 
 miko simulator is not affiliated with or endorsed by Google, the Android Open Source
 Project, Genymobile/Genymotion or the Magisk project. Android is a trademark
@@ -33,8 +33,16 @@ Third-party attributions:
   and guest/macstate, respectively.
   Android 17 guest display and camera compatibility scripts adapt Avo's
   GuestComposer.swift and GuestCamera.swift.
-- crates/miko-sdk/src/cuttlefish.rs adapts Android sparse expansion from
-  Avo's BSD 3-Clause engine. Its license is reproduced below.
+- Avo VMM, Copyright 2026 Avo contributors, BSD 3-Clause. The application
+  builds the upstream engine from source. crates/miko-sdk/src/cuttlefish.rs
+  adapts its Android sparse image expansion. The license is reproduced below.
+- gfxstream, Copyright The Android Open Source Project, Apache License 2.0,
+  with MIT-style headers. Vulkan Loader and MoltenVK, Copyright Khronos
+  Group contributors, Apache License 2.0. Their upstream licenses and notices
+  are in Contents/Resources/licenses/gfxstream/.
+- Android Debug Bridge (adb), Copyright The Android Open Source Project.
+  The platform-tools notices are in
+  Contents/Resources/licenses/Android-platform-tools-NOTICE.txt.
 - Geist, Geist Mono (c) 2021 Vercel, and Noto Kufi Arabic (c) Google, are
   distributed with the app under the SIL Open Font License 1.1 (see
   apps/miko-swiftui/Resources/fonts/OFL-*.txt).
@@ -57,7 +65,7 @@ Attributions retained for earlier releases:
   Rich Felker and contributors, licensed under the MIT License
   (see LICENSE-MUSL; https://musl.libc.org, COPYRIGHT file).
 
-Avo VMM sparse image code (BSD 3-Clause License)
+Avo VMM (BSD 3-Clause License)
 Copyright 2026 Avo contributors
 
 Redistribution and use in source and binary forms, with or without

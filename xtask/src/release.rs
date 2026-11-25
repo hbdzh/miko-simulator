@@ -19,7 +19,7 @@ usage: cargo xtask release [--dry-run] [--scan] [--out <dir>] [--rehearsal] [--p
 
   --preflight  check whether formal release is permitted; build nothing
   --dry-run    build and package locally with ad-hoc signing; never publish
-  --scan       reject bundled emulator runtimes, Android system images and APKs
+  --scan       reject Android system images, APKs and unexpected SDK files
   --out DIR    output directory (default: <target>/release-artifacts; with
                --rehearsal: <target>/release-rehearsal)
   --rehearsal  local rehearsal of the SwiftUI release chain: implies --scan,
@@ -30,6 +30,12 @@ usage: cargo xtask release [--dry-run] [--scan] [--out <dir>] [--rehearsal] [--p
 /// Env var with the Developer ID identity, e.g.
 /// `Developer ID Application: Name (TEAMID)` (Phase 12b).
 const SIGNING_IDENTITY_ENV: &str = "MIKO_SIGNING_IDENTITY";
+const GRAPHICS_LIBRARIES: &[(&str, &str)] = &[
+    ("lib64/libgfxstream_backend.dylib", "../../.."),
+    ("lib64/vulkan/libvulkan.dylib", "../../../.."),
+    ("lib64/vulkan/libMoltenVK.dylib", "../../../.."),
+];
+const GRAPHICS_RESOURCES: &[&str] = &["lib64/vulkan/MoltenVK_icd.json", "source.properties"];
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -74,7 +80,9 @@ pub fn run(args: &[String]) -> Result<()> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             bail!("Miko's packaged client requires Apple Silicon macOS");
         }
-        return Ok(());
+        bail!(
+            "bundled Avo and adb redistribution review is pending; use --rehearsal for local verification"
+        );
     }
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         bail!("release builds the macOS app and DMG; run it on macOS (D15)");
@@ -142,9 +150,10 @@ fn run_swiftui(
     let staging = out.join("staging");
     let app = staging.join("miko simulator.app");
     assemble_swiftui_app(root, &bin, &center, &app, version)?;
+    assemble_avo_runtime(root, target, &app)?;
     let identity = std::env::var(SIGNING_IDENTITY_ENV).ok();
     let signing = signing_mode(identity.as_deref(), opts.dry_run, opts.rehearsal);
-    sign_swiftui(&app, &signing)?;
+    sign_swiftui(root, &app, &signing)?;
 
     let mcpb_name = format!("miko-mcp-{version}-darwin-arm64.mcpb");
     let mcpb_dir = out.join("mcpb");
@@ -187,7 +196,7 @@ fn run_swiftui(
     std::fs::write(out.join("VERSION"), format!("{version}\n"))?;
     print!("{sums}");
     if opts.scan {
-        println!("xtask: scan ok: no bundled runtime, Android system image or APK");
+        println!("xtask: scan ok: no Android system image, APK or unexpected SDK files");
     }
     if opts.rehearsal {
         let artifacts = artifacts_from_sums(out, &sums)?;
@@ -326,6 +335,100 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     std::fs::copy(from, to)
         .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
     Ok(())
+}
+
+fn assemble_avo_runtime(root: &Path, target: &Path, app: &Path) -> Result<()> {
+    let avo = std::env::var_os("MIKO_AVO_SOURCE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.with_file_name("avo"));
+    let manifest = avo.join("engine/hvf/Cargo.toml");
+    require_file(&manifest, "Avo engine sources (MIKO_AVO_SOURCE)")?;
+    let graphics = std::env::var_os("MIKO_GFXSTREAM_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| avo.join("build/gfxstream"));
+    for file in GRAPHICS_LIBRARIES
+        .iter()
+        .map(|(file, _)| file)
+        .chain(GRAPHICS_RESOURCES)
+    {
+        require_file(
+            &graphics.join(file),
+            "Avo graphics input (MIKO_GFXSTREAM_DIR)",
+        )?;
+    }
+    let platform_tools = std::env::var_os("MIKO_PLATFORM_TOOLS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(|path| PathBuf::from(path).join("platform-tools"))
+                .find(|path| path.join("adb").is_file())
+        })
+        .context("set MIKO_PLATFORM_TOOLS_DIR to the macOS Android platform-tools directory")?;
+    require_file(&platform_tools.join("adb"), "macOS platform-tools adb")?;
+
+    let avo_target = target.join("avo-runtime");
+    let status = Command::new(cargo())
+        .args(["rustc", "--locked", "--release", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&avo_target)
+        .args([
+            "--target",
+            "aarch64-apple-darwin",
+            "-p",
+            "avo-vmm",
+            "--bin",
+            "avo-vmm",
+            "--",
+            "-C",
+            "link-arg=-Wl,-rpath,@loader_path/gfxstream/lib64",
+            "-C",
+            "link-arg=-Wl,-rpath,@loader_path/gfxstream/lib64/vulkan",
+        ])
+        .env("MACOSX_DEPLOYMENT_TARGET", "15.0")
+        .status()
+        .context("compiling avo-vmm from source")?;
+    if !status.success() {
+        bail!("compiling avo-vmm failed with {status}");
+    }
+
+    let helpers = app.join("Contents/Helpers");
+    let resources = app.join("Contents/Resources");
+    let bundled_graphics = helpers.join("gfxstream");
+    let renderer = resources.join("gfxstream");
+    copy(
+        &avo_target.join("aarch64-apple-darwin/release/avo-vmm"),
+        &helpers.join("avo-vmm"),
+    )?;
+    copy(&platform_tools.join("adb"), &helpers.join("adb"))?;
+    for file in GRAPHICS_RESOURCES {
+        copy(&graphics.join(file), &renderer.join(file))?;
+    }
+    // Helpers contains signed code; the ICD and metadata belong in Resources.
+    for (file, up_to_contents) in GRAPHICS_LIBRARIES {
+        copy(&graphics.join(file), &bundled_graphics.join(file))?;
+        std::os::unix::fs::symlink(
+            Path::new(up_to_contents)
+                .join("Helpers/gfxstream")
+                .join(file),
+            renderer.join(file),
+        )?;
+    }
+    let licenses = resources.join("licenses");
+    copy(&avo.join("NOTICE"), &licenses.join("Avo-NOTICE"))?;
+    copy(
+        &platform_tools.join("NOTICE.txt"),
+        &licenses.join("Android-platform-tools-NOTICE.txt"),
+    )?;
+    tool(
+        "ditto",
+        &[
+            &path_str(&graphics.join("licenses"))?,
+            &path_str(&licenses.join("gfxstream"))?,
+        ],
+    )
 }
 
 fn assemble_swiftui_app(
@@ -480,55 +583,26 @@ fn warn_ad_hoc(message: &str) {
     }
 }
 
-/// Signs the SwiftUI app inside-out; there is no `--deep`. The Developer ID
-/// path deliberately refuses for now: `packaging/macos/sign.sh` only signs
-/// `Helpers/miko`, `MacOS/Miko` and the bundle, so a signed SwiftUI release
-/// would ship two ad-hoc/unsigned bridge helpers. Extending `sign.sh` and
-/// notarizing is M5b work; until then the rehearsal reports it as unverified
-/// instead of claiming a passing signature.
-fn sign_swiftui(app: &Path, signing: &Signing) -> Result<()> {
+/// The release pipeline currently exercises ad-hoc app signing only.
+fn sign_swiftui(root: &Path, app: &Path, signing: &Signing) -> Result<()> {
     match signing {
         Signing::DeveloperId => bail!(
-            "SwiftUI Developer ID signing is not wired yet: packaging/macos/sign.sh signs \
-             `Contents/Helpers/miko`, `Contents/MacOS/Miko` and the bundle, not the center bridge \
-             helpers. Extend sign.sh (and then notarization) before signing a `cargo xtask release` \
-             release with {SIGNING_IDENTITY_ENV}; the rehearsal uses ad-hoc signing and says so"
+            "Developer ID signing and notarization are not enabled in `cargo xtask release`; \
+             use `--rehearsal` for a local ad-hoc build"
         ),
         Signing::AdHoc(message) => {
             warn_ad_hoc(message);
-            let contents = app.join("Contents");
-            let nested = vec![
-                contents.join("Helpers/miko"),
-                contents.join("Helpers/miko-center-bridge"),
-                contents.join("MacOS/Miko"),
-            ];
-            for path in &nested {
-                tool(
-                    "codesign",
-                    &[
-                        "--force",
-                        "--options",
-                        "runtime",
-                        "--timestamp=none",
-                        "--sign",
-                        "-",
-                        &path_str(path)?,
-                    ],
-                )?;
+            let status = Command::new("bash")
+                .arg(root.join("packaging/macos/sign.sh"))
+                .arg("app")
+                .arg(app)
+                .env(SIGNING_IDENTITY_ENV, "-")
+                .status()
+                .context("running packaging/macos/sign.sh")?;
+            if !status.success() {
+                bail!("signing the app failed with {status}");
             }
-            tool(
-                "codesign",
-                &[
-                    "--force",
-                    "--options",
-                    "runtime",
-                    "--timestamp=none",
-                    "--sign",
-                    "-",
-                    &path_str(app)?,
-                ],
-            )?;
-            tool("codesign", &["--verify", "--strict", &path_str(app)?])
+            Ok(())
         }
     }
 }
@@ -768,6 +842,8 @@ fn check_swiftui_bundle(app: &Path, version: &str, evidence: &mut Evidence) -> R
         ("MacOS/Miko", "SwiftUI device center"),
         ("Helpers/miko", "CLI, daemon and MCP server"),
         ("Helpers/miko-center-bridge", "center bridge"),
+        ("Helpers/avo-vmm", "Avo VM engine"),
+        ("Helpers/adb", "Android Debug Bridge"),
     ] {
         let path = contents.join(relative);
         if !path_is_executable(&path) {
@@ -778,6 +854,16 @@ fn check_swiftui_bundle(app: &Path, version: &str, evidence: &mut Evidence) -> R
             "Bundle structure (mounted DMG)",
             format!("- PASS `Contents/{relative}` present, executable, arm64 ({what})"),
         );
+    }
+    for file in GRAPHICS_LIBRARIES
+        .iter()
+        .map(|(file, _)| file)
+        .chain(GRAPHICS_RESOURCES)
+    {
+        require_file(
+            &contents.join("Resources/gfxstream").join(file),
+            "bundled graphics input",
+        )?;
     }
     for (relative, why) in [
         (
@@ -946,7 +1032,15 @@ fn check_swiftui_signature(app: &Path, evidence: &mut Evidence) -> Result<()> {
             verify.output
         );
     }
-    for relative in ["Helpers/miko", "Helpers/miko-center-bridge", "MacOS/Miko"] {
+    for relative in [
+        "Helpers/miko",
+        "Helpers/miko-center-bridge",
+        "Helpers/adb",
+        "MacOS/Miko",
+        "Helpers/gfxstream/lib64/libgfxstream_backend.dylib",
+        "Helpers/gfxstream/lib64/vulkan/libvulkan.dylib",
+        "Helpers/gfxstream/lib64/vulkan/libMoltenVK.dylib",
+    ] {
         let path = app.join("Contents").join(relative);
         let check = capture("codesign", &["--verify", "--strict", &path_str(&path)?])?;
         if !check.success {
@@ -956,6 +1050,16 @@ fn check_swiftui_signature(app: &Path, evidence: &mut Evidence) -> Result<()> {
             );
         }
     }
+    let vmm = app.join("Contents/Helpers/avo-vmm");
+    tool(
+        "codesign",
+        &[
+            "--verify",
+            "--strict",
+            "-R=entitlement[\"com.apple.security.hypervisor\"] exists",
+            &path_str(&vmm)?,
+        ],
+    )?;
     let display = capture("codesign", &["-dv", &path_str(app)?])?;
     if !display.output.contains("Signature=adhoc") || !display.output.contains("runtime") {
         bail!(
@@ -965,8 +1069,9 @@ fn check_swiftui_signature(app: &Path, evidence: &mut Evidence) -> Result<()> {
     }
     evidence.line(
         "Signature (inside-out)",
-        "- PASS order: `Helpers/miko`, `miko-center-bridge`, \
-         `MacOS/Miko`, then `miko simulator.app`; no `--deep` in the signing step",
+        "- PASS gfxstream, Vulkan and MoltenVK libraries, then `avo-vmm` with \
+         `com.apple.security.hypervisor`, then the remaining helpers and the app. \
+         Every embedded signature verifies.",
     );
     evidence.line(
         "Signature (inside-out)",
@@ -1351,7 +1456,7 @@ fn add_unverified(evidence: &mut Evidence) {
         "- Upgrade and downgrade. The rehearsal installs one build into an empty data directory.",
     );
     evidence.unverified(
-        "- Android VM startup and input. Run the Avo end-to-end check separately with a local runtime and image.",
+        "- Android VM startup and input. Run the Avo end-to-end check with a local Cuttlefish image.",
     );
 }
 
@@ -1603,7 +1708,14 @@ fn scan_tree(root: &Path) -> Result<Vec<Finding>> {
             let path = entry.path();
             let kind = entry.file_type()?;
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            let reason = classify_name(&name);
+            let is_bundled_runtime_file = path.ends_with("miko simulator.app/Contents/Helpers/adb")
+                || path
+                    .ends_with("miko simulator.app/Contents/Resources/gfxstream/source.properties");
+            let reason = if is_bundled_runtime_file && kind.is_file() {
+                None
+            } else {
+                classify_name(&name)
+            };
             if kind.is_dir() {
                 if let Some(reason) = reason {
                     findings.push(Finding {

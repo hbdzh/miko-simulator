@@ -9,6 +9,19 @@ use serde::{Deserialize, Serialize};
 /// Set to put every Miko directory under one root (tests, portable installs).
 pub const MIKO_HOME_ENV: &str = "MIKO_HOME";
 
+/// The macOS app containing the running executable, if it has one.
+pub fn current_app_bundle() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let executable_dir = executable.parent()?;
+    if !matches!(executable_dir.file_name()?.to_str()?, "MacOS" | "Helpers") {
+        return None;
+    }
+    let contents = executable_dir.parent()?;
+    let app = contents.parent()?;
+    (contents.ends_with("Contents") && app.extension()?.to_str()? == "app")
+        .then(|| app.to_path_buf())
+}
+
 /// Kept outside the movable Miko data directory so startup can find it.
 pub fn default_location_file() -> MikoResult<PathBuf> {
     Ok(dirs::config_dir()

@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# Developer ID signing and notarization (Phase 12b, D32). `cargo xtask release`
-# runs it when MIKO_SIGNING_IDENTITY is set: `app` before the DMG is built,
-# `dmg` after.
+# Inside-out app signing and optional Developer ID DMG notarization (D32).
 #
 #   packaging/macos/sign.sh app miko simulator.app        # hardened runtime, inside-out
 #   packaging/macos/sign.sh dmg Miko-X-arm64.dmg # sign, notarize, staple
 #
 # Environment:
-#   MIKO_SIGNING_IDENTITY   "Developer ID Application: <Name> (<TEAMID>)"
+#   MIKO_SIGNING_IDENTITY   "-" (ad-hoc app) or "Developer ID Application: <Name> (<TEAMID>)"
 #   NOTARY_KEY_PATH         App Store Connect API key (.p8) for notarytool
 #   NOTARY_KEY_ID           its key ID
 #   NOTARY_ISSUER_ID        its issuer ID
@@ -20,9 +18,12 @@ need() { [ -n "${!1:-}" ] || die "$1 is not set"; }
 kind=$1 target=$2
 [ -e "$target" ] || die "$target does not exist"
 need MIKO_SIGNING_IDENTITY
+script_dir=$(cd "$(dirname "$0")" && pwd)
+timestamp=--timestamp
+[ "$MIKO_SIGNING_IDENTITY" != '-' ] || timestamp=--timestamp=none
 
 sign() {
-    codesign --force --timestamp --options runtime \
+    codesign --force "$timestamp" --options runtime \
         --sign "$MIKO_SIGNING_IDENTITY" "$@"
 }
 
@@ -46,13 +47,20 @@ staple() {
 
 case "$kind" in
     app)
-        # Inside-out: nested executables first, then the bundle. No --deep.
-        sign "$target/Contents/Helpers/miko"
+        helpers="$target/Contents/Helpers"
+        sign "$helpers/gfxstream/lib64/libgfxstream_backend.dylib"
+        sign "$helpers/gfxstream/lib64/vulkan/libvulkan.dylib"
+        sign "$helpers/gfxstream/lib64/vulkan/libMoltenVK.dylib"
+        sign --entitlements "$script_dir/avo-vmm.entitlements" "$helpers/avo-vmm"
+        sign "$helpers/adb"
+        sign "$helpers/miko"
+        sign "$helpers/miko-center-bridge"
         sign "$target/Contents/MacOS/Miko"
         sign "$target"
         codesign --verify --strict --verbose=2 "$target"
         ;;
     dmg)
+        [ "$MIKO_SIGNING_IDENTITY" != '-' ] || die 'DMG notarization requires Developer ID'
         need NOTARY_KEY_PATH
         need NOTARY_KEY_ID
         need NOTARY_ISSUER_ID

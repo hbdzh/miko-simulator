@@ -30,6 +30,7 @@ Record any non-obvious source you used, so provenance can be audited later.
 
 | Date | Stream | Source | What it informed |
 |---|---|---|---|
+| 2026-11-25 | Avo 独立打包 | [Avo v1.1.0](https://github.com/nizwar/avo/releases/tag/v1.1.0) `23fbb0d22dec815c84d704d91c76b6a4406d7bbc` 的源码和发行版图形库。[Android SDK Platform-Tools 37.0.0](https://developer.android.com/tools/releases/platform-tools) 的 macOS 归档。 | 从源码构建 VMM，保留上游图形库许可证以及 platform-tools NOTICE。自动打包输入和归档哈希见 `.github/actions/prepare-avo-runtime/action.yml`。 |
 | 2026-11-24 | Avo M1 | Avo 的 Apache-2.0 宿主实现 `FrameBridge.swift`、`SharedMemory.swift`、`ADBAuthGate.swift`，以及 `avo-vmm` 的公开控制与共享帧协议 | 移植共享帧读取、IOSurface 布局和 ADB 握手，使用本机安装的 Avo 运行时。 |
 | 2026-11-24 | Avo M2 | Avo 的 BSD-3-Clause 引擎 `vmm/src/sparse.rs` 和 `virtio/input.rs` 的公开输入协议 | 准备 Android sparse 镜像的 raw 模板并使用 Avo 虚拟手柄状态格式。 |
 | 2026-11-25 | Avo M3 修复 | Avo 的 Apache-2.0 `guest/clipboard/src/com/avodroid/clipboard/Main.java` | 参考 IClipboard 接口，生成只负责设置 Android 剪贴板的小型 DEX。源文件和构建脚本位于 `crates/miko-backend/guest/`，日常 Rust 构建直接嵌入 DEX。 |

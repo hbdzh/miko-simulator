@@ -11,13 +11,13 @@ cargo xtask release --dry-run --scan
 cargo xtask release --rehearsal
 ```
 
-运行设备所需的 Avo.app（含 gfxstream）、Android platform-tools 和 Cuttlefish arm64 镜像由用户单独提供。`--scan` 检查包内是否误带运行时、系统镜像或 APK。
+应用包在 `Contents/Helpers/` 内置 avo-vmm、gfxstream、MoltenVK 和 adb。Cuttlefish arm64 系统镜像由用户单独提供。`--scan` 检查包内是否误带额外的 SDK 文件、系统镜像或 APK。
 
 `--rehearsal` 使用 ad-hoc 签名，在临时目录验证 DMG、MCPB、安装、启动和卸载，生成 `target/release-rehearsal/report.md`。`apps/miko-swiftui/package-test.sh` 调用同一流程。
 
 ## 自动流程与发行限制
 
-普通 CI 验证优化构建和 macOS 部署版本。手动打包检查运行 `cargo xtask release --dry-run --scan`。正式发行工作流先运行 `cargo xtask release --preflight` 检查宿主平台。Developer ID 签名和公证仍需单独完成。
+普通 CI 验证优化构建和 macOS 部署版本。手动打包检查运行 `cargo xtask release --dry-run --scan`。正式发行的再发行审核、Developer ID 签名和公证见 [macOS 打包说明](../macos/README.md)。
 
 ## 应用结构
 

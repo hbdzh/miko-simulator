@@ -4,9 +4,17 @@
 #[cfg(target_os = "macos")]
 pub mod avo;
 
-/// Locate the Android platform-tools executable without installing SDK packages.
+pub fn bundled_binary() -> Option<std::path::PathBuf> {
+    let path = miko_core::paths::current_app_bundle()?.join("Contents/Helpers/adb");
+    path.is_file().then_some(path)
+}
+
+/// Locate adb without installing SDK packages.
 pub fn find_binary() -> miko_core::MikoResult<std::path::PathBuf> {
     use std::{env, path::PathBuf};
+    if let Some(path) = bundled_binary() {
+        return Ok(path);
+    }
     if let Some(path) = env::var_os("MIKO_AVO_ADB").map(PathBuf::from) {
         return path
             .is_file()

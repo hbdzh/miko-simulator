@@ -31,11 +31,11 @@ miko simulator 是面向 Apple Silicon Mac 的开源 Android 模拟器管理工�
 
 需要 **Apple Silicon Mac、macOS 15 或更高版本、APFS 数据卷**。
 
-1. 安装 Avo.app 和 Android platform-tools，并准备已解包的 Cuttlefish arm64 镜像。
+1. 准备已解包的 Cuttlefish arm64 镜像。
 2. 从 [GitHub Releases](https://github.com/hbdzh/miko-simulator/releases) 下载与你要使用的版本对应的 DMG。
-3. 打开 miko 模拟器，选择「设备 → 新建设备…」，输入设备名及镜像位置。Avo.app 或 adb 安装在非默认位置时，可在导入过程中选择实际路径。
+3. 打开 miko 模拟器，选择「设备 → 新建设备…」，输入设备名及镜像位置。
 
-本地镜像由 Avo 运行时加载。miko 的发布包包含 macOS 应用、CLI、daemon 与 MCP，不包含 Avo.app、Android platform-tools 或系统镜像。设备配置和写层默认位于 `~/Library/Application Support/miko/avo`，旧版 AVD 数据保留在原位置。
+macOS 应用内置 avo-vmm、gfxstream、MoltenVK 和 adb，并提供 CLI、daemon 与 MCP。Cuttlefish 系统镜像由用户单独提供。设备配置和写层默认位于 `~/Library/Application Support/miko/avo`，旧版 AVD 数据保留在原位置。
 
 ## AI 与自动化
 
@@ -48,7 +48,7 @@ bash apps/miko-swiftui/build-center.sh
 cargo xtask release --rehearsal
 ```
 
-开发环境和本地验证见 [贡献指南](CONTRIBUTING.md)。
+开发环境、本地验证及打包输入见 [贡献指南](CONTRIBUTING.md)和 [macOS 打包说明](packaging/macos/README.md)。
 
 ## 文档
 

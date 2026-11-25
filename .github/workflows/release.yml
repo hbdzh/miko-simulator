@@ -51,6 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formal release policy before preparing inputs
         run: cargo xtask release --preflight
+      - uses: ./.github/actions/prepare-avo-runtime
       - name: Build, package and scan
         run: cargo xtask release --scan --out dist
 

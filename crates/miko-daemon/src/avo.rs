@@ -263,13 +263,13 @@ fn import(ctx: &CallCtx, params: Create) -> MikoResult<Definition> {
         MikoError::usage(format!("select a Cuttlefish image directory: {error}"))
     })?;
     miko_sdk::cuttlefish::validate_image(&image_dir)?;
-    let runtime_app = params
-        .runtime_app
+    let runtime_app = miko_backend::avo::bundled_runtime()
+        .or(params.runtime_app)
         .or_else(miko_backend::avo::find_runtime)
-        .ok_or_else(|| MikoError::usage("select a local Avo.app"))?;
+        .ok_or_else(|| MikoError::usage("no bundled avo-vmm; select a local Avo.app"))?;
     let runtime_app = miko_backend::avo::validate_runtime(&runtime_app)?;
-    let adb_path = params
-        .adb_path
+    let adb_path = miko_adb::bundled_binary()
+        .or(params.adb_path)
         .map_or_else(|| ctx.daemon.adb_path(), Ok)?
         .canonicalize()
         .map_err(|error| MikoError::usage(format!("select platform-tools adb: {error}")))?;
@@ -1513,10 +1513,11 @@ impl CommandProvider for AvoProvider {
                 ctx.cancel.check()?;
                 ctx.report(None, "Starting the Avo device");
                 let spec = LaunchSpec {
-                    runtime_app: profile.runtime_app,
+                    runtime_app: miko_backend::avo::bundled_runtime()
+                        .unwrap_or(profile.runtime_app),
                     image_dir: profile.image_dir,
                     device_dir: data,
-                    adb_path: profile.adb_path,
+                    adb_path: miko_adb::bundled_binary().unwrap_or(profile.adb_path),
                     cpus: profile.hardware.cpus,
                     memory_mib: profile.hardware.memory_mib,
                     display: (profile.hardware.width, profile.hardware.height),

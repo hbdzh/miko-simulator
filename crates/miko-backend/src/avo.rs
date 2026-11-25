@@ -124,21 +124,35 @@ pub enum CameraFile {
 
 pub use miko_core::{ConnectInfo as ConnectionInfo, FrameLayout};
 
+fn runtime_paths(bundle: &Path) -> (PathBuf, PathBuf) {
+    let contents = bundle.join("Contents");
+    let bundled = contents.join("Helpers/avo-vmm");
+    let executable = if bundled.is_file() {
+        bundled
+    } else {
+        contents.join("MacOS/avo-vmm")
+    };
+    (executable, contents.join("Resources/gfxstream"))
+}
+
 pub fn validate_runtime(bundle: &Path) -> MikoResult<PathBuf> {
-    let resources = bundle.join("Contents/Resources/gfxstream");
-    if !bundle.join("Contents/MacOS/avo-vmm").is_file()
-        || !resources.join("lib64/libgfxstream_backend.dylib").is_file()
-    {
+    let (executable, renderer) = runtime_paths(bundle);
+    if !executable.is_file() || !renderer.join("lib64/libgfxstream_backend.dylib").is_file() {
         return Err(MikoError::usage(
-            "select an Avo.app containing avo-vmm and gfxstream",
+            "the runtime app must contain avo-vmm and gfxstream",
         ));
     }
     bundle.canonicalize().map_err(boot_io)
 }
 
+pub fn bundled_runtime() -> Option<PathBuf> {
+    let app = miko_core::paths::current_app_bundle()?;
+    validate_runtime(&app).ok()
+}
+
 pub fn find_runtime() -> Option<PathBuf> {
-    std::env::var_os("MIKO_AVO_RUNTIME_APP")
-        .map(PathBuf::from)
+    bundled_runtime()
+        .or_else(|| std::env::var_os("MIKO_AVO_RUNTIME_APP").map(PathBuf::from))
         .or_else(|| {
             let user = dirs::home_dir().map(|home| home.join("Applications/Avo.app"));
             user.into_iter()
@@ -172,9 +186,7 @@ impl Instance {
                 "Avo requires Apple Silicon and macOS 15 or later",
             ));
         }
-        let contents = validate_runtime(&spec.runtime_app)?.join("Contents");
-        let executable = contents.join("MacOS/avo-vmm");
-        let renderer = contents.join("Resources/gfxstream");
+        let (executable, renderer) = runtime_paths(&validate_runtime(&spec.runtime_app)?);
         let image = spec.image_dir;
         let data = spec.device_dir.canonicalize().map_err(boot_io)?;
         let shared_dir = data.join("shared");
@@ -350,11 +362,14 @@ impl Instance {
             sleep(Duration::from_millis(200)).await;
         };
         self.frames = Some(subscribe(subscriber).await?);
-        let key_dir = std::env::var_os("ANDROID_USER_HOME")
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|home| home.join(".android")))
+        // Platform-tools adb creates its host key under HOME/.android.
+        let key_path = dirs::home_dir()
+            .map(|home| home.join(".android/adbkey"))
+            .filter(|key| key.is_file())
+            .or_else(|| {
+                std::env::var_os("ANDROID_USER_HOME").map(|dir| PathBuf::from(dir).join("adbkey"))
+            })
             .ok_or_else(|| MikoError::sdk("cannot locate the host ADB key"))?;
-        let key_path = key_dir.join("adbkey");
         let key = self
             .adb
             .run(&["pubkey", &key_path.to_string_lossy()])

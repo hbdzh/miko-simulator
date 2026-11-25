@@ -1,6 +1,6 @@
 # 设备中心
 
-miko 的 Avo 版沿用 0.13.1 的设备库、设备详情、新建向导、设置和播放器。需要 Apple Silicon、macOS 15 或更高版本、APFS 数据卷，以及本机已安装的 Avo.app、Android platform-tools 和已解包的 Cuttlefish arm64 镜像。
+miko 的 Avo 版沿用 0.13.1 的设备库、设备详情、新建向导、设置和播放器。需要 Apple Silicon、macOS 15 或更高版本、APFS 数据卷，以及已解包的 Cuttlefish arm64 镜像。macOS 安装包已内置 VMM、图形运行时和 adb。
 
 ## 添加和启动设备
 

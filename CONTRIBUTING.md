@@ -39,7 +39,7 @@
 
 ## 发行
 
-Avo.app、Android platform-tools 和系统镜像由用户单独提供。本地演练、手动打包检查和签名状态见 [macOS 打包](packaging/macos/README.md)及 [SwiftUI 打包](packaging/swiftui/README.md)。
+macOS 应用内置 Avo VMM、图形库和 adb，系统镜像由用户单独提供。本地构建输入、演练和签名状态见 [macOS 打包](packaging/macos/README.md)及 [SwiftUI 打包](packaging/swiftui/README.md)。
 
 ## 贡献的许可证
 
