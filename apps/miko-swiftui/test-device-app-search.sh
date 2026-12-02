@@ -7,11 +7,11 @@ source "$root/apps/miko-swiftui/swift-target.sh"
 out="$root/target/swiftui-device-app-search"
 mkdir -p "$out/module-cache"
 center_sources=()
-for file in "$root"/apps/miko-swiftui/Center/*.swift; do
-  [[ "$(basename "$file")" == main.swift ]] || center_sources+=("$file")
-done
-swiftc -O -target "$miko_swift_target" -module-cache-path "$out/module-cache" \
-  "$root"/apps/miko-swiftui/Sources/*.swift "${center_sources[@]}" \
+while IFS= read -r file; do
+  [[ "$file" == Center/main.swift ]] || center_sources+=("$root/apps/miko-swiftui/$file")
+done < "$root/apps/miko-swiftui/production-sources.txt"
+swiftc -O -D MIKO_TEST_PLAYER -target "$miko_swift_target" -module-cache-path "$out/module-cache" \
+  "${center_sources[@]}" \
   "$root/apps/miko-swiftui/Tests/DeviceAppSearchIntegration/main.swift" -o "$out/device-app-search-integration"
 test_home="$(mktemp -d "${TMPDIR:-/tmp}/miko-device-app-search.XXXXXX")"
 trap 'rm -rf "$test_home"' EXIT

@@ -9,6 +9,7 @@ import android.content.ClipData;
 import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.graphics.Point;
+import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.LocaleList;
@@ -36,11 +37,13 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Objects;
+import java.util.concurrent.FutureTask;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Resident clipboard and UI automation for the default Android display. */
 public final class GuestHelper {
+    private static final java.util.Map<Long, Long> keyDownTimes = new java.util.HashMap<>();
     private static final int PORT = 6010;
     private static final int MAX_CLIPBOARD_BYTES = 256 * 1024;
     private static final int MAX_TREE_NODES = 5000;
@@ -105,11 +108,11 @@ public final class GuestHelper {
         lastClip = text;
     }
 
-    private static String encode(String value) {
+    static String encode(String value) {
         return Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8));
     }
 
-    private static void send(BufferedWriter output, String line) throws IOException {
+    static void send(BufferedWriter output, String line) throws IOException {
         synchronized (output) {
             output.write(line);
             output.newLine();
@@ -117,7 +120,7 @@ public final class GuestHelper {
         }
     }
 
-    private void serve(FileDescriptor fd) throws Exception {
+    private void serve(FileDescriptor fd, int linksUid) throws Exception {
         BufferedReader input = new BufferedReader(new InputStreamReader(new FileInputStream(fd), StandardCharsets.UTF_8));
         BufferedWriter output = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(fd), StandardCharsets.UTF_8));
         lastClip = readClip();
@@ -136,7 +139,51 @@ public final class GuestHelper {
         }, "miko-clipboard");
         watcher.setDaemon(true);
         watcher.start();
+        SystemBridge.Listener notifications = null;
+        MediaBridge media = null;
+        Thread packages = new Thread(() -> {
+            try {
+                String previous = command("pm", "list", "packages", "-3", "-f");
+                while (!Thread.currentThread().isInterrupted()) {
+                    Thread.sleep(5000);
+                    String current = command("pm", "list", "packages", "-3", "-f");
+                    if (!current.equals(previous)) {
+                        previous = current;
+                        send(output, "packages_changed");
+                    }
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } catch (Exception error) {
+                System.err.println("Package watch: " + error);
+            }
+        }, "miko-packages");
+        packages.setDaemon(true);
+        packages.start();
+        Process links = null;
         try {
+            try {
+                FutureTask<SystemBridge.Listener> register = new FutureTask<>(() -> SystemBridge.listen(output));
+                new Handler(Looper.getMainLooper()).post(register);
+                notifications = register.get();
+            } catch (Exception error) {
+                System.err.println("Notification listener: " + error);
+            }
+            try {
+                final android.content.Context context = notifications == null ? SystemBridge.systemContext() : notifications.context();
+                FutureTask<MediaBridge> register = new FutureTask<>(() -> new MediaBridge(context, output));
+                new Handler(Looper.getMainLooper()).post(register);
+                media = register.get();
+            } catch (Exception error) {
+                System.err.println("Media listener: " + error);
+            }
+            if (linksUid >= 0) {
+                try {
+                    links = SystemBridge.watchLinks(linksUid, output);
+                } catch (IOException error) {
+                    System.err.println("Link listener: " + error);
+                }
+            }
             for (String line; (line = input.readLine()) != null;) {
                 String response;
                 try {
@@ -153,6 +200,20 @@ public final class GuestHelper {
                         writeClip(line.substring(5));
                         injectKey(KeyEvent.KEYCODE_V, KeyEvent.META_CTRL_ON);
                         response = "ok";
+                    } else if (line.startsWith("sms ")) {
+                        JSONObject sms = new JSONObject(new String(Base64.getDecoder().decode(line.substring(4)), StandardCharsets.UTF_8));
+                        SmsBridge.inject(sms.getString("from"), sms.getString("text"));
+                        response = "ok";
+                    } else if (line.startsWith("notification_action ")) {
+                        if (notifications == null) throw new IOException("notification listener is unavailable");
+                        JSONObject action = new JSONObject(new String(Base64.getDecoder().decode(line.substring(20)), StandardCharsets.UTF_8));
+                        notifications.perform(action.getString("key"), action.getInt("index"), action.isNull("text") ? null : action.optString("text", null));
+                        response = "ok";
+                    } else if (line.startsWith("media_action ")) {
+                        if (media == null) throw new IOException("media listener is unavailable");
+                        JSONObject action = new JSONObject(new String(Base64.getDecoder().decode(line.substring(13)), StandardCharsets.UTF_8));
+                        media.perform(action.getString("command"), action.optLong("position_ms", 0));
+                        response = "ok";
                     } else if (line.equals("ui")) {
                         response = "ok " + encode(uiTree().toString());
                     } else if (line.equals("size")) {
@@ -165,6 +226,23 @@ public final class GuestHelper {
                         // The stock Avo keyboard cannot advertise KEY_APPSELECT (580).
                         injectKey(KeyEvent.KEYCODE_APP_SWITCH, 0);
                         response = "ok";
+                    } else if (line.startsWith("display_key ")) {
+                        String[] parts = line.split(" ");
+                        int display = Integer.parseInt(parts[1]);
+                        int key = Integer.parseInt(parts[2]);
+                        boolean down = Boolean.parseBoolean(parts[3]);
+                        int meta = Integer.parseInt(parts[4]);
+                        Class<?> api = Class.forName("android.hardware.input.InputManagerGlobal");
+                        Object manager = api.getMethod("getInstance").invoke(null);
+                        long now = SystemClock.uptimeMillis();
+                        long identity = ((long) display << 32) | (key & 0xffffffffL);
+                        long start = down ? keyDownTimes.computeIfAbsent(identity, ignored -> now) : keyDownTimes.getOrDefault(identity, now);
+                        KeyEvent event = new KeyEvent(start, now, down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, key, 0, meta);
+                        InputEvent.class.getMethod("setDisplayId", int.class).invoke(event, display);
+                        boolean accepted = (boolean) api.getMethod("injectInputEvent", InputEvent.class, int.class).invoke(manager, event, 2);
+                        if (!accepted) throw new IOException("Android rejected the injected key");
+                        if (!down) keyDownTimes.remove(identity);
+                        response = "ok";
                     } else {
                         throw new IOException("unknown guest command");
                     }
@@ -176,6 +254,10 @@ public final class GuestHelper {
             }
         } finally {
             watcher.interrupt();
+            if (links != null) links.destroy();
+            packages.interrupt();
+            if (media != null) media.close();
+            if (notifications != null) notifications.close();
         }
     }
 
@@ -326,11 +408,16 @@ public final class GuestHelper {
 
     public static void main(String[] args) {
         Looper.prepareMainLooper();
-        new Thread(GuestHelper::run, "miko-vsock").start();
+        if (args.length > 0 && args[0].equals("apps")) {
+            AppMetadata.print(args);
+            return;
+        }
+        int linksUid = args.length == 0 ? -1 : Integer.parseInt(args[0]);
+        new Thread(() -> run(linksUid), "miko-vsock").start();
         Looper.loop();
     }
 
-    private static void run() {
+    private static void run(int linksUid) {
         try {
             GuestHelper helper = new GuestHelper();
             // Same AF_VSOCK listen/accept transport as Avo's Bridge Agent.
@@ -351,7 +438,7 @@ public final class GuestHelper {
                 int accepted = acceptHost(server.getFd());
                 if (accepted < 0) throw new IOException("vsock accept failed: errno " + -accepted);
                 try (ParcelFileDescriptor socket = ParcelFileDescriptor.adoptFd(accepted)) {
-                    helper.serve(socket.getFileDescriptor());
+                    helper.serve(socket.getFileDescriptor(), linksUid);
                 }
             }
             Os.close(listener);

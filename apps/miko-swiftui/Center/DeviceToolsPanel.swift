@@ -7,17 +7,12 @@ import SwiftUI
 /// form. Category selection never resizes the lightweight panel.
 final class DeviceToolsNativePanel: LightweightPanel {
     init() {
-        super.init(size: NSSize(width: 716, height: 500))
+        super.init(size: NSSize(width: 760, height: 560))
         // Device tools is a movable utility window, unlike the borderless
         // transient panels that also inherit LightweightPanel.
-        styleMask = [.titled, .fullSizeContentView, .resizable]
+        styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        configureWorkspaceHeader(identifier: "miko.toolbox")
         isOpaque = true
-        backgroundColor = NSColor(WbColor.raised)
-        isMovableByWindowBackground = true
-        // AppKit rebuilds the frame controls when the style mask changes.
-        for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            standardWindowButton(kind)?.isHidden = true
-        }
         collectionBehavior.insert(.fullScreenNone)
         contentMinSize = NSSize(width: 660, height: 460)
     }
@@ -28,13 +23,15 @@ final class DeviceToolsNativePanel: LightweightPanel {
             editor.unmarkText()
             return
         }
-        close()
+        performClose(sender)
     }
 }
 
 /// Stable tool IDs shared by sidebar selection and dedicated Root entry.
 final class DeviceToolsSelection: ObservableObject {
     @Published var section: Int
+    weak var window: NSWindow?
+    var requestClose: ((@escaping () -> Void) -> Void)?
     init(section: Int) { self.section = section }
 }
 
@@ -56,6 +53,7 @@ final class DeviceToolsPanelController: NSWindowController, NSWindowDelegate {
         let panel = DeviceToolsNativePanel()
         super.init(window: panel)
         panel.delegate = self
+        selection.window = panel
         panel.isExcludedFromWindowsMenu = true
         panel.contentView = NSHostingView(rootView: AdvancedToolsView(
             model: model, id: id, initialRoot: root, selection: selection,
@@ -66,7 +64,7 @@ final class DeviceToolsPanelController: NSWindowController, NSWindowDelegate {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window, self.window?.attachedSheet == nil else { return event }
             let commandW = event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "w"
-            if commandW { self.close(); return nil }
+            if commandW { self.window?.performClose(nil); return nil }
             return event
         }
         updateChrome()
@@ -76,23 +74,29 @@ final class DeviceToolsPanelController: NSWindowController, NSWindowDelegate {
     func present(relativeTo owner: NSWindow?, root: Bool = false, section: Int? = nil) {
         guard let panel = window else { return }
         if root { selection.section = 4 }
-        if let section, (0...11).contains(section) { selection.section = section }
+        if let section, (0...14).contains(section) { selection.section = section }
+        var owner = owner
+        var ancestor = owner
+        while let candidate = ancestor {
+            if candidate === panel { owner = panel.parent; break }
+            ancestor = candidate.parent ?? candidate.sheetParent
+        }
         let needsPlacement = !panel.isVisible || panel.parent !== owner
         if let old = panel.parent, old !== owner { old.removeChildWindow(panel) }
-        if let owner, panel.parent !== owner { owner.addChildWindow(panel, ordered: .above) }
         if let ownerObserver { NotificationCenter.default.removeObserver(ownerObserver) }
         if let owner {
-            ownerObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: owner, queue: .main) { [weak self] _ in self?.close() }
+            ownerObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: owner, queue: .main) { [weak self] _ in
+                guard let self, let window = self.window else { return }
+                window.parent?.removeChildWindow(window)
+                window.performClose(nil)
+            }
         }
-        let reference = owner?.frame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 700)
-        let screen = owner?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? reference
         if needsPlacement {
-            let width = min(panel.frame.width, screen.width - 32)
-            let height = min(panel.frame.height, screen.height - 32)
-            let x = min(max(reference.midX - width / 2, screen.minX + 16), screen.maxX - width - 16)
-            let y = min(max(reference.midY - height / 2, screen.minY + 16), screen.maxY - height - 16)
-            panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+            let screen = (owner?.screen ?? NSScreen.main)?.visibleFrame.size ?? panel.frame.size
+            let size = NSSize(width: min(panel.frame.width, screen.width), height: min(panel.frame.height, screen.height))
+            panel.setFrame(NSRect(origin: panel.centeredOrigin(relativeTo: owner, size: size), size: size), display: false)
         }
+        if let owner, panel.parent !== owner { owner.addChildWindow(panel, ordered: .above) }
         updateChrome()
         panel.contentView?.layoutSubtreeIfNeeded()
         func sidebar(in view: NSView) -> NSTableView? {
@@ -109,11 +113,17 @@ final class DeviceToolsPanelController: NSWindowController, NSWindowDelegate {
     }
     private func updateChrome() {
         window?.appearance = model.windowAppearance
-        let name = model.devices.first(where: { $0.id == deviceID })?.name ?? ""
+        let name = model.devices.first(where: { $0.id == deviceID }).map(model.engineDisplayName) ?? ""
         window?.title = model.text("工具箱 — \(name)", "Toolbox — \(name)")
+    }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let request = selection.requestClose else { return true }
+        request { [weak sender] in DispatchQueue.main.async { sender?.close() } }
+        return false
     }
     func windowWillClose(_ notification: Notification) {
         let keepAlive = self
+        selection.requestClose = nil
         if let panel = window { panel.parent?.removeChildWindow(panel) }
         onClose?()
         DispatchQueue.main.async { _ = keepAlive }
@@ -192,8 +202,7 @@ struct DeviceToolPageGroup<Content: View>: View {
             VStack(alignment: .leading, spacing: 12) { content }
                 .font(.system(size: 13))
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .modifier(WbCardMaterial())
+                .padding(.vertical, 4)
             if let footer {
                 footer.font(.system(size: 11))
             }

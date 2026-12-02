@@ -16,8 +16,6 @@ struct Device: Identifiable, Decodable, Equatable {
     }
     struct Runtime: Decodable, Equatable {
         let adb_serial: String?
-        let console_port: Int?
-        let grpc_port: Int?
         let pid: Int?
         /// RFC 3339; daemon timestamps feed the Session section.
         let started_at: String?
@@ -27,34 +25,37 @@ struct Device: Identifiable, Decodable, Equatable {
     let runtime: Runtime?
     let profile: String
     let sdk_root: String
-    struct Launch: Decodable, Equatable { let audio: Bool?; let quick_boot: Bool?; let camera_back: String?; let camera_front: String? }
+    struct Launch: Decodable, Equatable { let audio: Bool?; let camera_back: String?; let camera_front: String? }
     let launch: Launch
-    let auto_hibernate_minutes: Int?
     let id: String
+    let boot_id: String?
+    let paused: Bool?
+    let disk_full: Bool?
     let name: String
     let status: Status
     let image: ImageInfo
     var running: Bool { status.state == "running" }
-    var stopped: Bool { ["stopped", "crashed", "hibernated"].contains(status.state) }
+    var stopped: Bool { ["stopped", "crashed"].contains(status.state) }
     func statusText(language: Int) -> String {
+        if paused == true { return language == 0 ? "Paused when idle" : "空闲暂停" }
         switch status.state {
         case "running": return language == 0 ? "Running" : "运行中"
         case "stopped": return language == 0 ? "Stopped" : "已停止"
         case "starting", "booting": return language == 0 ? "Starting" : "正在启动"
         case "stopping": return language == 0 ? "Stopping" : "正在停止"
-        case "hibernated": return language == 0 ? "Hibernated" : "已休眠"
         case "crashed": return language == 0 ? "Crashed" : "异常退出"
         default: return status.state
         }
     }
     var profileLabel: String { DevicePresentation.profile(profile) }
+    static func apiLabel(_ api: Int) -> String { api > 0 ? "Android API \(api)" : "Android" }
     var androidVersion: String {
-        let known = [28:"9",29:"10",30:"11",31:"12",32:"12L",33:"13",34:"14",35:"15",36:"16"]
-        return known[image.api].map { "Android \($0) · API \(image.api)" } ?? "Android API \(image.api)"
+        let known = [28:"9",29:"10",30:"11",31:"12",32:"12L",33:"13",34:"14",35:"15",36:"16",37:"17"]
+        return known[image.api].map { "Android \($0) · API \(image.api)" } ?? Self.apiLabel(image.api)
     }
     var androidVersionShort: String {
-        let known = [28:"9",29:"10",30:"11",31:"12",32:"12L",33:"13",34:"14",35:"15",36:"16"]
-        return known[image.api].map { "Android \($0)" } ?? "Android API \(image.api)"
+        let known = [28:"9",29:"10",30:"11",31:"12",32:"12L",33:"13",34:"14",35:"15",36:"16",37:"17"]
+        return known[image.api].map { "Android \($0)" } ?? Self.apiLabel(image.api)
     }
     /// Image tag as users read it (same mapping as the Slint launcher).
     var imageLabel: String { Self.imageTagLabel(image.tag) }
@@ -66,7 +67,10 @@ struct Details: Decodable {
     let device: Device
     let config: [String:String]
     let disk_usage: UInt64?
+    let data_mib: Int?
+    let audio_enabled: Bool?
     let sync_mac_environment: Bool?
+    let host_web_links: Bool?
     let root_enabled: Bool?
 }
 struct DeviceHardware: Equatable {
@@ -106,11 +110,12 @@ struct DeviceHardware: Equatable {
         return "\(width) × \(height) · \(density) DPI\n\(memoryGB) · \(cpu)"
     }
 }
-struct AndroidApp: Identifiable, Decodable {
+struct AndroidApp: Identifiable, Codable {
     var id: String { package }
     let package: String
     let name: String
     let icon: String?
+    var banner: String? = nil
 }
 struct AppList: Decodable {
     let apps: [AndroidApp]
@@ -169,7 +174,6 @@ struct CenterMessageError: LocalizedError {
     var code: String? = nil
     var data: [String: Any]? = nil
     var errorDescription: String? { message }
-    var isQuickBootSaveFailure: Bool { data?["operation"] as? String == "quick_boot_save" }
 }
 
 struct DeviceDeletionTarget: Equatable {

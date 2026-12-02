@@ -70,7 +70,7 @@ precondition(DevicePresentation.profile("phone-6.1-fhd") == "6.1″ · FHD+")
 precondition(DevicePresentation.profile("Pixel_7") == "Pixel 7")
 print("Device settings save and presentation tests passed")
 
-var policy = DevicePolicyDraft(root: "adb", quickBoot: true, budget: "75", idleMinutes: "0")
+var policy = DevicePolicyDraft(root: "adb", budget: "75", idleMinutes: "0")
 let originalPolicy = policy
 precondition(policy.parameters?["budget_percent"] as? UInt8 == 75)
 policy.budget = "101"

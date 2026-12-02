@@ -89,7 +89,6 @@
 //   | plus                     | plus                                 | Lucide plus             | add device
 //   | power                    | power                                | Lucide power            | player: power button / stopped state
 //   | progressRing             | circle.dashed                        | Lucide loader-circle    | root: queued step
-//   | quickBoot                | bolt.fill                            | Lucide zap              | quick-boot snapshot row
 //   | quitGuard                | hand.raised.fill                     | Lucide hand             | quit guard banner
 //   | record                   | record.circle                        | Lucide circle-dot       | start recording
 //   | recordStop               | stop.circle                          | Lucide circle-dot       | stop recording

@@ -16,19 +16,15 @@
     "runtime": {
       "adb_serial": "emulator-5554",
       "pid": 12345,
-      "console_port": 5554,
-      "grpc_port": 8554,
       "started_at": "2026-11-11T01:00:00Z"
     },
     "profile": "pixel_7",
     "sdk_root": "/tmp/miko-preview/sdk",
     "launch": {
       "audio": true,
-      "quick_boot": true,
       "camera_back": "none",
       "camera_front": "none"
-    },
-    "auto_hibernate_minutes": 30
+    }
   },
   {
     "id": "00000000-0000-4000-8000-000000000002",
@@ -49,11 +45,9 @@
     "sdk_root": "/tmp/miko-preview/sdk",
     "launch": {
       "audio": true,
-      "quick_boot": true,
       "camera_back": "none",
       "camera_front": "none"
-    },
-    "auto_hibernate_minutes": 30
+    }
   },
   {
     "id": "00000000-0000-4000-8000-000000000003",
@@ -72,19 +66,15 @@
     "runtime": {
       "adb_serial": "emulator-5554",
       "pid": 12345,
-      "console_port": 5554,
-      "grpc_port": 8554,
       "started_at": "2026-11-11T01:00:00Z"
     },
     "profile": "pixel_7",
     "sdk_root": "/tmp/miko-preview/sdk",
     "launch": {
       "audio": true,
-      "quick_boot": true,
       "camera_back": "none",
       "camera_front": "none"
-    },
-    "auto_hibernate_minutes": 30
+    }
   },
   {
     "id": "00000000-0000-4000-8000-000000000004",
@@ -105,11 +95,9 @@
     "sdk_root": "/tmp/miko-preview/sdk",
     "launch": {
       "audio": true,
-      "quick_boot": true,
       "camera_back": "none",
       "camera_front": "none"
-    },
-    "auto_hibernate_minutes": 30
+    }
   },
   {
     "id": "00000000-0000-4000-8000-000000000005",
@@ -130,11 +118,9 @@
     "sdk_root": "/tmp/miko-preview/sdk",
     "launch": {
       "audio": true,
-      "quick_boot": true,
       "camera_back": "none",
       "camera_front": "none"
-    },
-    "auto_hibernate_minutes": 30
+    }
   },
   {
     "id": "00000000-0000-4000-8000-000000000006",
@@ -153,18 +139,14 @@
     "runtime": {
       "adb_serial": "emulator-5554",
       "pid": 12345,
-      "console_port": 5554,
-      "grpc_port": 8554,
       "started_at": "2026-11-11T01:00:00Z"
     },
     "profile": "pixel_7",
     "sdk_root": "/tmp/miko-preview/sdk",
     "launch": {
       "audio": true,
-      "quick_boot": true,
       "camera_back": "none",
       "camera_front": "none"
-    },
-    "auto_hibernate_minutes": 30
+    }
   }
 ]

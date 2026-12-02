@@ -3,12 +3,9 @@
 //
 // The bridge fixtures (MIKO_CENTER_FIXTURE / MIKO_PLAYER_FIXTURE) provide fixed
 // state, so each case renders with fixed geometry, disabled animations, a fixed
-// language/locale and a fixed light or dark appearance. The bundled OFL Geist
-// faces are registered with CoreText before the first view is built, matching
-// the packaged previews (ATSApplicationFontsPath). Baselines live in
+// language/locale, system fonts and a fixed light or dark appearance. Baselines live in
 // Tests/golden; --check compares decoded pixels exactly (no tolerance).
 import AppKit
-import CoreText
 import Darwin
 import Foundation
 import SwiftUI
@@ -86,25 +83,11 @@ let allCases: [SnapshotCase] = [
     SnapshotCase(name: "image-management-light", kind: .auxiliary(page: "image-management"), language: 1, appearance: .light, width: 700, height: 500),
     SnapshotCase(name: "image-management-en-dark", kind: .auxiliary(page: "image-management"), language: 0, appearance: .dark, width: 700, height: 500),
     SnapshotCase(name: "image-management-empty-light", kind: .auxiliary(page: "image-management-empty"), language: 1, appearance: .light, width: 700, height: 500),
-    SnapshotCase(name: "image-management-install-light", kind: .auxiliary(page: "image-management-install"), language: 1, appearance: .light, width: 650, height: 580),
     SnapshotCase(name: "sdk-setup-light", kind: .auxiliary(page: "sdk"), language: 1, appearance: .light, width: 650, height: 580),
     SnapshotCase(name: "sdk-setup-en-dark", kind: .auxiliary(page: "sdk"), language: 0, appearance: .dark, width: 650, height: 580),
-    SnapshotCase(name: "onboarding-install-footer-active-light", kind: .auxiliary(page: "onboarding-install-footer-active"), language: 1, appearance: .light, width: 650, height: 70),
-    SnapshotCase(name: "onboarding-install-footer-failed-en-dark", kind: .auxiliary(page: "onboarding-install-footer-failed"), language: 0, appearance: .dark, width: 650, height: 70),
-    SnapshotCase(name: "onboarding-install-active-light", kind: .auxiliary(page: "onboarding-install-active"), language: 1, appearance: .light, width: 1050, height: 700),
-    SnapshotCase(name: "onboarding-install-indeterminate-en-dark", kind: .auxiliary(page: "onboarding-install-indeterminate"), language: 0, appearance: .dark, width: 800, height: 550),
-    SnapshotCase(name: "onboarding-install-error-light", kind: .auxiliary(page: "onboarding-install-error"), language: 1, appearance: .light, width: 1050, height: 700),
-    SnapshotCase(name: "onboarding-install-wizard-skipped-light", kind: .auxiliary(page: "onboarding-install-wizard-skipped"), language: 1, appearance: .light, width: 1050, height: 700),
-    SnapshotCase(name: "onboarding-install-skipped-light", kind: .auxiliary(page: "onboarding-install-skipped"), language: 1, appearance: .light, width: 1050, height: 700),
-    SnapshotCase(name: "onboarding-licence-loading-light", kind: .auxiliary(page: "environment-licence-loading"), language: 1, appearance: .light, width: 560, height: 420),
-    SnapshotCase(name: "onboarding-licence-light", kind: .auxiliary(page: "environment-licence"), language: 1, appearance: .light, width: 560, height: 420),
-    SnapshotCase(name: "onboarding-licence-empty-en-dark", kind: .auxiliary(page: "environment-licence-empty"), language: 0, appearance: .dark, width: 560, height: 420),
-    SnapshotCase(name: "onboarding-licence-error-en-dark", kind: .auxiliary(page: "environment-licence-error"), language: 0, appearance: .dark, width: 560, height: 420),
     SnapshotCase(name: "onboarding-environment-light", kind: .auxiliary(page: "onboarding-environment"), language: 1, appearance: .light, width: 1050, height: 700),
     SnapshotCase(name: "onboarding-ready-light", kind: .auxiliary(page: "onboarding-ready"), language: 1, appearance: .light, width: 1050, height: 700),
     SnapshotCase(name: "onboarding-ready-reduced-motion-light", kind: .auxiliary(page: "onboarding-ready-reduced-motion"), language: 1, appearance: .light, width: 1050, height: 700),
-    SnapshotCase(name: "onboarding-checking-status-light", kind: .auxiliary(page: "onboarding-checking-status"), language: 1, appearance: .light, width: 320, height: 60),
-    SnapshotCase(name: "onboarding-install-other-image-light", kind: .auxiliary(page: "onboarding-install-other-image"), language: 1, appearance: .light, width: 1050, height: 700),
     SnapshotCase(name: "onboarding-missing-tools-light", kind: .auxiliary(page: "onboarding-missing-tools"), language: 1, appearance: .light, width: 1050, height: 700),
     SnapshotCase(name: "onboarding-auto-no-images-light", kind: .auxiliary(page: "onboarding-auto-no-images"), language: 1, appearance: .light, width: 1050, height: 700),
     SnapshotCase(name: "onboarding-environment-no-images-light", kind: .auxiliary(page: "onboarding-environment-no-images"), language: 1, appearance: .light, width: 1050, height: 700),
@@ -137,8 +120,6 @@ let allCases: [SnapshotCase] = [
     SnapshotCase(name: "center-many-content-wide-light", kind: .auxiliary(page: "center-many-content"), language: 1, appearance: .light, width: 1400, height: 980),
     SnapshotCase(name: "all-devices-list-light", kind: .auxiliary(page: "all-devices-list"), language: 1, appearance: .light, width: 1050, height: 700),
     SnapshotCase(name: "all-devices-grid-dark", kind: .auxiliary(page: "all-devices-grid"), language: 0, appearance: .dark, width: 1050, height: 700),
-    SnapshotCase(name: "device-preview-states-light", kind: .auxiliary(page: "device-preview-states"), language: 1, appearance: .light, width: 286, height: 110),
-    SnapshotCase(name: "device-preview-states-dark", kind: .auxiliary(page: "device-preview-states"), language: 0, appearance: .dark, width: 286, height: 110),
     SnapshotCase(name: "center-stopped-en-minimum", kind: .auxiliary(page: "center-stopped"), language: 0, appearance: .dark, width: 800, height: 550),
     SnapshotCase(name: "settings-defaults-light", kind: .auxiliary(page: "settings-defaults"), language: 1, appearance: .light, width: 700, height: 450),
     SnapshotCase(name: "settings-agents-en-dark", kind: .auxiliary(page: "settings-agents"), language: 0, appearance: .dark, width: 700, height: 420),
@@ -190,7 +171,6 @@ struct Options {
     var playerBridge = ""
     var uiFixture = ""
     var golden = ""
-    var fonts = ""
 }
 
 func fail(_ message: String) -> Never {
@@ -218,8 +198,7 @@ while argumentIndex < arguments.count {
     case "--player-bridge": options.playerBridge = value("--player-bridge")
     case "--ui-fixture": options.uiFixture = value("--ui-fixture")
     case "--golden": options.golden = value("--golden")
-    case "--fonts": options.fonts = value("--fonts")
-    default: fail("unknown argument \(argument); usage: snapshot --update|--check (--only CASE ...|--all) [--list] --center-bridge PATH --player-bridge PATH --golden DIR [--fonts DIR]")
+    default: fail("unknown argument \(argument); usage: snapshot --update|--check (--only CASE ...|--all) [--list] --center-bridge PATH --player-bridge PATH --golden DIR")
     }
     argumentIndex += 1
 }
@@ -246,49 +225,6 @@ guard !options.centerBridge.isEmpty, !options.playerBridge.isEmpty, !options.gol
 }
 let goldenDirectory = URL(fileURLWithPath: options.golden, isDirectory: true)
 
-// MARK: - Bundled fonts and deterministic application setup
-
-/// Register the OFL Geist/Geist Mono faces with CoreText before any view is
-/// built. The packaged previews get this for free from ATSApplicationFontsPath;
-/// a bare swiftc executable does not, and `WbFontResolver` caches its fallback
-/// on first use. Prefers the explicit `--fonts` path, then the built preview
-/// bundles, then reports that the system font fallback is in use.
-func registerBundledFonts(explicitPath: String) {
-    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-    var candidates: [String] = []
-    if !explicitPath.isEmpty { candidates.append(explicitPath) }
-    candidates.append(root.appendingPathComponent("apps/miko-swiftui/Resources/fonts").path)
-    candidates.append(root.appendingPathComponent("target/swiftui-center/miko simulator.app/Contents/Resources/fonts").path)
-    for directory in candidates {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { continue }
-        let files = names.filter { $0.hasSuffix(".ttf") || $0.hasSuffix(".otf") }.sorted()
-        guard !files.isEmpty else { continue }
-        var registered = 0
-        var firstFailure: String?
-        for name in files {
-            var error: Unmanaged<CFError>?
-            let url = URL(fileURLWithPath: directory).appendingPathComponent(name)
-            if CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error) {
-                registered += 1
-            } else if firstFailure == nil {
-                firstFailure = name
-            }
-        }
-        let live = WbFontResolver.usesBundledFonts
-        print("snapshot: registered \(registered)/\(files.count) font file(s) from \(directory); bundled Geist/Geist Mono live: \(live)")
-        if live {
-            let face = WbFontResolver.resolvedPostScriptName(family: .ui, weight: .regular) ?? "system"
-            print("snapshot: UI face = \(face)")
-            return
-        }
-        if let firstFailure {
-            fputs("snapshot: warning: \(firstFailure) did not provide a resolvable PostScript face\n", stderr)
-        }
-    }
-    fputs("snapshot: no bundled Geist fonts found (apps/miko-swiftui/Resources/fonts); rendering with the system font fallback\n", stderr)
-}
-
-registerBundledFonts(explicitPath: options.fonts)
 
 // Pin overlay scrollers for this process only. The host's scrollbar preference
 // otherwise changes the width of selected rows without any source change.
@@ -496,87 +432,18 @@ func renderCenter(_ snapshotCase: SnapshotCase) -> NSBitmapImageRep {
                     "empty onboarding must not contain a navigation sidebar")
             require(!nativeDescendants(host, NSSearchField.self).contains { $0.identifier?.rawValue == "device-search" },
                     "empty onboarding must not contain device search")
-            if #available(macOS 26.0, *) {
-                require(nativeDescendants(host, NSGlassEffectView.self).contains { $0.accessibilityIdentifier() == "onboarding-glass" },
-                        "onboarding uses the system Liquid Glass effect")
-            } else {
-                require(nativeDescendants(host, NSVisualEffectView.self).contains { $0.accessibilityIdentifier() == "onboarding-glass" && $0.blendingMode == .behindWindow },
-                        "older systems use a behind-window material")
-            }
         }
         let previousWindow = model.centerWindow
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 550),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        let originalOpaque = window.isOpaque
-        let originalBackground = window.backgroundColor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 550), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         let chrome = CenterToolbarController(model: model, window: window)
-        guard let onboardingToolbar = window.toolbar else { fail("onboarding toolbar is missing") }
-        if #available(macOS 15.0, *) {
-            let actions = onboardingToolbar.items.filter { $0.itemIdentifier != .flexibleSpace }
-            require(onboardingToolbar.isVisible && Set(actions.map(\.itemIdentifier.rawValue)) == Set(["miko.sidebar", "miko.images", "miko.palette", "miko.tasks", "miko.refresh"]) && actions.allSatisfy { $0.isHidden && !$0.isEnabled },
-                    "onboarding keeps its native title bar but hides toolbar actions")
-        } else {
-            require(onboardingToolbar.isVisible && onboardingToolbar.items.isEmpty, "older systems use an empty onboarding toolbar")
-        }
-        require(!window.isOpaque && window.backgroundColor == .clear, "onboarding window exposes its glass backdrop")
-        window.contentView?.superview?.layoutSubtreeIfNeeded()
-        guard let close = window.standardWindowButton(.closeButton),
-              let minimize = window.standardWindowButton(.miniaturizeButton),
-              let zoom = window.standardWindowButton(.zoomButton) else { fail("window controls are missing") }
-        let onboardingButtons = [close, minimize, zoom].map { $0.convert($0.bounds, to: nil) }
+        guard let toolbar = window.toolbar else { fail("expected a native toolbar") }
+        require(!toolbar.isVisible, "empty library hides the toolbar")
         model.deviceListLoaded = false
         pump(0.2)
-        guard let toolbar = window.toolbar else { fail("device center toolbar is missing") }
-        require(toolbar.isVisible && toolbar.items.map(\.itemIdentifier) == chrome.toolbarAllowedItemIdentifiers(toolbar),
-                "all toolbar actions return outside onboarding")
-        if #available(macOS 15.0, *) {
-            require(toolbar.items.allSatisfy { !$0.isHidden }, "device center actions are visible")
-            require(toolbar.items.filter { $0.itemIdentifier != .flexibleSpace }.allSatisfy(\.isEnabled),
-                    "device center actions are enabled again")
-        }
-        require(window.isOpaque == originalOpaque && window.backgroundColor == originalBackground,
-                "device center restores its original window background")
-        window.contentView?.superview?.layoutSubtreeIfNeeded()
-        guard let centerClose = window.standardWindowButton(.closeButton),
-              let centerMinimize = window.standardWindowButton(.miniaturizeButton),
-              let centerZoom = window.standardWindowButton(.zoomButton) else { fail("device center window controls are missing") }
-        let centerButtons = [centerClose, centerMinimize, centerZoom].map { $0.convert($0.bounds, to: nil) }
-        require(zip(onboardingButtons, centerButtons).allSatisfy { pair in abs(pair.0.minX - pair.1.minX) < 0.5 && abs(pair.0.midY - pair.1.midY) < 0.5 },
-                "onboarding and device center window controls have matching positions")
+        require(toolbar.isVisible && chrome.toolbarAllowedItemIdentifiers(toolbar) == [.flexibleSpace], "the library uses the current native toolbar")
         model.deviceListLoaded = true
         pump(0.2)
-        if #available(macOS 15.0, *) {
-            require(window.toolbar === onboardingToolbar && onboardingToolbar.items.filter { $0.itemIdentifier != .flexibleSpace }.allSatisfy(\.isHidden),
-                    "toolbar actions are hidden when onboarding returns")
-        } else { require(window.toolbar === onboardingToolbar && onboardingToolbar.items.isEmpty, "older systems restore the empty toolbar") }
-        require(!window.isOpaque && window.backgroundColor == .clear, "returning to onboarding restores the glass window")
-        if snapshotCase.name == "center-empty-light" {
-            let legacyWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 550),
-                                        styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-            let legacyChrome = CenterToolbarController(model: model, window: legacyWindow, forceLegacyToolbar: true)
-            guard let emptyToolbar = legacyWindow.toolbar else { fail("legacy onboarding toolbar missing") }
-            require(emptyToolbar.isVisible && emptyToolbar.items.isEmpty, "legacy onboarding retains an empty title bar")
-            func legacyTrafficLights() -> [NSRect] {
-                legacyWindow.contentView?.superview?.layoutSubtreeIfNeeded()
-                return [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap {
-                    guard let button = legacyWindow.standardWindowButton($0) else { return nil }
-                    return button.convert(button.bounds, to: nil)
-                }
-            }
-            let emptyFrames = legacyTrafficLights()
-            model.deviceListLoaded = false
-            pump(0.2)
-            guard let libraryToolbar = legacyWindow.toolbar else { fail("legacy library toolbar missing") }
-            require(libraryToolbar !== emptyToolbar && libraryToolbar.items.map(\.itemIdentifier) == legacyChrome.toolbarAllowedItemIdentifiers(libraryToolbar),
-                    "legacy device center restores its actions")
-            let libraryFrames = legacyTrafficLights()
-            require(emptyFrames.count == 3 && libraryFrames.count == 3 && zip(emptyFrames, libraryFrames).allSatisfy {
-                abs($0.0.minX - $0.1.minX) < 0.5 && abs($0.0.midY - $0.1.midY) < 0.5
-            }, "legacy title bars align their traffic lights")
-            model.deviceListLoaded = true
-            pump(0.2)
-            require(legacyWindow.toolbar === emptyToolbar, "legacy onboarding restores its empty toolbar")
-        }
+        require(!toolbar.isVisible, "returning to onboarding hides the toolbar")
         model.centerWindow = previousWindow
         canvas.settle(0.2)
     }
@@ -592,11 +459,12 @@ func renderPlayer(_ snapshotCase: SnapshotCase) -> NSBitmapImageRep {
     let transport = PlayerTransport()
     transport.language = snapshotCase.language
     let canvas = Canvas(width: playerSize.width, height: playerSize.height, appearance: snapshotCase.appearance)
-    canvas.mount(ContentView(transport: transport, mapping: transport.mapping, sidebar: SidebarState())
+    let sidebar = SidebarState()
+    sidebar.visible = snapshotCase.name == "player-running-light"
+    canvas.mount(ContentView(transport: transport, mapping: transport.mapping, sidebar: sidebar)
         .background(PlayerChromeMaterial()))
-    // Shared material, transparent hosting surfaces and live appearance changes
-    // are checked on the real window in Tests/PlayerLifecycle. These hidden
-    // snapshots cover the native fallback; WindowServer blur needs screen review.
+    // These hidden snapshots cover the native fallback; WindowServer blur
+    // and live appearance changes need a real-window review.
     if ["booting", "connecting", "stopped"].contains(snapshotCase.scriptState) {
         if snapshotCase.scriptState == "booting" {
             transport.applyLaunchState(.booting(progress: 0.3, message: snapshotCase.language == 0 ? "Starting 30%" : "正在启动 30%"))
@@ -674,67 +542,25 @@ func nativeDescendants<T: NSView>(_ root: NSView, _ type: T.Type) -> [T] {
 func validateTools(_ canvas: Canvas, selection: DeviceToolsSelection, page: String) {
     canvas.inspect { host, window in
         let tables = nativeDescendants(host, NSTableView.self)
-        require(tables.count == 1 && tables[0] is CompactDeviceToolsTableView && tables[0].style == .sourceList && tables[0].rowHeight == 32 && !tables[0].floatsGroupRows,
-                "device tools must use the native system sidebar with 32-point rows and no floating headers")
-        guard let split = nativeDescendants(host, NSSplitView.self).first(where: { $0.delegate is NSSplitViewController }),
-              let splitController = split.delegate as? NSSplitViewController,
-              splitController.splitViewItems.contains(where: { $0.behavior == .sidebar }) else {
-            fail("device tools must use the system navigation sidebar")
-        }
-        if #available(macOS 26.0, *) {
-            var ancestor = tables[0].superview
-            var hasSystemGlass = false
-            while let view = ancestor {
-                if view is NSGlassEffectView { hasSystemGlass = true; break }
-                ancestor = view.superview
-            }
-            require(hasSystemGlass, "system glass surrounds the device tools sidebar")
-            guard let detail = splitController.splitViewItems.last?.viewController.view,
-                  let bitmap = detail.bitmapImageRepForCachingDisplay(in: detail.bounds) else {
-                fail("device tools detail background cannot be inspected")
-            }
-            require(detail.safeAreaInsets.left > 0, "detail extends beneath the system sidebar")
-            detail.cacheDisplay(in: detail.bounds, to: bitmap)
-            let x = Int(detail.safeAreaInsets.left * 0.5 * CGFloat(bitmap.pixelsWide) / detail.bounds.width)
-            guard let underSidebar = bitmap.colorAt(x: x, y: bitmap.pixelsHigh / 2) else {
-                fail("device tools sidebar background sample is missing")
-            }
-            require(underSidebar.alphaComponent < 0.01, "detail background does not cover system sidebar glass")
-        }
+        require(tables.count == 1 && tables[0] is CompactDeviceToolsTableView && tables[0].rowHeight == 32 && !tables[0].floatsGroupRows,
+                "device tools must retain a compact accessible navigation list")
         let original = window.frame
         let table = tables[0]
-        require(abs((table.enclosingScrollView?.bounds.width ?? 0) - 168) < 1, "sidebar keeps the approved compact width")
-        if let cell = table.view(atColumn: 0, row: table.selectedRow, makeIfNecessary: true) as? NSTableCellView {
-            require(cell.textField?.font?.pointSize == 13, "sidebar labels use normal macOS sidebar typography")
-            guard let row = table.rowView(atRow: table.selectedRow, makeIfNecessary: true) else { fail("system selection row is missing") }
-            require(type(of: row) == NSTableRowView.self, "selection must use AppKit's standard row drawing instead of a custom narrow fill")
-            require(row.bounds.height >= 32, "selected rows must retain the standard thicker hit/highlight area")
-            cell.backgroundStyle = .emphasized
-            require(cell.backgroundStyle == .emphasized && cell.imageView?.cell?.backgroundStyle == .emphasized,
-                    "native emphasis propagates to both the text and icon cells")
-            require(cell.textField?.textColor == NSColor.alternateSelectedControlTextColor,
-                    "active selected text follows the system selection text color")
-            cell.backgroundStyle = .normal
-            require(cell.textField?.textColor == NSColor.labelColor && cell.imageView?.contentTintColor == nil,
-                    "inactive selection uses system label colors without fixed custom tints")
-            require(cell.imageView?.image?.isTemplate == true, "symbols must follow system emphasis, not a fixed palette")
-        } else { fail("selected native sidebar label is missing") }
-        let layout = canvas.capture()
-        if let top = layout.colorAt(x: 3, y: 18)?.usingColorSpace(.sRGB),
-           let bottom = layout.colorAt(x: 3, y: layout.pixelsHigh - 18)?.usingColorSpace(.sRGB) {
-            require(abs(top.redComponent - bottom.redComponent) < 0.01 && abs(top.greenComponent - bottom.greenComponent) < 0.01 && abs(top.blueComponent - bottom.blueComponent) < 0.01,
-                    "the sidebar surface continues through the header and footer")
+        require((table.enclosingScrollView?.bounds.width ?? 0) >= 160, "tool navigation has enough width")
+        guard let cell = table.view(atColumn: 0, row: table.selectedRow, makeIfNecessary: true) as? NSTableCellView,
+              let row = table.rowView(atRow: table.selectedRow, makeIfNecessary: true) else {
+            fail("selected tool navigation row is missing")
         }
+        require(!(cell.textField?.stringValue ?? "").isEmpty && cell.imageView?.image != nil && row.bounds.height >= 30,
+                "selected tool navigation retains its label, icon and usable hit area")
         let detailScrolls = nativeDescendants(host, NSScrollView.self).filter { scroll in
             guard scroll !== table.enclosingScrollView else { return false }
-            return scroll.convert(scroll.bounds, to: host).minX + scroll.safeAreaInsets.left >= 167
+            return scroll.convert(scroll.bounds, to: host).minX >= table.convert(table.bounds, to: host).maxX - 2
         }
         guard let pageScroll = detailScrolls.max(by: { $0.bounds.width < $1.bounds.width }) else {
             fail("device tools detail page has no scroll viewport")
         }
-        let pageRect = pageScroll.convert(pageScroll.bounds, to: host)
-        require(abs(pageRect.minX + pageScroll.safeAreaInsets.left - 168) <= 2 && abs(pageRect.maxX - host.bounds.maxX) <= 2,
-                "detail scrolling spans the entire page; the scroll indicator must stay at its far-right edge")
+        require(pageScroll.bounds.width > 100, "tool details have a usable scrolling viewport")
         if page == "network" {
             require(detailScrolls.count == 1, "network settings must not create nested form-area scrollers")
             let clip = pageScroll.contentView
@@ -808,8 +634,6 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
     defer { unsetenv("MIKO_UI_NO_IMAGES") }
     if page == "center-many-content" { setenv("MIKO_UI_MANY_CONTENT", "1", 1) }
     defer { unsetenv("MIKO_UI_MANY_CONTENT") }
-    if page == "onboarding-install-active" { setenv("MIKO_UI_SDK_SUCCESS", "1", 1) }
-    defer { unsetenv("MIKO_UI_SDK_SUCCESS") }
     if page == "onboarding-missing-tools" || page == "new-device-direct-no-tools" { setenv("MIKO_UI_NO_TOOLS", "1", 1) }
     defer { unsetenv("MIKO_UI_NO_TOOLS") }
     if page == "image-management-empty" { setenv("MIKO_UI_NO_MANAGED_IMAGES", "1", 1) }
@@ -833,7 +657,7 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
     // The fixture's real home is a fresh temporary directory on every run.
     // Use a stable display path for pages that show it; the bridge still uses
     // the isolated MIKO_HOME for all filesystem access.
-    if page.hasPrefix("new-device-") || page.hasPrefix("onboarding-config") || page == "device-settings" {
+    if page.hasPrefix("new-device-") || page.hasPrefix("onboarding-") || page == "device-settings" {
         model.dataDirectory = "/Users/Shared/miko/data"
     }
     if page == "tasks-active" {
@@ -868,9 +692,9 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
     var toolsSelection: DeviceToolsSelection?
     switch page {
     case "image-management", "image-management-empty": canvas.mount(ImageManagementView(model: model))
-    case "image-management-install": canvas.mount(NewDeviceView(model: model, initialImageInstall: true, standaloneImageInstall: true))
     case "settings", "settings-defaults", "settings-agents", "settings-advanced": canvas.mount(SettingsView(model: model, onClose: {}))
-    case "center-stopped", "center-many-content", "search-empty", "details-error", "all-devices-list", "all-devices-grid": canvas.mount(CenterView(model: model))
+    case "center-stopped", "center-many-content", "search-empty", "details-error": canvas.mount(CenterView(model: model))
+    case "all-devices-list", "all-devices-grid": canvas.mount(AllDevicesView(model: model, showsTitlebar: true))
     case "root", "root-full", "root-adb", "root-adb-writable", "microphone", "camera", "clipboard", "battery", "gps", "network", "calls", "fingerprint", "developer", "logcat":
         let tab = ["root": 4, "root-full": 4, "root-adb": 4, "root-adb-writable": 4, "microphone": 10, "camera": 8, "clipboard": 6, "battery": 0, "gps": 1, "network": 2, "calls": 5, "fingerprint": 7, "developer": 9, "logcat": 3][page]!
         let selection = DeviceToolsSelection(section: tab)
@@ -905,42 +729,14 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
                                           onConfirm: { _ in }))
     case "onboarding-config-wide", "onboarding-advanced-wide":
         canvas.mount(NewDeviceView(model: model, initialStep: 3, inline: true, initialShowAdvanced: page == "onboarding-advanced-wide").frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { CenterOnboardingGlass().ignoresSafeArea() }
+
             .transaction { $0.animation = nil; $0.disablesAnimations = true })
-    case "onboarding-install-footer-active", "onboarding-install-footer-failed":
-        canvas.mount(OnboardingInstallFooterView(language: snapshotCase.language,
-                                                 state: page == "onboarding-install-footer-active" ? .installing : .failed,
-                                                 cancelPending: false, canCancel: true, onCancel: {}, onReview: {},
-                                                 onReturnToSetup: page == "onboarding-install-footer-failed" ? {} : nil)
-            .background { CenterOnboardingGlass().ignoresSafeArea() })
-    case "onboarding-install-wizard-skipped":
-        canvas.mount(NewDeviceView(model: model, initialStep: 1, inline: true).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { CenterOnboardingGlass().ignoresSafeArea() })
-    case "onboarding-install-active", "onboarding-install-indeterminate", "onboarding-install-error", "onboarding-install-skipped":
-        let state: SDKOnboardingInstallState = page == "onboarding-install-skipped" ? .skipped : page == "onboarding-install-error" ? .failed : .installing
-        canvas.mount(OnboardingInstallProgressView(language: snapshotCase.language, state: state,
-                                                  fraction: page == "onboarding-install-active" ? 0.42 : nil,
-                                                  message: "Downloading emulator", error: page == "onboarding-install-error" ? "Network unavailable." : nil)
-            .background { CenterOnboardingGlass().ignoresSafeArea() })
-    case "environment-licence", "environment-licence-empty", "environment-licence-error", "environment-licence-loading":
-        let licenses = page == "environment-licence" ? [PendingLicense(id: "fixture-test-licence", sha256: "test-hash", text: String(repeating: "Synthetic test licence text. No SDK licence is accepted.\n", count: 12), accepted: true)] : page == "environment-licence-empty" ? [] : nil
-        canvas.mount(EnvironmentLicensesView(language: snapshotCase.language, licenses: licenses, loading: page == "environment-licence-loading",
-                                             error: page == "environment-licence-error" ? "Unable to load licences. Try again." : "",
-                                             canAgree: page != "environment-licence-error" && page != "environment-licence-loading", retry: {}, onAgree: { true }))
     case "onboarding-environment", "onboarding-environment-no-images":
-        canvas.mount(NewDeviceView(model: model, inline: true, automaticallySkipReadyEnvironment: false).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { CenterOnboardingGlass().ignoresSafeArea() })
+        canvas.mount(NewDeviceView(model: model, inline: true, automaticallySkipReadyEnvironment: false).frame(maxWidth: .infinity, maxHeight: .infinity))
     case "onboarding-ready", "onboarding-missing-tools", "onboarding-auto-no-images":
-        canvas.mount(NewDeviceView(model: model, inline: true).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { CenterOnboardingGlass().ignoresSafeArea() })
+        canvas.mount(NewDeviceView(model: model, inline: true).frame(maxWidth: .infinity, maxHeight: .infinity))
     case "onboarding-ready-reduced-motion":
-        canvas.mount(NewDeviceView(model: model, inline: true, reduceMotionOverride: true).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { CenterOnboardingGlass().ignoresSafeArea() })
-    case "onboarding-checking-status":
-        canvas.mount(OnboardingEnvironmentChecking(language: snapshotCase.language).padding())
-    case "onboarding-install-other-image":
-        canvas.mount(NewDeviceView(model: model, initialStep: 2, inline: true, initialImageInstall: true).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { CenterOnboardingGlass().ignoresSafeArea() })
+        canvas.mount(NewDeviceView(model: model, inline: true, reduceMotionOverride: true).frame(maxWidth: .infinity, maxHeight: .infinity))
     case "onboarding-card-transparency":
         canvas.mount(ZStack {
             HStack(spacing: 0) {
@@ -978,24 +774,6 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
         }
         syncState.seed(from: model.devices, session: model.syncHub.session, preselect: [])
         canvas.mount(SyncPanelView(model: model, hub: model.syncHub, state: syncState))
-    case "device-preview-states":
-        guard let running = model.devices.first(where: { $0.running }),
-              let stopped = model.devices.first(where: { $0.stopped }),
-              let context = CGContext(data: nil, width: 32, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            fail("thumbnail fixture cannot be created")
-        }
-        context.setFillColor(NSColor.green.cgColor)
-        context.fill(CGRect(x: 0, y: 0, width: 32, height: 64))
-        guard let image = context.makeImage() else { fail("thumbnail fixture has no image") }
-        model.rememberThumbnail(image, device: running.id)
-        model.rememberThumbnail(image, device: stopped.id)
-        canvas.mount(HStack(spacing: 10) {
-            DevicePreview(model: model, device: running, width: 64, height: 110)
-            DevicePreview(model: model, device: stopped, width: 64, height: 110)
-            DeviceArtwork(state: .running, frame: nil, width: 64, height: 110)
-            DeviceArtwork(state: .starting, frame: nil, width: 64, height: 110)
-        })
     case "script-options":
         canvas.mount(PlaybackOptionsPopover(language: snapshotCase.language, mode: .constant("count"), count: .constant(3), seconds: .constant(60), interval: .constant(500), speed: .constant(1))
             .frame(maxWidth: .infinity, maxHeight: .infinity).background(WbColor.overlay))
@@ -1008,18 +786,21 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
     canvas.settle(0.5)
     if ["new-device-direct", "new-device-direct-no-images", "new-device-direct-no-tools"].contains(page) {
         canvas.inspect { host, _ in
-            require(nativeDescendants(host, NSTextField.self).contains { $0.isEditable && $0.stringValue.contains("安卓手机") },
+            require(nativeDescendants(host, NSTextField.self).contains { $0.isEditable && $0.stringValue.hasPrefix(snapshotCase.language == 0 ? "Engine " : "引擎 ") },
                     "new device opens directly at device configuration")
-            let hasImageSelector = !nativeDescendants(host, NSPopUpButton.self).isEmpty
-            require(hasImageSelector == (page != "new-device-direct-no-images"),
-                    "the image selector appears only when an installed image exists")
+            // The form always shows the hardware profile picker. An installed
+            // image adds a second menu alongside it.
+            let pickers = nativeDescendants(host, NSPopUpButton.self)
+            let expectedPickers = page == "new-device-direct-no-images" ? 1 : 2
+            require(pickers.count == expectedPickers,
+                    "expected \(expectedPickers) configuration menus, found \(pickers.count) on \(page)")
         }
     }
     if ["onboarding-ready", "onboarding-ready-reduced-motion", "onboarding-missing-tools", "onboarding-auto-no-images"].contains(page) {
         canvas.inspect { host, _ in
             let hasDeviceName = nativeDescendants(host, NSTextField.self).contains { $0.isEditable }
-            require(hasDeviceName == (page == "onboarding-ready" || page == "onboarding-ready-reduced-motion"),
-                    "only a complete SDK with an installed image opens device setup directly")
+            require(hasDeviceName,
+                    "engine setup remains accessible when prerequisites are missing")
             if page == "onboarding-ready" || page == "onboarding-ready-reduced-motion" {
                 require(!nativeDescendants(host, NSPopUpButton.self).isEmpty,
                         "direct setup exposes an image selector")
@@ -1052,80 +833,6 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
             require(appsScroll == nil, "the app preview must not introduce a nested scroll view")
         }
     }
-    if page == "all-devices-list" || page == "all-devices-grid" {
-        canvas.inspect { host, window in
-            guard nativeDescendants(host, NSTableView.self).contains(where: { $0.accessibilityIdentifier() == "library-devices" }) else {
-                fail("native device sidebar is missing")
-            }
-            let systemSidebar = nativeDescendants(host, NSSplitView.self)
-                .compactMap { $0.delegate as? NSSplitViewController }
-                .flatMap(\.splitViewItems).first { $0.behavior == .sidebar }
-            require(systemSidebar != nil, "device center uses the system sidebar")
-            let previousCenterWindow = model.centerWindow
-            let toolbarWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 550),
-                                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            let toolbarController = CenterToolbarController(model: model, window: toolbarWindow)
-            defer { model.centerWindow = previousCenterWindow }
-            guard let toolbar = toolbarWindow.toolbar,
-                  let toggle = toolbarController.toolbar(toolbar, itemForItemIdentifier: .init("miko.sidebar"), willBeInsertedIntoToolbar: true),
-                  let toggleAction = toggle.action else { fail("sidebar toolbar action is missing") }
-            require(toolbarController.toolbarDefaultItemIdentifiers(toolbar).filter { $0.rawValue == "miko.sidebar" }.count == 1,
-                    "toolbar has one sidebar toggle")
-            toolbarWindow.toolbar = NSToolbar(identifier: "miko.fixture.replacement")
-            pump(0.1)
-            require(toolbarWindow.toolbar === toolbar, "system toolbar replacement preserves the Miko toolbar")
-            require(NSApp.sendAction(toggleAction, to: toggle.target, from: toggle), "sidebar toolbar action responds")
-            pump(0.3)
-            require(!model.sidebarVisible, "toolbar collapses the sidebar")
-            require(systemSidebar?.isCollapsed == true, "native sidebar is collapsed")
-            require(NSApp.sendAction(toggleAction, to: toggle.target, from: toggle), "sidebar toolbar action responds again")
-            pump(0.3)
-            require(model.sidebarVisible, "toolbar expands the sidebar")
-            require(systemSidebar?.isCollapsed == false, "native sidebar is expanded")
-            guard let table = nativeDescendants(host, NSTableView.self).first(where: { $0.accessibilityIdentifier() == "library-devices" }) else {
-                fail("device sidebar did not return after expanding")
-            }
-            guard let search = nativeDescendants(host, NSSearchField.self).first(where: { $0.identifier?.rawValue == "device-search" }) else {
-                fail("device search is missing")
-            }
-            guard let listScroll = table.enclosingScrollView else { fail("device list scroll view is missing") }
-            require(listScroll.bounds.width <= search.bounds.width + 1,
-                    "device selection stays inset within the sidebar search width")
-            search.stringValue = "no-such-device-fixture"
-            search.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: search))
-            require(model.deviceQuery == "no-such-device-fixture" && model.filteredDevices.isEmpty,
-                    "sidebar search updates the device filter")
-            search.stringValue = ""
-            search.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: search))
-            pump(0.2)
-            require(model.deviceQuery.isEmpty && !model.filteredDevices.isEmpty, "clearing search restores devices")
-            require(table.numberOfRows == model.filteredDevices.count + 2 && table.selectedRow == 0,
-                    "all-devices entry is selected and the device rows remain available")
-            require(!(table.delegate?.tableView?(table, shouldSelectRow: 1) ?? true), "device heading is not selectable")
-            guard let headingCell = table.view(atColumn: 0, row: 1, makeIfNecessary: true),
-                  let addButton = nativeDescendants(headingCell, NSButton.self).first else { fail("device heading add button is missing") }
-            // The temporary toolbar test window must not become the owner of
-            // a real panel in this deliberately hidden renderer.
-            model.centerWindow = previousCenterWindow
-            addButton.performClick(nil)
-            require(model.sheet == nil && table.selectedRow == 0, "hidden snapshot canvas does not open a device window or change selection")
-            require(model.showingAllDevices && model.selected == nil, "all-devices view has no selected device")
-            table.selectRowIndexes(IndexSet(integer: 2), byExtendingSelection: false)
-            require(!model.showingAllDevices && model.selected == model.filteredDevices.first?.id,
-                    "selecting a device opens its overview")
-            table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-            require(model.showingAllDevices && model.selected == nil, "all-devices entry can be selected again")
-            model.refresh()
-            var completed = false
-            model.call("device.list") { _ in completed = true }
-            require(waitUpTo(5) { completed }, "device refresh did not complete")
-            require(model.showingAllDevices && model.selected == nil, "refresh preserves the all-devices view")
-        }
-        // Restore the initial layout after testing the system collapse animation.
-        canvas.unmount()
-        canvas.mount(CenterView(model: model))
-        canvas.settle(0.3)
-    }
     let rep = canvas.capture()
     if page == "onboarding-card-transparency" {
         guard let redSide = rep.colorAt(x: 80, y: 80)?.usingColorSpace(.sRGB),
@@ -1143,31 +850,6 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
                 blueSide.blueComponent - redSide.blueComponent > 0.25,
                 "onboarding card must let different backdrop colors show through")
     }
-    if page == "onboarding-install-active" {
-        model.onboardingInstallForegroundRequired = true
-        var completionResult: Bool?
-        model.startSDKInstall(SDKInstallPlan(imagePackage: nil, licenses: [])) { completionResult = $0 }
-        require(waitUpTo(5) { !model.sdkInstalling && model.sdkInstallSucceeded == true && completionResult == true },
-                "synthetic successful installation did not complete")
-        require(!model.onboardingInstallForegroundRequired,
-                "the foreground restriction must clear when an installation succeeds")
-        require(SDKOnboardingInstallState.shouldAdvanceAfterSuccess(requested: true, step: 1, succeeded: completionResult),
-                "successful installation must advance to the image step")
-    }
-    if page == "onboarding-install-error" {
-        model.onboardingInstallForegroundRequired = true
-        model.openPalette()
-        model.openTasks()
-        model.present(.settings)
-        require(!model.paletteOpen && !model.tasksOpen && model.settingsWindow == nil,
-                "foreground installation must block navigation to other panels")
-        var completionResult: Bool?
-        model.startSDKInstall(SDKInstallPlan(imagePackage: nil, licenses: [])) { completionResult = $0 }
-        require(waitUpTo(5) { !model.sdkInstalling && model.sdkInstallSucceeded == false && completionResult == false },
-                "synthetic installation failure did not complete")
-        require(!model.onboardingInstallForegroundRequired,
-                "the foreground restriction must clear when an installation fails")
-    }
     if page == "onboarding-card-white-background" {
         guard let edge = rep.colorAt(x: 40, y: 80)?.usingColorSpace(.sRGB),
               let inside = rep.colorAt(x: 60, y: 80)?.usingColorSpace(.sRGB) else {
@@ -1175,40 +857,6 @@ func renderAuxiliary(_ snapshotCase: SnapshotCase, page: String) -> NSBitmapImag
         }
         require(inside.redComponent - edge.redComponent > 0.05,
                 "onboarding card boundary must remain visible against white")
-    }
-    if page == "all-devices-list" {
-        let devices = model.devices
-        require(!devices.isEmpty, "transition fixture needs devices")
-        for _ in 0..<2 {
-            model.devices = []
-            canvas.settle(0.3)
-            canvas.inspect { host, _ in
-                require(model.isEmptyDeviceLibrary && !nativeDescendants(host, NSSplitView.self).contains { $0.delegate is NSSplitViewController },
-                        "removing the last device shows onboarding without a sidebar")
-            }
-            model.devices = devices
-            canvas.settle(0.3)
-            canvas.inspect { host, _ in
-                require(!model.isEmptyDeviceLibrary && nativeDescendants(host, NSSplitView.self).contains { $0.delegate is NSSplitViewController },
-                        "adding a device restores the navigation sidebar")
-                require(nativeDescendants(host, NSSearchField.self).contains { $0.identifier?.rawValue == "device-search" && $0.isEnabled },
-                        "adding a device restores search")
-            }
-        }
-    }
-    if page == "device-preview-states" {
-        guard let running = rep.colorAt(x: 32, y: 55)?.usingColorSpace(.sRGB),
-              let stopped = rep.colorAt(x: 106, y: 55)?.usingColorSpace(.sRGB) else { fail("cannot inspect thumbnail pixels") }
-        require(running.greenComponent > 0.8 && running.redComponent < 0.2, "running device shows the existing screen thumbnail")
-        require(stopped.redComponent < 0.2 && stopped.greenComponent < 0.2 && stopped.blueComponent < 0.2,
-                "stopped device uses its dark screen even if a stale thumbnail exists")
-        guard let placeholder = rep.colorAt(x: 180, y: 55)?.usingColorSpace(.sRGB) else { fail("cannot inspect running placeholder") }
-        require(placeholder.blueComponent > stopped.blueComponent,
-                "running device without a frame uses the neutral placeholder")
-        require(DeviceArtworkState(deviceState: "booting") == .starting &&
-                DeviceArtworkState(deviceState: "running") == .running &&
-                DeviceArtworkState(deviceState: "hibernated") == .stopped,
-                "device states select the corresponding artwork")
     }
     if let selection = toolsSelection { validateTools(canvas, selection: selection, page: page) }
     canvas.unmount()

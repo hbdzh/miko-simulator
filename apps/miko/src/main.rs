@@ -289,6 +289,15 @@ async fn dispatch(client: &Client, cmd: Cmd, out: Out) -> MikoResult<()> {
             "file.pull",
             json!({"device":device,"local":local,"remote":remote}),
         ),
+        Cmd::Record {
+            device,
+            output,
+            seconds,
+        } => (
+            "media.record",
+            json!({"device":device,"path":std::path::absolute(output)
+                .map_err(|e| MikoError::usage(format!("invalid recording output: {e}")))?,"seconds":seconds}),
+        ),
         Cmd::Logcat {
             device,
             lines,

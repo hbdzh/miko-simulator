@@ -7,10 +7,6 @@ extension CenterModel {
             done(.success(NSNull()))
             return
         }
-        if method == "sync.set_options" {
-            done(.failure(CenterMessageError(message: text("Avo 暂未接入高级同步设置。", "Advanced sync settings are not available with Avo yet."))))
-            return
-        }
         if method == "sync.stop" {
             sendCenterRequest("avo.sync", [:], onProgress: nil, readTimeout: nil) { done($0.map { _ in NSNull() }) }
             return
@@ -28,7 +24,7 @@ extension CenterModel {
                             guard let state = value as? [String: Any], let boot = state["leader"] as? String,
                                   let leader = names[boot] else { return NSNull() }
                             let followers = (state["followers"] as? [String] ?? []).compactMap { names[$0] }
-                            return self.presentAvoSync(leader, followers, id: boot)
+                            return self.presentAvoSync(leader, followers, id: boot, state: state)
                         })
                     }
                     return
@@ -60,23 +56,41 @@ extension CenterModel {
                 guard followers.count == targetBoots.count else {
                     throw CenterMessageError(message: text("跟随设备需要处于运行状态。", "Follower devices must be running."))
                 }
-                let request: [String: Any] = followers.isEmpty ? [:] : ["leader": boot, "followers": targetBoots]
+                var request: [String: Any] = followers.isEmpty ? [:] : ["leader": boot, "followers": targetBoots]
+                if !followers.isEmpty {
+                    if let options = params["options"] as? [String: Any] {
+                        request["options"] = options.filter { ["adaptation", "sync_keyboard", "sync_text", "sync_tool_keys", "lock_followers", "jitter_ms"].contains($0.key) }
+                    } else if let options = previous?.options {
+                        request["options"] = ["adaptation": options.adaptation.rawValue, "sync_keyboard": options.sync_keyboard,
+                                              "sync_text": options.sync_text, "sync_tool_keys": options.sync_tool_keys,
+                                              "lock_followers": options.lock_followers, "jitter_ms": options.jitter_ms]
+                    }
+                }
                 self.sendCenterRequest("avo.sync", request, onProgress: nil, readTimeout: nil) { [weak self] response in
                     guard let self else { return }
-                    done(response.map { _ in
-                        followers.isEmpty ? NSNull() : self.presentAvoSync(leader, followers, id: boot)
+                    done(response.map { value in
+                        guard let state = value as? [String: Any] else { return NSNull() }
+                        return self.presentAvoSync(leader, followers, id: boot, state: state)
                     })
                 }
             } catch { done(.failure(error)) }
         }
     }
 
-    private func presentAvoSync(_ leader: String, _ followers: [String], id: String) -> Any {
+    private func presentAvoSync(_ leader: String, _ followers: [String], id: String, state: [String: Any]) -> Any {
         let current = syncHub.session
+        let config = state["options"] as? [String: Any]
+        var options = SyncOptionsModel()
+        if let adaptation = config?["adaptation"] as? String, let mode = SyncAdaptation(rawValue: adaptation) { options.adaptation = mode }
+        options.sync_keyboard = config?["sync_keyboard"] as? Bool ?? options.sync_keyboard
+        options.sync_text = config?["sync_text"] as? Bool ?? options.sync_text
+        options.sync_tool_keys = config?["sync_tool_keys"] as? Bool ?? options.sync_tool_keys
+        options.lock_followers = config?["lock_followers"] as? Bool ?? options.lock_followers
+        options.jitter_ms = config?["jitter_ms"] as? Int ?? options.jitter_ms
         let session = SyncSessionModel(
             id: id, leader: leader, leader_display: current?.leader == leader ? current?.leader_display : nil,
             followers: followers.map { SyncFollowerModel(device: $0, display: nil, status: .ready, counters: .init()) },
-            options: .init(), started_at: current?.started_at ?? ISO8601DateFormatter().string(from: Date()))
+            options: options, started_at: current?.started_at ?? ISO8601DateFormatter().string(from: Date()))
         return (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(session))) ?? NSNull()
     }
 }

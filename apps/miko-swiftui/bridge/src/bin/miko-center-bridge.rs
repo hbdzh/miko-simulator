@@ -22,6 +22,7 @@ struct Request {
 #[derive(Default)]
 struct LocalStateLocks {
     preferences: Arc<tokio::sync::Mutex<()>>,
+    storage: Arc<tokio::sync::RwLock<()>>,
 }
 
 #[derive(Default)]
@@ -156,7 +157,7 @@ fn fixture_device(id: &str, name: &str, state: &str, api: i64, tag: &str) -> Val
         "runtime": {"adb_serial": format!("emulator-{}", id.strip_prefix("fixture-").unwrap_or(id))},
         "profile": "pixel_7",
         "sdk_root": "/tmp/miko-fixture/sdk",
-        "launch": {"audio": true, "quick_boot": true, "camera_back": "none", "camera_front": "none"},
+        "launch": {"audio": true, "camera_back": "none", "camera_front": "none"},
         "auto_hibernate_minutes": 30,
         "id": id,
         "name": name,
@@ -247,7 +248,7 @@ fn fixture_result(request: &Request, case: &str) -> Value {
             {"package":"com.fixture.sample","name":"Fixture Sample Game","icon":null}
         ]}}),
         "settings.get" => json!({"id":id,"type":"result","result":{
-            "default_root_mode":"none","quick_boot":true,"budget_percent":80,"auto_hibernate_minutes":0
+            "default_root_mode":"none","budget_percent":80,"auto_hibernate_minutes":0
         }}),
         "profile.list" => json!({"id":id,"type":"result","result":[{
             "id":"fixture-phone","name":"Phone 6.1 FHD+","ram_mb":4096,"cpus":4,"data_mb":8192,"audio":true
@@ -255,9 +256,6 @@ fn fixture_result(request: &Request, case: &str) -> Value {
         "image.list" => json!({"id":id,"type":"result","result":[{
             "api":35,"tag":"google_apis","abi":"arm64-v8a","installed_in":"/tmp/miko-fixture/sdk"
         }]}),
-        "snapshot.list" => json!({"id":id,"type":"result","result":{"snapshots":[
-            {"name":"fixture-snapshot","quick_boot":true,"restorable":true,"root_mode":null,"size_bytes":1048576u64}
-        ]}}),
         "jobs.list" => {
             let result = if case == "long-task" {
                 json!([{
@@ -386,8 +384,21 @@ async fn main() -> Result<()> {
         };
         let client = Arc::clone(&client);
         let prefs_lock = Arc::clone(&locks.preferences);
+        let storage_lock = Arc::clone(&locks.storage);
         tokio::spawn(async move {
             let id = request.id;
+            if request.method == "center.storage.estimate"
+                || request.method == "center.storage.migrate"
+            {
+                let _guard = storage_lock.write().await;
+                let result = storage_request(&request, &client).await;
+                match result {
+                    Ok(value) => send(json!({"id":id,"type":"result","result":value})),
+                    Err(error) => send(error_reply(id, &error)),
+                }
+                return;
+            }
+            let _guard = storage_lock.read().await;
             if request.method == "center.about" {
                 send(json!({"id":id,"type":"result","result":{
                     "version":env!("CARGO_PKG_VERSION"),
@@ -457,6 +468,7 @@ async fn main() -> Result<()> {
                 request.method.as_str(),
                 "avo.start"
                     | "device.start"
+                    | "device.restart"
                     | "device.stop"
                     | "file.install"
                     | "flow.run"
@@ -476,6 +488,53 @@ async fn main() -> Result<()> {
         });
     }
     Ok(())
+}
+
+async fn storage_request(request: &Request, client: &miko_client::Client) -> Result<Value> {
+    if std::env::var_os("MIKO_HOME")
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        return Err(DiagnosticError::new(
+            "storage.env_override",
+            "Storage cannot be changed while MIKO_HOME is set",
+        )
+        .into());
+    }
+    let destination = request
+        .params
+        .get("destination")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("Storage destination is missing"))?;
+    let destination = std::path::PathBuf::from(destination);
+    let paths = MikoPaths::discover()?;
+    if request.method == "center.storage.estimate" {
+        return Ok(serde_json::to_value(
+            miko_sdk::storage_migration::estimate(&paths, &destination)?,
+        )?);
+    }
+    miko_sdk::storage_migration::estimate(&paths, &destination)?;
+    send(
+        json!({"id":request.id,"type":"progress","message":"Stopping devices and background service","progress":null}),
+    );
+    client.call("daemon.quit", json!({})).await?;
+    for _ in 0..1200 {
+        if !paths.socket().exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if paths.socket().exists() {
+        anyhow::bail!("The background service did not stop");
+    }
+    let pointer = miko_core::paths::default_location_file()?;
+    let id = request.id;
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let lease = miko_core::storage_lease::StorageLease::acquire(&paths.data)?;
+        let barrier = miko_sdk::legacy_barrier::LegacySocketBarrier::acquire(&paths.socket())?;
+        send(json!({"id":id,"type":"progress","message":"Copying and verifying storage","progress":null}));
+        Ok(serde_json::to_value(miko_sdk::storage_migration::migrate(&paths, &destination, &pointer, &lease, &barrier)?)?)
+    }).await?
 }
 
 async fn follow_logcat(paths: &MikoPaths, device: &str, filters: Vec<String>) -> Result<()> {

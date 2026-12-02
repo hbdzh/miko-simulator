@@ -27,26 +27,35 @@ class LightweightPanel: NSPanel {
     private(set) var isDismissing = false
     /// Override only in tests; production follows the system accessibility setting.
     var reduceMotionOverride: Bool?
-    private var reduceMotion: Bool { reduceMotionOverride ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    private var reduceMotion: Bool {
+        reduceMotionOverride ?? (NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || !NSApp.isActive)
+    }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-    init(size: NSSize) {
+    init(size: NSSize, styleMask: NSWindow.StyleMask = [.borderless]) {
         super.init(contentRect: NSRect(origin: .zero, size: size),
-                   styleMask: [.borderless], backing: .buffered, defer: false)
-        titleVisibility = .hidden
+                   styleMask: styleMask, backing: .buffered, defer: false)
         titlebarAppearsTransparent = true
         titlebarSeparatorStyle = .none
-        for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] { standardWindowButton(kind)?.isHidden = true }
+        if styleMask.contains(.titled) {
+            self.styleMask.insert(.fullSizeContentView)
+            tabbingMode = .disallowed
+            toolbarStyle = .unifiedCompact
+        } else {
+            titleVisibility = .hidden
+            for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                standardWindowButton(kind)?.isHidden = true
+            }
+            setFrame(NSRect(origin: .zero, size: size), display: false)
+        }
         isOpaque = false
-        backgroundColor = .clear
+        backgroundColor = styleMask.contains(.titled) ? NSColor(WbColor.surface) : .clear
         hasShadow = true
         isFloatingPanel = true
         hidesOnDeactivate = true
         isReleasedWhenClosed = false
         collectionBehavior = [.transient, .fullScreenAuxiliary]
-        // The full-size hosting view includes the transparent title-bar area.
-        setFrame(NSRect(origin: .zero, size: size), display: false)
     }
     required init?(coder: NSCoder) { nil }
 
@@ -61,6 +70,7 @@ class LightweightPanel: NSPanel {
 
     func showAnimated() {
         transitionGeneration += 1
+        let generation = transitionGeneration
         isDismissing = false
         let fresh = !isVisible || alphaValue < 0.05
         let target = restingFrame ?? frame
@@ -79,6 +89,7 @@ class LightweightPanel: NSPanel {
             setFrame(start, display: true)
         }
         makeKeyAndOrderFront(nil)
+        guard generation == transitionGeneration else { return }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.25
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -93,140 +104,70 @@ class LightweightPanel: NSPanel {
         isDismissing = true
         ignoresMouseEvents = true
         let finish = { [self] in
-            guard generation == transitionGeneration else { return }
+            guard generation == transitionGeneration, isDismissing else { return }
             // Leave the final frame transparent until the next presentation;
             // resetting it while ordering out can produce a visible flash.
+            alphaValue = 0
             orderOut(nil)
             isDismissing = false
             completion?()
         }
         guard isVisible, !immediately, !reduceMotion else { finish(); return }
         var destination = frame
-        destination.origin.y = (restingFrame?.origin.y ?? frame.origin.y) + travelDistance
+        destination.origin.y += travelDistance
+        animateDismissal(to: destination, completion: finish)
+        // AppKit can leave a completed, transparent window without delivering
+        // the animation completion, which would stall the panel coordinator.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: finish)
+    }
+
+    func animateDismissal(to destination: NSRect, completion: @escaping () -> Void) {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.20
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             animator().setFrame(destination, display: true)
             animator().alphaValue = 0
-        } completionHandler: { finish() }
+        } completionHandler: { completion() }
     }
 
 }
 
 struct LightweightPanelSurface: ViewModifier {
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-        } else {
-            content.clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-        }
-    }
-}
-
-/// The device panels share the exact surface and transparent borderless
-/// window used by the task and command panels.
-struct DeviceSheetGlass: ViewModifier {
-    var enabled = true
-    @ViewBuilder func body(content: Content) -> some View {
-        if enabled { content.modifier(LightweightPanelSurface()) }
-        else { content }
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        content.background(WbColor.surface).clipShape(shape)
+            .overlay(shape.strokeBorder(WbColor.borderDefault).allowsHitTesting(false))
     }
 }
 
 final class DeviceSheetPanelController: NSWindowController, NSWindowDelegate {
     private weak var model: CenterModel?
-    private var backgroundInputMonitor: Any?
-    let kind: CenterSheet
-    let deviceID: String?
-
-    init(model: CenterModel, kind: CenterSheet, parent: NSWindow, editDetails: Details? = nil) {
+    let kind = CenterSheet.newDevice
+    let deviceID: String? = nil
+    init(model: CenterModel) {
         self.model = model
-        self.kind = kind
-        self.deviceID = editDetails?.device.id ?? model.selected
-        let size: NSSize
-        switch kind {
-        case .newDevice: size = NSSize(width: 650, height: 580)
-        case .folderSync: size = NSSize(width: 580, height: 310)
-        case .imageManagement: size = NSSize(width: 700, height: 500)
-        default: size = NSSize(width: 560, height: 620)
-        }
-        let panel = LightweightPanel(size: size)
-        panel.isFloatingPanel = false
-        panel.hidesOnDeactivate = false
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 650, height: 580),
+                            styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.contentView = NSHostingView(rootView: NewDeviceView(model: model, startAtDeviceSetup: true) { [weak model] completion in
+            model?.dismissDevicePanel(after: completion)
+        }.environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
+         .preferredColorScheme(model.colorScheme))
         super.init(window: panel)
-        panel.delegate = self
-        let close: (@escaping () -> Void) -> Void = { [weak model] completion in
-            if let model { model.dismissDevicePanel(after: completion) } else { completion() }
-        }
-        let content: AnyView
-        switch kind {
-        case .newDevice:
-            content = AnyView(NewDeviceView(model: model, startAtDeviceSetup: true, onPanelClose: close))
-        case .imageManagement:
-            content = AnyView(ImageManagementView(model: model, onPanelClose: close))
-        case .folderSync:
-            if let device = model.devices.first(where: { $0.id == model.selected }) {
-                content = AnyView(FolderSyncView(model: model, device: device, onPanelClose: close))
-            } else { content = AnyView(EmptyView()) }
-        case .edit:
-            if let details = editDetails ?? model.details {
-                content = AnyView(EditDeviceView(model: model, details: details, onPanelClose: close))
-            } else { content = AnyView(EmptyView()) }
-        default: content = AnyView(EmptyView())
-        }
-        let host = GlassPanelHostingView(rootView: content
-            .environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
-            .preferredColorScheme(model.colorScheme))
-        host.wantsLayer = true
-        host.layer?.cornerRadius = 26
-        host.layer?.masksToBounds = true
-        panel.contentView = host
-        panel.appearance = model.windowAppearance
-        panel.preparePosition(NSPoint(x: parent.frame.midX - size.width / 2,
-                                      y: parent.frame.midY - size.height / 2))
-        panel.alphaValue = 0
-        // The panel is modal to its parent, without disabling or rewrapping
-        // the SwiftUI root (which changes its title-bar safe area).
-        backgroundInputMonitor = NSEvent.addLocalMonitorForEvents(matching: [
-            .leftMouseDown, .leftMouseUp, .leftMouseDragged,
-            .rightMouseDown, .rightMouseUp, .rightMouseDragged,
-            .otherMouseDown, .otherMouseUp, .otherMouseDragged,
-            .scrollWheel, .keyDown, .keyUp
-        ]) { [weak parent, weak panel] event in
-            if let panel, event.window === panel {
-                if panel.isDismissing { return nil }
-                if event.type == .keyDown, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                   event.charactersIgnoringModifiers?.lowercased() == "w",
-                   let escape = NSEvent.keyEvent(with: .keyDown, location: event.locationInWindow,
-                                                 modifierFlags: [], timestamp: event.timestamp,
-                                                 windowNumber: panel.windowNumber, context: nil,
-                                                 characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
-                                                 isARepeat: false, keyCode: 53) {
-                    // Route Cmd-W through the form's cancel action so a
-                    // disabled cancel button cannot be bypassed while saving.
-                    DispatchQueue.main.async { NSApp.sendEvent(escape) }
-                    return nil
-                }
-            }
-            guard let parent, event.window === parent else { return event }
-            return nil
-        }
-        parent.addChildWindow(panel, ordered: .above)
-        panel.showAnimated()
     }
     required init?(coder: NSCoder) { nil }
-    func windowShouldClose(_ sender: NSWindow) -> Bool { false }
-    func windowWillClose(_ notification: Notification) { model?.dismissDevicePanel() }
-    deinit { if let backgroundInputMonitor { NSEvent.removeMonitor(backgroundInputMonitor) } }
-    func dismissPanel(immediately: Bool = false, completion: @escaping () -> Void = {}) {
-        guard let panel = window as? LightweightPanel else { completion(); return }
-        panel.hideAnimated(immediately: immediately) { [self] in
-            panel.parent?.removeChildWindow(panel)
-            if let backgroundInputMonitor { NSEvent.removeMonitor(backgroundInputMonitor); self.backgroundInputMonitor = nil }
-            completion()
+    func present(relativeTo parent: NSWindow) {
+        guard let panel = window else { return }
+        parent.beginSheet(panel) { [weak self] _ in
+            guard let self, self.model?.deviceSheetPanel === self else { return }
+            self.model?.dismissDevicePanel()
         }
+    }
+    func dismissPanel(immediately: Bool = false, completion: @escaping () -> Void = {}) {
+        if let panel = window { panel.sheetParent?.endSheet(panel); panel.orderOut(nil) }
+        completion()
     }
 }
 
@@ -241,75 +182,63 @@ struct PanelCloseButton: View {
     }
 }
 
-/// A transient progress panel: no title bar, traffic lights or independent
-/// window controls. Dismissing it never cancels the underlying daemon jobs.
-final class TaskPanelController: NSWindowController, NSWindowDelegate {
-    private let model: CenterModel
-    private var subscription: AnyCancellable?
-    private var keyMonitor: Any?
-    private var mouseMonitor: Any?
-    private var activationObserver: NSObjectProtocol?
+/// Anchor the transient task list to the footer button, including after a resize.
+struct TaskButtonAnchor: NSViewRepresentable {
+    let model: CenterModel
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        model.taskButtonAnchor = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+final class TaskPanelController: NSObject, NSPopoverDelegate {
+    private weak var model: CenterModel?
+    private let popover = NSPopover()
+    private(set) var window: NSWindow?
+    private var afterClose: (() -> Void)?
+
     init(model: CenterModel) {
         self.model = model
-        let panel = LightweightPanel(size: NSSize(width: 480, height: 260))
-        super.init(window: panel)
-        panel.delegate = self
-        let host = GlassPanelHostingView(rootView: TaskCenterView(model: model))
-        host.wantsLayer = true
-        host.layer?.cornerRadius = 26
-        host.layer?.masksToBounds = true
-        panel.contentView = host
-        subscription = model.objectWillChange.sink { [weak self] in
-            DispatchQueue.main.async { self?.updateChrome() }
-        }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.window === self.window else { return event }
-            if (self.window as? LightweightPanel)?.isDismissing == true { return nil }
-            if event.modifierFlags.contains(.command) {
-                if event.charactersIgnoringModifiers == "w" { self.model.taskPanelDidClose(); return nil }
-                return event
-            }
-            return self.model.handleShortcutEvent(event) ? nil : event
-        }
-        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            if let self, self.model.tasksOpen, event.window !== self.window { self.model.taskPanelDidClose() }
-            return event
-        }
-        activationObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
-            self?.model.taskPanelDidClose()
-        }
-        updateChrome()
+        super.init()
+        popover.behavior = .transient
+        popover.contentViewController = NSHostingController(rootView:
+            TaskCenterView(model: model).frame(width: 360, height: 270))
+        popover.delegate = self
     }
-    required init?(coder: NSCoder) { nil }
-    override func showWindow(_ sender: Any?) {
-        guard let panel = window else { return }
-        updateChrome()
-        let reference = model.centerWindow?.frame ?? NSApp.mainWindow?.frame ?? NSScreen.main?.visibleFrame ?? .zero
-        guard let lightweight = panel as? LightweightPanel else { return }
-        lightweight.preparePosition(NSPoint(x: reference.midX - panel.frame.width / 2,
-                                            y: reference.midY - panel.frame.height / 2))
-        lightweight.showAnimated()
-    }
-    func dismissPanel(immediately: Bool = false, completion: @escaping () -> Void = {}) {
-        guard let panel = window as? LightweightPanel else { completion(); return }
-        panel.hideAnimated(immediately: immediately, completion: completion)
-    }
-    private func updateChrome() {
-        guard let window else { return }
-        guard (window as? LightweightPanel)?.isDismissing != true else { return }
-        window.title = model.text("后台任务", "Background tasks")
-        if window.appearance?.name != model.windowAppearance?.name { window.appearance = model.windowAppearance }
-        let count = model.taskRows.count
-        let height: CGFloat = count == 0 && model.quitReason == nil && model.jobsError == nil ? 260 : min(420, CGFloat(120 + max(count, 2) * 72))
-        if window.frame.height != height {
-            window.setFrame(NSRect(x: window.frame.minX, y: window.frame.midY - height / 2, width: 480, height: height), display: true)
+
+    func showWindow(_ owner: NSWindow?) {
+        guard let owner, owner.isVisible, let content = owner.contentView else { model?.taskPanelDidClose(); return }
+        popover.appearance = model?.windowAppearance
+        if let button = model?.taskButtonAnchor, button.window === owner {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
+        } else {
+            // Menu commands can originate in a window without the library footer.
+            let bottom = content.isFlipped ? content.bounds.maxY - 24 : content.bounds.minY + 24
+            let anchor = NSRect(x: content.bounds.minX + 30, y: bottom, width: 1, height: 1)
+            popover.show(relativeTo: anchor, of: content, preferredEdge: .maxY)
         }
+        window = popover.contentViewController?.view.window
     }
-    func windowWillClose(_ notification: Notification) { model.taskPanelDidClose() }
-    deinit {
-        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
-        if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
+
+    func close() { popover.close() }
+
+    func dismissPanel(completion: @escaping () -> Void = {}) {
+        guard popover.isShown else { completion(); return }
+        afterClose = completion
+        popover.close()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if let completion = afterClose {
+            afterClose = nil
+            completion()
+        } else {
+            model?.taskPanelDidClose()
+        }
     }
 }
 
@@ -360,9 +289,7 @@ final class PaletteWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { nil }
     func present(relativeTo parent: NSWindow?) {
         guard let window else { return }
-        let reference = parent?.frame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 700)
-        (window as? LightweightPanel)?.preparePosition(NSPoint(x: reference.midX - window.frame.width / 2,
-                                                                y: reference.maxY - window.frame.height - 100))
+        (window as? LightweightPanel)?.preparePosition(window.centeredOrigin(relativeTo: parent, size: window.frame.size))
         window.appearance = model.windowAppearance
         window.title = model.text("命令搜索", "Command search")
         window.contentView?.layoutSubtreeIfNeeded()
@@ -381,10 +308,17 @@ final class PaletteWindowController: NSWindowController, NSWindowDelegate {
                 window.makeFirstResponder(field)
             }
         } else { (window as? LightweightPanel)?.showAnimated() }
+        if let parent, parent !== window, window.parent !== parent {
+            window.parent?.removeChildWindow(window)
+            parent.addChildWindow(window, ordered: .above)
+        }
     }
     func dismissPanel(immediately: Bool = false, completion: @escaping () -> Void = {}) {
         guard let panel = window as? LightweightPanel else { completion(); return }
-        panel.hideAnimated(immediately: immediately, completion: completion)
+        panel.hideAnimated(immediately: immediately) {
+            panel.parent?.removeChildWindow(panel)
+            completion()
+        }
     }
 
     func windowWillClose(_ notification: Notification) { model.hidePalette() }

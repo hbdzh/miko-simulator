@@ -31,3 +31,6 @@ __pycache__/
 /docs/assets/readme/devices.webp
 /docs/assets/readme/keymapping.webp
 /docs/assets/readme/sync.webp
+
+# Public Avo debug keystores are read from MIKO_AVO_SOURCE.
+/crates/miko-backend/guest/*/debug.p12

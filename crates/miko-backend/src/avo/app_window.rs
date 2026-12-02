@@ -1,0 +1,632 @@
+//! Secondary scanouts use Avo HostAgent's hotplug, display lookup and touch binding.
+
+use serde::Serialize;
+
+use super::*;
+
+pub(super) struct Display {
+    id: Uuid,
+    package: String,
+    android: Option<u32>,
+    unique_id: Option<String>,
+    rotation: u32,
+    touch_owner: Option<u64>,
+    keys: std::collections::BTreeMap<u16, u64>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize)]
+pub struct AppWindow {
+    boot_id: Uuid,
+    window_id: Uuid,
+    scanout: u8,
+    width: u32,
+    height: u32,
+    rotation: u32,
+    frame: FrameLayout,
+}
+
+impl Instance {
+    async fn ensure_widgets(&self) -> MikoResult<Adb> {
+        use sha2::{Digest, Sha256};
+        let adb = self.adb()?;
+        let apk = include_bytes!("../../guest/widgets/miko-widgets.apk");
+        let digest = hex::encode(Sha256::digest(apk));
+        let installed = adb.shell("pm path ly.miko.widgets 2>/dev/null; cat /data/local/tmp/miko-widgets.sha256 2>/dev/null || true").await?;
+        if !installed.lines().any(|line| line.starts_with("package:"))
+            || !installed.lines().any(|line| line == digest)
+        {
+            let temp = tempfile::tempdir().map_err(boot_io)?;
+            let path = temp.path().join("miko-widgets.apk");
+            std::fs::write(&path, apk).map_err(boot_io)?;
+            adb.install(
+                &path,
+                miko_adb::InstallOptions {
+                    replace: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            adb.shell(&format!(
+                "echo {digest} > /data/local/tmp/miko-widgets.sha256"
+            ))
+            .await?;
+        }
+        adb.shell("appwidget grantbind --package ly.miko.widgets --user 0")
+            .await?;
+        Ok(adb)
+    }
+
+    pub async fn widget_providers(&self) -> MikoResult<serde_json::Value> {
+        let adb = self.ensure_widgets().await?;
+        let output = adb
+            .shell("content read --uri content://ly.miko.widgets/providers")
+            .await?;
+        let start = output
+            .find('[')
+            .ok_or_else(|| MikoError::sdk("Android widget host did not return its providers"))?;
+        serde_json::from_str(&output[start..])
+            .map_err(|e| MikoError::sdk(format!("invalid widget providers: {e}")))
+    }
+
+    pub async fn open_widget(
+        &mut self,
+        provider: &str,
+        width: u32,
+        height: u32,
+        slot: Option<Uuid>,
+    ) -> MikoResult<(AppWindow, Uuid)> {
+        if !provider.contains('/')
+            || !provider
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._$/".contains(c))
+        {
+            return Err(MikoError::usage("invalid Android widget provider"));
+        }
+        let adb = self.ensure_widgets().await?;
+        adb.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
+            .await?;
+        let scanout = (1..16)
+            .find(|index| !self.app_windows.contains_key(index))
+            .ok_or_else(|| MikoError::busy("no free Avo app displays"))?;
+        let id = Uuid::new_v4();
+        let slot = slot.unwrap_or_else(Uuid::new_v4);
+        if self
+            .app_windows
+            .values()
+            .any(|display| display.package == format!("widget:{slot}"))
+        {
+            return Err(MikoError::busy("this widget is already open"));
+        }
+        self.app_windows.insert(
+            scanout,
+            Display {
+                id,
+                package: format!("widget:{slot}"),
+                android: None,
+                unique_id: None,
+                rotation: 0,
+                touch_owner: None,
+                keys: Default::default(),
+                width: width.clamp(96, 720) / 8 * 8,
+                height: height.clamp(96, 1280),
+            },
+        );
+        let data = format!("miko-widget://{slot}?provider={provider}");
+        let result = self
+            .launch_on_scanout(
+                scanout,
+                id,
+                "ly.miko.widgets/.WidgetActivity",
+                Some(&data),
+                &adb,
+            )
+            .await;
+        match result {
+            Ok(window) => Ok((window, slot)),
+            Err(error) => {
+                let _ = self.close_app_window(scanout, id).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn delete_widget(&self, slot: Uuid) -> MikoResult<()> {
+        self.adb()?
+            .shell(&format!(
+                "content call --uri content://ly.miko.widgets --method delete --arg {slot}"
+            ))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn open_app_window(&mut self, package: &str) -> MikoResult<AppWindow> {
+        let adb = self.adb()?;
+        // Wake the display and dismiss Android's swipe-only keyguard. Android
+        // continues to enforce any configured PIN, pattern, or password.
+        adb.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
+            .await?;
+        if let Some((&scanout, display)) = self
+            .app_windows
+            .iter()
+            .find(|(_, display)| display.package == package && display.android.is_some())
+        {
+            return self.app_window_info(scanout, display.id);
+        }
+        let scanout = (1..16)
+            .find(|index| !self.app_windows.contains_key(index))
+            .ok_or_else(|| MikoError::busy("no free Avo app displays"))?;
+        let resolved = adb
+            .shell(&format!(
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {}",
+                shell_quote(package)
+            ))
+            .await?;
+        let component = resolved
+            .trim()
+            .lines()
+            .last()
+            .filter(|line| {
+                line.split_once('/')
+                    .is_some_and(|(owner, class)| owner == package && !class.is_empty())
+            })
+            .ok_or_else(|| MikoError::not_found(format!("{package} has no launcher activity")))?;
+        let id = Uuid::new_v4();
+        self.app_windows.insert(
+            scanout,
+            Display {
+                id,
+                package: package.into(),
+                android: None,
+                unique_id: None,
+                rotation: 0,
+                touch_owner: None,
+                keys: Default::default(),
+                width: self.display.0 / 8 * 8,
+                height: self.display.1,
+            },
+        );
+        let result = self
+            .launch_on_scanout(scanout, id, component, None, &adb)
+            .await;
+        if result.is_err() {
+            let _ = self.close_app_window(scanout, id).await;
+        }
+        result
+    }
+
+    async fn launch_on_scanout(
+        &mut self,
+        scanout: u8,
+        id: Uuid,
+        component: &str,
+        data: Option<&str>,
+        adb: &Adb,
+    ) -> MikoResult<AppWindow> {
+        let display = self.app_window(scanout, id)?;
+        let (width, height) = (display.width, display.height);
+        self.send(format!("display {scanout} {width} {height} 60"))
+            .await?;
+        let (android, unique_id) = wait_for_display(adb, scanout).await?;
+        if let Some(display) = self.app_windows.get_mut(&scanout) {
+            display.android = Some(android);
+            display.unique_id = Some(unique_id.clone());
+        }
+        adb.shell(&format!("wm density {} -d {android}", self.density))
+            .await?;
+        associate_touchscreen(adb, scanout, &unique_id).await?;
+        let command = if let Some(data) = data {
+            format!(
+                "am start --display {android} -f 0x18010000 -n {} -d {}",
+                shell_quote(component),
+                shell_quote(data)
+            )
+        } else {
+            format!(
+                "am start --display {android} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n {}",
+                shell_quote(component)
+            )
+        };
+        let output = adb.shell(&command).await?;
+        if output
+            .lines()
+            .any(|line| line.starts_with("Error") || line.contains("Exception"))
+        {
+            return Err(MikoError::sdk(output.trim()));
+        }
+        let Some((frames, _)) = &self.frames else {
+            return Err(MikoError::not_found("the Avo boot has stopped"));
+        };
+        let mut frames = frames.clone();
+        timeout(
+            Duration::from_secs(8),
+            frames.wait_for(|state| state.app_windows.contains_key(&scanout)),
+        )
+        .await
+        .map_err(|_| MikoError::sdk("Android did not render the app display"))?
+        .map_err(|_| MikoError::not_found("the Avo boot has stopped"))?;
+        self.refresh_app_window_info(scanout, id).await
+    }
+
+    pub async fn refresh_app_window_info(
+        &mut self,
+        scanout: u8,
+        id: Uuid,
+    ) -> MikoResult<AppWindow> {
+        let display = self.app_window(scanout, id)?;
+        if !display.package.starts_with("widget:")
+            && let Some(android) = display.android
+            && !self.paused().await
+            && let Ok(output) = self
+                .adb()?
+                .shell("dumpsys display | grep mViewports=")
+                .await
+            && let Some(rotation) = miko_adb::viewport_orientation(&output, android)
+            && let Some(display) = self.app_windows.get_mut(&scanout)
+        {
+            display.rotation = rotation;
+        }
+        self.app_window_info(scanout, id)
+    }
+
+    pub fn app_window_info(&self, scanout: u8, id: Uuid) -> MikoResult<AppWindow> {
+        let display = self.app_window(scanout, id)?;
+        let frame = self
+            .frames
+            .as_ref()
+            .and_then(|(frames, _)| frames.borrow().app_windows.get(&scanout).cloned())
+            .ok_or_else(|| MikoError::not_found("the Avo app display has no frame"))?;
+        Ok(AppWindow {
+            boot_id: self.boot_id,
+            window_id: id,
+            scanout,
+            width: display.width,
+            height: display.height,
+            rotation: display.rotation,
+            frame,
+        })
+    }
+
+    pub async fn rotate_app_window(&mut self, scanout: u8, id: Uuid) -> MikoResult<AppWindow> {
+        let display = self.app_window(scanout, id)?;
+        let package = display.package.clone();
+        let (width, height) = (display.height / 8 * 8, display.width);
+        let old_frame = self.app_window_info(scanout, id)?.frame;
+        let adb = self.adb()?;
+        let resolved = adb.shell(&format!(
+            "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {}",
+            shell_quote(&package)
+        )).await?;
+        let component = resolved
+            .trim()
+            .lines()
+            .last()
+            .filter(|line| {
+                line.split_once('/')
+                    .is_some_and(|(owner, class)| owner == package && !class.is_empty())
+            })
+            .ok_or_else(|| MikoError::not_found(format!("{package} has no launcher activity")))?;
+        self.close_app_window(scanout, id).await?;
+        self.app_windows.insert(
+            scanout,
+            Display {
+                id,
+                package,
+                android: None,
+                unique_id: None,
+                rotation: 0,
+                touch_owner: None,
+                keys: Default::default(),
+                width,
+                height,
+            },
+        );
+        self.launch_on_scanout(scanout, id, component, None, &adb)
+            .await?;
+        if let Some((frames, _)) = &self.frames {
+            let mut frames = frames.clone();
+            timeout(
+                Duration::from_secs(8),
+                frames.wait_for(|state| {
+                    state
+                        .app_windows
+                        .get(&scanout)
+                        .is_some_and(|frame| *frame != old_frame)
+                }),
+            )
+            .await
+            .map_err(|_| MikoError::sdk("Android did not render the rotated app display"))?
+            .map_err(|_| MikoError::not_found("the Avo boot has stopped"))?;
+        }
+        self.app_window_info(scanout, id)
+    }
+
+    fn app_window(&self, scanout: u8, id: Uuid) -> MikoResult<&Display> {
+        self.app_windows
+            .get(&scanout)
+            .filter(|display| display.id == id)
+            .ok_or_else(|| MikoError::not_found("the Avo app window has closed"))
+    }
+
+    pub fn app_window_package(&self, scanout: u8, id: Uuid) -> MikoResult<String> {
+        Ok(self.app_window(scanout, id)?.package.clone())
+    }
+
+    pub fn app_window_geometry(&self, scanout: u8, id: Uuid) -> MikoResult<(u32, u32, u32)> {
+        let display = self.app_window(scanout, id)?;
+        Ok((display.width, display.height, display.rotation))
+    }
+
+    pub fn app_window_for_package(&self, package: &str) -> Option<(u8, Uuid)> {
+        self.app_windows.iter().find_map(|(&scanout, display)| {
+            (display.package == package && display.android.is_some())
+                .then_some((scanout, display.id))
+        })
+    }
+
+    pub async fn touch_app_window(
+        &mut self,
+        scanout: u8,
+        id: Uuid,
+        connection: u64,
+        position: Option<[u16; 2]>,
+    ) -> MikoResult<()> {
+        let points = position.map(|[x, y]| vec![(1, x, y)]).unwrap_or_default();
+        self.touch_app_window_points(scanout, id, connection, &points)
+            .await
+    }
+
+    pub fn app_window_input_busy(&self, scanout: u8, id: Uuid, owner: u64) -> MikoResult<bool> {
+        let display = self.app_window(scanout, id)?;
+        Ok(display.touch_owner.is_some_and(|held| held != owner)
+            || display.keys.values().any(|&held| held != owner))
+    }
+
+    pub async fn touch_app_window_points(
+        &mut self,
+        scanout: u8,
+        id: Uuid,
+        connection: u64,
+        points: &[(u32, u16, u16)],
+    ) -> MikoResult<()> {
+        self.app_window(scanout, id)?;
+        self.touch_scanout(scanout, points).await?;
+        if let Some(display) = self.app_windows.get_mut(&scanout) {
+            display.touch_owner = (!points.is_empty()).then_some(connection);
+        }
+        Ok(())
+    }
+
+    pub async fn release_app_window_touches(&mut self, connection: u64) -> bool {
+        let keys: Vec<_> = self
+            .app_windows
+            .values_mut()
+            .flat_map(|display| {
+                let android = display.android;
+                let keys: Vec<_> = display
+                    .keys
+                    .iter()
+                    .filter_map(|(&key, &owner)| (owner == connection).then_some(key))
+                    .collect();
+                for key in &keys {
+                    display.keys.remove(key);
+                }
+                keys.into_iter()
+                    .filter_map(move |key| android.map(|display| (display, key)))
+            })
+            .collect();
+        let touched: Vec<_> = self
+            .app_windows
+            .iter_mut()
+            .filter_map(|(&scanout, display)| {
+                (display.touch_owner == Some(connection)).then(|| {
+                    display.touch_owner = None;
+                    scanout
+                })
+            })
+            .collect();
+        let had_touches = !touched.is_empty() || !keys.is_empty();
+        if let Ok(guest) = self.guest() {
+            for (display, key) in keys {
+                let _ = guest.display_key(display, key, false, 0).await;
+            }
+        }
+        for scanout in touched {
+            let _ = self.touch_scanout(scanout, &[]).await;
+        }
+        had_touches
+    }
+
+    pub async fn release_all_app_window_touches(&mut self) {
+        let owners: std::collections::BTreeSet<_> = self
+            .app_windows
+            .values()
+            .flat_map(|display| display.keys.values().copied())
+            .collect();
+        for owner in owners {
+            self.release_app_window_touches(owner).await;
+        }
+        let touched: Vec<_> = self
+            .app_windows
+            .iter_mut()
+            .filter_map(|(&scanout, display)| display.touch_owner.take().map(|_| scanout))
+            .collect();
+        for scanout in touched {
+            let _ = self.touch_scanout(scanout, &[]).await;
+        }
+    }
+
+    pub async fn key_app_window(&mut self, scanout: u8, id: Uuid, code: u16) -> MikoResult<()> {
+        let android = self
+            .app_window(scanout, id)?
+            .android
+            .ok_or_else(|| MikoError::not_found("the Android app display has closed"))?;
+        self.adb()?
+            .shell(&format!("input -d {android} keyevent {code}"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn key_app_window_event(
+        &mut self,
+        scanout: u8,
+        id: Uuid,
+        owner: u64,
+        code: u16,
+        down: bool,
+        meta: u32,
+    ) -> MikoResult<()> {
+        let android = self
+            .app_window(scanout, id)?
+            .android
+            .ok_or_else(|| MikoError::not_found("the Android app display has closed"))?;
+        self.guest()?.display_key(android, code, down, meta).await?;
+        if let Some(display) = self.app_windows.get_mut(&scanout) {
+            if down {
+                display.keys.insert(code, owner);
+            } else {
+                display.keys.remove(&code);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn text_app_window(&self, scanout: u8, id: Uuid, text: &str) -> MikoResult<()> {
+        let android = self
+            .app_window(scanout, id)?
+            .android
+            .ok_or_else(|| MikoError::not_found("the Android app display has closed"))?;
+        if text.len() > 256 {
+            return Err(MikoError::usage("app window text exceeds 256 bytes"));
+        }
+        if text.is_ascii() {
+            self.adb()?
+                .shell(&format!(
+                    "input -d {android} text {}",
+                    shell_quote(&text.replace(' ', "%s"))
+                ))
+                .await?;
+        } else {
+            self.guest()?.set_clipboard(text).await?;
+            self.adb()?
+                .shell(&format!("input -d {android} keyevent KEYCODE_PASTE"))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn paste_app_window(&self, scanout: u8, id: Uuid, text: &str) -> MikoResult<()> {
+        let android = self
+            .app_window(scanout, id)?
+            .android
+            .ok_or_else(|| MikoError::not_found("the Android app display has closed"))?;
+        self.guest()?.set_clipboard(text).await?;
+        self.adb()?
+            .shell(&format!("input -d {android} keyevent KEYCODE_PASTE"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn close_app_window(&mut self, scanout: u8, id: Uuid) -> MikoResult<()> {
+        let unique_id = self.app_window(scanout, id)?.unique_id.clone();
+        let owners: std::collections::BTreeSet<_> = self
+            .app_window(scanout, id)?
+            .keys
+            .values()
+            .copied()
+            .collect();
+        for owner in owners {
+            self.release_app_window_touches(owner).await;
+        }
+        let _ = self.touch_scanout(scanout, &[]).await;
+        self.send(format!("display {scanout} off")).await?;
+        let adb = self.adb()?;
+        // Avo waits for both SurfaceFlinger and DisplayManager before reusing a slot.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let physical = adb.shell("dumpsys SurfaceFlinger --display-id").await?;
+                let displays = adb.shell("cmd display get-displays").await?;
+                if !physical
+                    .lines()
+                    .any(|line| line.contains(&format!("(HWC display {scanout})")))
+                    && physical_id(&physical, scanout).is_none()
+                    && unique_id
+                        .as_deref()
+                        .is_none_or(|id| logical_id(&displays, id).is_none())
+                {
+                    break Ok::<_, MikoError>(());
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| MikoError::sdk("Android did not release the app display"))??;
+        self.app_windows.remove(&scanout);
+        Ok(())
+    }
+}
+
+fn physical_id(output: &str, scanout: u8) -> Option<&str> {
+    output.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        if words.next()? != "Display" {
+            return None;
+        }
+        let id = words.next()?;
+        let port = format!("port={scanout}");
+        (id.bytes().all(|byte| byte.is_ascii_digit()) && words.any(|word| word == port))
+            .then_some(id)
+    })
+}
+
+fn logical_id(output: &str, unique_id: &str) -> Option<u32> {
+    let marker = format!("uniqueId \"{unique_id}\"");
+    output.lines().find_map(|line| {
+        let (id, info) = line.trim().strip_prefix("Display id ")?.split_once(':')?;
+        info.contains(&marker).then(|| id.parse().ok()).flatten()
+    })
+}
+
+async fn wait_for_display(adb: &Adb, scanout: u8) -> MikoResult<(u32, String)> {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let physical = adb.shell("dumpsys SurfaceFlinger --display-id").await?;
+            if let Some(id) = physical_id(&physical, scanout) {
+                let unique_id = format!("local:{id}");
+                let displays = adb.shell("cmd display get-displays").await?;
+                if let Some(android) = logical_id(&displays, &unique_id) {
+                    return Ok((android, unique_id));
+                }
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .map_err(|_| MikoError::sdk("Android did not add the app display"))?
+}
+
+async fn associate_touchscreen(adb: &Adb, scanout: u8, unique_id: &str) -> MikoResult<()> {
+    let file = format!(
+        "/data/system/devices/idc/Vendor_1af4_Product_{:04x}.idc",
+        0x0100 + u16::from(scanout)
+    );
+    let wanted = shell_quote(&format!(
+        "touch.deviceType = touchScreen\ntouch.displayId = {unique_id}\n"
+    ));
+    let name = shell_quote(&format!("Avo Touch Screen {scanout}"));
+    let script = format!(
+        "mkdir -p /data/system/devices/idc && printf '%s' {wanted} > {file} && \
+        chown system:system {file} && chmod 644 {file} && \
+        for d in /sys/class/input/input*; do \
+            if [ \"$(cat \"$d/name\")\" = {name} ]; then \
+                v=$(basename \"$(readlink -f \"$d/device\")\"); \
+                echo \"$v\" > /sys/bus/virtio/drivers/virtio_input/unbind && \
+                echo \"$v\" > /sys/bus/virtio/drivers/virtio_input/bind; \
+                exit $?; \
+            fi; \
+        done; exit 1"
+    );
+    adb.shell(&root_command(&script)).await?;
+    Ok(())
+}

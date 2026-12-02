@@ -21,10 +21,9 @@ swiftc -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Tests/Batch/main.swift -o "$out/batch-device-tests"
 "$out/batch-device-tests"
 swiftc -module-cache-path "$out/module-cache" \
-  apps/miko-swiftui/Center/DeviceGroups.swift \
   apps/miko-swiftui/Sources/DeviceWindowLayout.swift \
-  apps/miko-swiftui/Tests/DeviceGroups/main.swift -o "$out/device-groups-tests"
-"$out/device-groups-tests"
+  apps/miko-swiftui/Tests/WindowLayout/main.swift -o "$out/window-layout-tests"
+"$out/window-layout-tests"
 swiftc -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Sources/FrameDecoder.swift \
   apps/miko-swiftui/Tests/main.swift -o "$out/frame-decoder-tests"
@@ -50,10 +49,9 @@ swiftc -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Tests/Creation/main.swift -o "$out/device-creation-tests"
 "$out/device-creation-tests"
 swiftc -module-cache-path "$out/module-cache" \
-  apps/miko-swiftui/Sources/SDKInstallPlan.swift \
   apps/miko-swiftui/Sources/OperationMessages.swift \
-  apps/miko-swiftui/Tests/SDK/main.swift -o "$out/sdk-install-plan-tests"
-"$out/sdk-install-plan-tests"
+  apps/miko-swiftui/Tests/OperationMessages/main.swift -o "$out/operation-messages-tests"
+"$out/operation-messages-tests"
 swiftc -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Center/MCPConfiguration.swift \
   apps/miko-swiftui/Tests/MCP/main.swift -o "$out/mcp-configuration-tests"
@@ -132,10 +130,6 @@ swiftc -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Tests/PanelCoordinator/main.swift -o "$out/panel-coordinator-tests"
 "$out/panel-coordinator-tests"
 swiftc -module-cache-path "$out/module-cache" \
-  apps/miko-swiftui/Center/SnapshotData.swift \
-  apps/miko-swiftui/Tests/SnapshotDialogs/main.swift -o "$out/snapshot-data-tests"
-"$out/snapshot-data-tests"
-swiftc -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Sources/OperationMessages.swift \
   apps/miko-swiftui/Sources/PlayerSession.swift \
   apps/miko-swiftui/Sources/WindowQuality.swift \
@@ -146,7 +140,7 @@ swiftc -module-cache-path "$out/module-cache" \
 "$out/localization-english-tests"
 swiftc -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Sources/DeviceSettingsSave.swift \
-  apps/miko-swiftui/Sources/DevicePolicies.swift \
+  apps/miko-swiftui/Tests/SettingsSave/DevicePolicies.swift \
   apps/miko-swiftui/Sources/DeviceCameraDraft.swift \
   apps/miko-swiftui/Sources/RoutePlaybackState.swift \
   apps/miko-swiftui/Sources/DevicePresentation.swift \

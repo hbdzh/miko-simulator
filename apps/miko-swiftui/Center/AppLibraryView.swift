@@ -1,0 +1,1001 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+private struct LibraryApp: Identifiable {
+    let app: AndroidApp
+    let devices: [Device]
+    var id: String { app.package }
+}
+
+struct AppInstallationProgress {
+    let title: String
+    let detail: String
+    let fraction: Double?
+}
+
+struct AppLibraryView: View {
+    @ObservedObject var model: CenterModel
+    @ObservedObject private var appWindows: AvoAppWindows
+    @Binding var section: AppLibrarySection
+    let openEngines: () -> Void
+    @Binding var query: String
+    @State private var selectedApp: LibraryApp?
+    @State private var searchVisible = false
+    @State private var sortAllByRecent = false
+    @State private var sortRecentByRecent = true
+    private var sortByRecent: Binding<Bool> { section == .recent ? $sortRecentByRecent : $sortAllByRecent }
+    @State private var checkingEngines = Set<String>()
+    init(model: CenterModel, section: Binding<AppLibrarySection>, query: Binding<String>, openEngines: @escaping () -> Void) {
+        self.model = model
+        self.appWindows = model.avoAppWindows
+        self._section = section
+        self._query = query
+        self.openEngines = openEngines
+    }
+    private var entries: [LibraryApp] {
+        var grouped: [String: (AndroidApp, [Device])] = [:]
+        for device in model.devices {
+            for app in model.lastInstalledApps[device.id] ?? [] {
+                if grouped[app.package] == nil { grouped[app.package] = (app, []) }
+                grouped[app.package]?.1.append(device)
+            }
+        }
+        var result = grouped.values.map { LibraryApp(app: $0.0, devices: $0.1) }
+        if section == .favorites { result.removeAll { !model.favoritePackages.contains($0.id) } }
+        if section == .recent { result.removeAll { !model.recentPackages.contains($0.id) } }
+        if !query.isEmpty { result.removeAll { !$0.app.name.localizedCaseInsensitiveContains(query) && !$0.id.localizedCaseInsensitiveContains(query) } }
+        if sortByRecent.wrappedValue {
+            result.sort {
+                let left = model.recentPackages.firstIndex(of: $0.id) ?? .max
+                let right = model.recentPackages.firstIndex(of: $1.id) ?? .max
+                return left == right ? $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending : left < right
+            }
+        } else { result.sort { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending } }
+        return result
+    }
+    private func target(_ entry: LibraryApp) -> Device? {
+        entry.devices.first { $0.id == model.appPreferredDevices[entry.id] } ?? entry.devices.first
+    }
+    var body: some View {
+        let apps = entries
+        VStack(spacing: 0) {
+            WorkspaceTitlebar { libraryHeader(count: apps.count) }.frame(height: 0)
+            VStack(alignment: .leading, spacing: 0) {
+                libraryTabs.padding(.bottom, 20)
+                if let progress = model.appInstallation {
+                    installationStatus(progress).frame(maxWidth: .infinity, maxHeight: apps.isEmpty ? .infinity : nil)
+                }
+                if !apps.isEmpty {
+                    GeometryReader { viewport in
+                        let single = apps.count == 1 && section == .all && query.isEmpty
+                        let columns = single || viewport.size.width < 752 ? 1 : 2
+                        let cellWidth = (viewport.size.width - (columns == 2 ? 16 : 0)) / CGFloat(columns)
+                        let height = single
+                            ? min(max(220, cellWidth / 2.22), max(220, viewport.size.height - 4))
+                            : max(158, cellWidth / 2.45)
+                        ScrollView {
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 16), count: columns),
+                                      alignment: .leading, spacing: 16) {
+                                ForEach(apps) { entry in
+                                    appCard(entry, single: single, height: height)
+                                }
+                            }
+                        }
+                    }
+                } else if model.appInstallation == nil {
+                    emptyState
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(item: $selectedApp) { entry in
+            AppLibraryDetail(model: model, entry: entry) { selectedApp = nil }
+                .frame(minWidth: 600, minHeight: 480)
+                .background(WbColor.surface)
+                .tint(WbColor.accent)
+        }
+        .onChange(of: section) { _ in selectedApp = nil }
+    }
+
+    private func installationStatus(_ status: AppInstallationProgress) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(status.title).font(.headline).lineLimit(2)
+                Spacer(minLength: 12)
+                if let fraction = status.fraction {
+                    Text(fraction, format: .percent.precision(.fractionLength(0)))
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+            Text(status.detail).font(.caption).foregroundStyle(.secondary)
+            Group {
+                if let fraction = status.fraction {
+                    ProgressView(value: fraction)
+                } else {
+                    ProgressView()
+                }
+            }.progressViewStyle(.linear)
+                .tint(WbColor.accent)
+                .accessibilityLabel(status.title)
+        }
+        .frame(maxWidth: 420)
+        .padding(16)
+        .modifier(WbCardMaterial(radius: 12))
+        .padding(.bottom, 8)
+    }
+
+    private func libraryHeader(count: Int) -> some View {
+        let total = Set(model.devices.flatMap { model.lastInstalledApps[$0.id]?.map(\.package) ?? [] }).count
+        let summary = section == .all && query.isEmpty ? model.text("\(count) 个应用", count == 1 ? "1 app" : "\(count) apps") : model.text("\(count) 项 · 共 \(total) 个应用", "\(count) of \(total) apps")
+        return WbWindowHeader(title: model.text("应用库", "App Library"),
+                       detail: summary) {
+            HStack(spacing: 12) {
+                if searchVisible {
+                    NativeSearchField(text: $query, placeholder: model.text("搜索应用", "Search apps"),
+                                      identifier: "app-library-search", focusRequest: model.searchFocusRequest,
+                                      focusOnMount: true, canFocus: { NSApp.keyWindow === model.centerWindow })
+                        .frame(width: 164, height: 28)
+                    Button { query = ""; searchVisible = false } label: {
+                        Image(systemName: "xmark.circle").frame(width: 28, height: 28).contentShape(Rectangle())
+                    }.help(model.text("关闭搜索", "Close Search"))
+                } else {
+                    Button { searchVisible = true } label: { Image(systemName: "magnifyingglass").frame(width: 28, height: 28).contentShape(Rectangle()) }
+                        .accessibilityLabel(model.text("搜索应用", "Search apps"))
+                }
+                installButton
+                Button { model.present(.settings) } label: { Image(systemName: "gearshape").frame(width: 28, height: 28).contentShape(Rectangle()) }
+                    .accessibilityLabel(model.text("设置", "Settings"))
+            }
+            .buttonStyle(.plain)
+        }
+        .onChange(of: model.searchFocusRequest) {
+            if NSApp.keyWindow === model.centerWindow { searchVisible = true }
+        }
+    }
+
+    private var libraryTabs: some View {
+        HStack(spacing: 18) {
+            libraryTab(.all, model.text("全部", "All"))
+            libraryTab(.favorites, model.text("收藏", "Favorites"))
+            libraryTab(.recent, model.text("最近使用", "Recent"))
+            Spacer()
+            Menu {
+                refreshMenu
+                sortMenu
+
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel(model.text("应用库选项", "Library Options"))
+        }
+        .overlay(alignment: .bottom) { WbDivider().allowsHitTesting(false) }
+    }
+
+    private func libraryTab(_ value: AppLibrarySection, _ title: String) -> some View {
+        WbTextTab(title: title, selected: section == value) {
+            section = value
+            model.appLibrarySection = value
+        }
+    }
+
+    @ViewBuilder private var refreshMenu: some View {
+        if !model.devices.isEmpty {
+            Menu {
+                ForEach(model.devices) { engine in
+                    Button {
+                        checkApps(on: engine)
+                    } label: {
+                        Label(catalogLabel(engine), systemImage: engine.running ? "arrow.clockwise" : "play")
+                    }.disabled(model.busy.contains(engine.id) || checkingEngines.contains(engine.id))
+                }
+                Divider()
+                Button(model.text("引擎管理", "Engine Management"), action: openEngines)
+            } label: {
+                Label(model.text("刷新应用列表", "Refresh App List"), systemImage: "arrow.clockwise")
+            }
+            .menuStyle(.borderlessButton).tint(WbColor.textSecondary).fixedSize().font(.caption)
+            .help(model.text("补查或刷新引擎应用", "Check or refresh engine apps"))
+        }
+    }
+
+    @ViewBuilder private var installButton: some View {
+        if !model.devices.isEmpty {
+            Button { model.chooseAppPackages() } label: {
+                Label(model.text("安装应用", "Install Apps"), systemImage: "plus")
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(WbColor.borderDefault))
+            }.buttonStyle(.plain)
+                .disabled(model.installingAppPackages).fixedSize()
+        }
+    }
+
+    private func catalogLabel(_ engine: Device) -> String {
+        let name = model.engineDisplayName(engine)
+        if checkingEngines.contains(engine.id) { return model.text("\(name) · 正在读取…", "\(name) · Checking…") }
+        let cached = model.lastInstalledApps[engine.id] != nil
+        if !engine.running {
+            return cached
+                ? model.text("\(name) · 缓存，启动并刷新", "\(name) · Cached, start and refresh")
+                : model.text("\(name) · 启动并读取应用", "\(name) · Start and load apps")
+        }
+        return cached ? model.text("\(name) · 刷新", "\(name) · Refresh") : model.text("\(name) · 读取应用", "\(name) · Load apps")
+    }
+
+    private func checkApps(on engine: Device) {
+        checkingEngines.insert(engine.id)
+        func fetch() {
+            model.reloadLibraryApps(device: engine.id) { result in
+                checkingEngines.remove(engine.id)
+                if case .failure(let error) = result { model.showError(error) }
+            }
+        }
+        if engine.running { fetch() }
+        else {
+            model.start(engine.id, batchCompletion: { result in
+                switch result {
+                case .success: fetch()
+                case .failure(let error):
+                    checkingEngines.remove(engine.id)
+                    model.showError(error)
+                }
+            })
+        }
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Button { sortByRecent.wrappedValue = false } label: {
+                if !sortByRecent.wrappedValue { Label(model.text("名称", "Name"), systemImage: "checkmark") }
+                else { Text(model.text("名称", "Name")) }
+            }
+            Button { sortByRecent.wrappedValue = true } label: {
+                if sortByRecent.wrappedValue { Label(model.text("最近使用", "Recent"), systemImage: "checkmark") }
+                else { Text(model.text("最近使用", "Recent")) }
+            }
+        } label: {
+            Label(model.text("排序", "Sort"), systemImage: "arrow.up.arrow.down")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+        }.menuStyle(.borderlessButton).tint(WbColor.textSecondary).fixedSize()
+            .help(model.text("应用排序", "Sort apps"))
+    }
+
+    private var unreadEngines: [Device] { model.devices.filter { model.lastInstalledApps[$0.id] == nil } }
+    private var catalogIncomplete: Bool { !unreadEngines.isEmpty }
+
+    private var emptyTitle: String {
+        if !query.isEmpty {
+            return catalogIncomplete
+                ? model.text("已读取的应用中没有匹配项", "No matches among loaded apps")
+                : model.text("没有找到匹配的应用", "No matching apps")
+        }
+        switch section {
+        case .favorites: return model.text("还没有收藏的应用", "No favorite apps yet")
+        case .recent: return model.text("还没有最近使用的应用", "No recent apps yet")
+        default:
+            if !checkingEngines.isEmpty { return model.text("正在读取应用…", "Loading apps…") }
+            return catalogIncomplete ? model.text("应用列表尚未读取", "App list has not been loaded")
+                : model.text("还没有安装应用", "No apps installed yet")
+        }
+    }
+
+    @ViewBuilder private var emptyState: some View {
+        if model.devices.isEmpty {
+            VStack(spacing: 12) {
+                if model.isEmptyDeviceLibrary {
+                    Text(model.text("创建引擎后即可安装应用", "Create an engine to install apps")).font(.headline)
+                    Button(model.text("新建引擎…", "New Engine…"), action: model.openFirstEngineSetup)
+                        .buttonStyle(.borderedProminent)
+                } else if !model.deviceListLoading,
+                          model.deviceListError != nil || model.connectionNeedsRetry {
+                    Text(model.text("无法读取引擎列表", "Could Not Load Engines")).font(.headline)
+                    if let error = model.deviceListError {
+                        Text(error).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
+                    Button(model.text("重新读取引擎", "Retry Loading Engines"), action: model.retryDeviceList)
+                } else {
+                    ProgressView(model.text("正在读取引擎…", "Loading engines…"))
+                        .controlSize(.small)
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            emptyCatalog
+        }
+    }
+
+    private var emptyCatalog: some View {
+        VStack(spacing: 14) {
+            Image(systemName: query.isEmpty ? "square.grid.2x2" : "magnifyingglass")
+                .font(.system(size: 30, weight: .regular))
+                .foregroundStyle(WbColor.textTertiary)
+                .accessibilityHidden(true)
+            Text(emptyTitle).font(.system(size: 16, weight: .semibold))
+            if catalogIncomplete && (section == .all || !query.isEmpty) {
+                if unreadEngines.count == 1, let engine = unreadEngines.first {
+                    Button(catalogLabel(engine)) { checkApps(on: engine) }
+                        .disabled(checkingEngines.contains(engine.id) || model.busy.contains(engine.id))
+                } else { refreshMenu }
+            }
+            if !query.isEmpty, catalogIncomplete {
+                Text(model.text("可从「刷新应用列表」读取其他引擎的应用。", "Use Refresh App List to load apps from other engines."))
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if query.isEmpty && section == .all {
+                Text(catalogIncomplete && model.devices.allSatisfy { !$0.running }
+                     ? model.text("安装应用时会自动启动引擎，也可以先刷新应用列表。", "Installing an app will start the engine. You can also refresh the app list first.")
+                     : model.text("选择或拖入 APK、XAPK、APKM、APKS 安装包。", "Choose or drop APK, XAPK, APKM or APKS packages."))
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            } else if query.isEmpty, section == .favorites {
+                Text(model.text("在应用卡片的「更多」菜单中选择「收藏」。", "Choose Favorite from an app card’s More menu."))
+                    .font(.callout).foregroundStyle(.secondary)
+                Button(model.text("浏览全部", "Browse All")) { section = .all }
+            } else if query.isEmpty {
+                Text(model.text("最近打开的应用会显示在这里。", "Recently opened apps appear here."))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, 36)
+    }
+
+    @ViewBuilder private func appCard(_ entry: LibraryApp, single: Bool, height: CGFloat) -> some View {
+        if let device = target(entry) {
+            let opening = appWindows.isOpening(device: device.id, package: entry.id)
+            let running = appWindows.hasWindow(device: device.id, package: entry.id)
+            let otherWindows = entry.devices.filter {
+                $0.id != device.id && appWindows.hasWindow(device: $0.id, package: entry.id)
+            }
+            ZStack(alignment: .topTrailing) {
+                GeometryReader { size in
+                    ZStack(alignment: .leading) {
+                        bannerArt(entry.app, size: size.size)
+                        LinearGradient(colors: [.black.opacity(0.60), .black.opacity(0.34), .clear],
+                                       startPoint: .leading, endPoint: .trailing)
+                        VStack(alignment: .leading, spacing: single ? 10 : 6) {
+                            Text(entry.app.name)
+                                .font(.system(size: single ? 39 : 24, weight: .semibold, design: .serif))
+                                .lineLimit(2).minimumScaleFactor(0.8)
+                            Text(model.engineDisplayName(device)).font(.callout)
+                            if otherWindows.count == 1, let engine = otherWindows.first {
+                                Button(model.text("返回 ", "Return to ") + model.engineDisplayName(engine)) {
+                                    model.openSeparateAppWindow(entry.app, device: engine.id)
+                                }
+                            } else if otherWindows.count > 1 {
+                                Menu(model.text("返回其他分身", "Return to Other Instance")) {
+                                    ForEach(otherWindows) { engine in
+                                        Button(model.engineDisplayName(engine)) { model.openSeparateAppWindow(entry.app, device: engine.id) }
+                                    }
+                                }.fixedSize()
+                            }
+                            Button { model.openSeparateAppWindow(entry.app, device: device.id) } label: {
+                                Label(opening ? model.text("正在启动", "Starting") :
+                                        running ? model.text("返回窗口", "Return to Window") : (entry.devices.count > 1 ? model.text("启动 ", "Launch ") + model.engineDisplayName(device) : model.text("启动", "Launch")),
+                                      systemImage: running ? "macwindow" : "play.fill")
+                                    .font(.system(size: single ? 15 : 13, weight: .semibold))
+                                    .padding(.horizontal, single ? 17 : 12).padding(.vertical, 6)
+                                    .background(single ? WbColor.accent : .black.opacity(0.28), in: RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(single ? 0.2 : 0.8)))
+                            }
+                            .buttonStyle(.plain).disabled(model.busy.contains(device.id) || opening)
+                            .padding(.top, single ? 9 : 4)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: size.size.width * 0.68, alignment: .leading)
+                        .padding(.leading, single ? 36 : 22)
+                    }
+                }
+                .frame(height: height)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .contentShape(RoundedRectangle(cornerRadius: 10))
+                Menu { appActions(entry) } label: {
+                    Image(systemName: "ellipsis").foregroundStyle(.white)
+                        .frame(width: 26, height: 24).background(.black.opacity(0.45), in: Capsule())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel(model.text("\(entry.app.name)的更多操作", "More actions for \(entry.app.name)"))
+                .padding(8)
+            }
+            .contextMenu { appActions(entry) }
+        }
+    }
+
+    @ViewBuilder private func bannerArt(_ app: AndroidApp, size: CGSize) -> some View {
+        if let path = app.banner, let image = WbImageCache.image(atPath: path) {
+            Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
+                .frame(width: size.width, height: size.height).clipped()
+        } else {
+            ZStack(alignment: .trailing) {
+                (WbImageCache.coverTint(atPath: app.icon) ?? WbColor.accent)
+                    .overlay(.black.opacity(0.28))
+                WbAppIcon(symbol: WbIcon.appEmpty, imagePath: app.icon, size: min(108, size.height * 0.68, size.width * 0.26))
+                    .padding(.trailing, size.width * 0.08)
+            }
+        }
+    }
+
+    @ViewBuilder private func appActions(_ entry: LibraryApp) -> some View {
+        if let device = target(entry) {
+            Button(model.text("打开默认分身 · \(model.engineDisplayName(device))", "Open Default · \(model.engineDisplayName(device))")) {
+                model.openSeparateAppWindow(entry.app, device: device.id)
+            }
+            let openInstances = entry.devices.filter { $0.id != device.id && appWindows.hasWindow(device: $0.id, package: entry.id) }
+            ForEach(openInstances) { engine in
+                Button(model.text("返回 \(model.engineDisplayName(engine))", "Return to \(model.engineDisplayName(engine))")) {
+                    model.openSeparateAppWindow(entry.app, device: engine.id)
+                }
+            }
+            Button(model.text("新建分身", "New Instance")) { model.createAppInstance(entry.app, source: device) }
+                .disabled(model.creatingAppInstance)
+            Divider()
+            Button(model.text("管理应用与分身…", "Manage App & Instances…")) { selectedApp = entry }
+            Button(model.favoritePackages.contains(entry.id) ? model.text("取消收藏", "Remove Favorite") : model.text("收藏", "Favorite")) { model.toggleFavorite(entry.id) }
+        }
+    }
+
+}
+
+private struct AppLibraryDetail: View {
+    @ObservedObject var model: CenterModel
+    let entry: LibraryApp
+    let back: () -> Void
+    private var instances: [Device] {
+        model.devices.filter { model.lastInstalledApps[$0.id]?.contains(where: { $0.package == entry.id }) == true }
+    }
+    private var device: Device? { instances.first { $0.id == model.appPreferredDevices[entry.id] } ?? instances.first }
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Button(model.text("返回应用库", "Back to App Library"), systemImage: "chevron.left", action: back)
+                    .keyboardShortcut(.cancelAction)
+                HStack(spacing: 16) {
+                    WbAppIcon(symbol: WbIcon.appEmpty, imagePath: entry.app.icon, size: 64)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.app.name).font(.windowHeading).lineLimit(1).help(entry.app.name)
+                        Text(entry.app.package).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(entry.app.package).textSelection(.enabled)
+                    }
+                }
+                HStack {
+                    Text(model.text("分身", "Instances")).font(.headline)
+                    Spacer()
+                    if let device {
+                        Button(model.text("新建分身", "New Instance")) { model.createAppInstance(entry.app, source: device) }
+                            .buttonStyle(WbPillButtonStyle()).disabled(model.creatingAppInstance)
+                    }
+                }
+                if instances.isEmpty {
+                    Text(model.text("此应用已没有已安装的分身。", "This app has no installed instances.")).foregroundStyle(.secondary)
+                }
+                VStack(spacing: 0) {
+                    ForEach(instances) { engine in
+                        instanceRow(engine, isDefault: device?.id == engine.id)
+                        if engine.id != instances.last?.id { Divider() }
+                    }
+                }
+                if device != nil {
+                    VStack(spacing: 0) {
+                        WbFormRow(label: model.text("窗口标题栏", "Window Title Bar")) {
+                            Picker(model.text("窗口标题栏", "Window Title Bar"), selection: Binding(
+                                get: { model.appTitlebarStyles[entry.id] ?? "" },
+                                set: { model.setAppTitlebarStyle(entry.id, style: $0.isEmpty ? nil : $0) }
+                            )) {
+                                Text(model.text("跟随全局默认", "Use Global Default")).tag("")
+                                Text(model.text("悬浮标题栏", "Floating Title Bar")).tag("floating")
+                                Text(model.text("系统标题栏", "System Title Bar")).tag("system")
+                            }.labelsHidden().wbDropdownStyle().frame(width: 200)
+                        }
+                    }
+                }
+            }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func instanceRow(_ engine: Device, isDefault: Bool) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.engineDisplayName(engine)).font(.body.weight(.medium)).lineLimit(2)
+                Text(engine.statusText(language: model.language)).font(.caption).foregroundStyle(.secondary)
+            }
+            if isDefault {
+                Text(model.text("默认", "Default")).font(.caption.weight(.medium))
+                    .foregroundStyle(WbColor.accentText)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(WbColor.accentContainer, in: Capsule())
+            }
+            Spacer(minLength: 6)
+            Button(model.text("打开", "Open")) { model.openSeparateAppWindow(entry.app, device: engine.id) }
+                .buttonStyle(WbPillButtonStyle()).disabled(model.busy.contains(engine.id))
+            Button(model.text("设为默认", "Set Default")) { model.setPreferredAppDevice(entry.id, device: engine.id) }
+                .buttonStyle(WbPillButtonStyle()).disabled(isDefault)
+            Menu {
+                Button(model.text("键位设置…", "Key Mapping…")) { model.avoAppWindows.openMapping(entry.app, device: engine.id) }
+                Button(model.text("显示 Mac 应用入口", "Show Mac App Shortcut")) {
+                    AvoAppShortcuts.reveal(model.lastInstalledApps[engine.id] ?? [], device: engine.id, package: entry.id) { result in
+                        switch result {
+                        case .success(let path): NSWorkspace.shared.activateFileViewerSelecting([path])
+                        case .failure(let error): model.showError(error)
+                        }
+                    }
+                }
+                Divider()
+                Button(model.text("卸载…", "Uninstall…"), role: .destructive) { model.uninstallLibraryApp(entry.app, device: engine) }
+                    .disabled(model.busy.contains(engine.id))
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel(model.text("\(engine.name)分身操作", "Actions for \(engine.name) instance"))
+        }.padding(.vertical, 10)
+    }
+}
+
+extension CenterModel {
+    func engineDisplayName(_ engine: Device) -> String {
+        for prefix in ["我的安卓手机 ", "My Android phone "] where engine.name.hasPrefix(prefix) {
+            let number = engine.name.dropFirst(prefix.count)
+            guard !number.isEmpty, number.allSatisfy({ $0.isASCII && $0.isNumber }) else { break }
+            if engine.id == sharedAppEngineID { return text("默认引擎", "Default Engine") }
+            return text("引擎 \(number)", "Engine \(number)")
+        }
+        return engine.name
+    }
+
+    func appInstanceLabel(_ engine: Device) -> String { engineDisplayName(engine) }
+
+    func createAppInstance(_ app: AndroidApp, source: Device) {
+        guard !creatingAppInstance else { showError(text("正在创建分身。", "An instance is being created.")); return }
+        guard let image = source.image.path else {
+            showError(text("无法读取引擎镜像，不能创建分身。", "Cannot create an instance without the engine image."))
+            return
+        }
+        creatingAppInstance = true
+        notice = text("正在准备应用分身…", "Preparing app instance…")
+        var createdEngine: Device?
+        func finish(_ error: Error? = nil) {
+            self.creatingAppInstance = false
+            self.notice = ""
+            if let error {
+                let detail = self.readable(error)
+                guard let createdEngine else { self.showError(detail); return }
+                let alert = NSAlert()
+                let name = self.engineDisplayName(createdEngine)
+                alert.messageText = self.text("分身创建未完成", "Instance creation incomplete")
+                alert.informativeText = self.text("\(detail)\n引擎“\(name)”已保留。", "\(detail)\nThe engine ‘\(name)’ was kept.")
+                alert.addButton(withTitle: self.text("查看 \(name)", "View \(name)"))
+                alert.addButton(withTitle: self.text("关闭", "Close"))
+                if alert.runOwnedModal() == .alertFirstButtonReturn {
+                    self.showAllDevices()
+                    self.select(createdEngine.id)
+                }
+            }
+        }
+        call("device.details", ["device": source.id]) { result in
+            do {
+                let details = try self.decode(result.get(), as: Details.self)
+                let config = details.config
+                var number = 2
+                func instanceName() -> String { self.text("\(app.name) 分身 \(number)", "\(app.name) Instance \(number)") }
+                while self.devices.contains(where: { $0.name == instanceName() }) { number += 1 }
+                let alert = NSAlert()
+                alert.messageText = self.text("为 \(app.name) 创建分身？", "Create an instance of \(app.name)?")
+                let sourceName = self.engineDisplayName(source)
+                let ram = Int(config["hw.ramSize"] ?? "") ?? 3072
+                let cpus = Int(config["hw.cpu.ncore"] ?? "") ?? 4
+                let disk = details.data_mib ?? 8192
+                alert.informativeText = self.text(
+                    "将创建一台独立引擎（\(cpus) 核，\(ram) MiB 内存，\(disk) MiB 数据盘），启动新引擎和来源引擎“\(sourceName)”，并复制安装应用。新分身使用独立数据，可能需要重新登录或下载资源。",
+                    "A separate engine (\(cpus) cores, \(ram) MiB RAM, \(disk) MiB data disk) will be created. The new engine and its source, \(sourceName), will start to copy the app. The instance has separate data and may require signing in or downloading resources again.")
+                let nameField = NSTextField(string: instanceName())
+                nameField.frame.size = NSSize(width: 290, height: 24)
+                nameField.setAccessibilityLabel(self.text("新引擎名称", "New engine name"))
+                alert.accessoryView = nameField
+                alert.addButton(withTitle: self.text("创建分身", "Create Instance"))
+                alert.addButton(withTitle: self.text("取消", "Cancel"))
+                guard alert.runOwnedModal() == .alertFirstButtonReturn else { finish(); return }
+                let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else {
+                    finish(CenterMessageError(message: self.text("请输入新引擎名称。", "Enter a name for the new engine.")))
+                    return
+                }
+                self.notice = self.text("正在创建引擎 \(name)…", "Creating engine \(name)…")
+                let params: [String: Any] = [
+                    "name": name, "image": image, "profile": source.profile,
+                    "ram_mb": Int(config["hw.ramSize"] ?? "") ?? 3072,
+                    "cpus": Int(config["hw.cpu.ncore"] ?? "") ?? 4,
+                    "data_mb": details.data_mib ?? 8192,
+                    "width": Int(config["hw.lcd.width"] ?? "") ?? 720,
+                    "height": Int(config["hw.lcd.height"] ?? "") ?? 1280,
+                    "density": Int(config["hw.lcd.density"] ?? "") ?? 320,
+                    "root_mode": source.root.mode, "audio": details.audio_enabled ?? true,
+                ]
+                self.call("device.create", params) { result in
+                    do {
+                        let instance = try self.decode(result.get(), as: Device.self)
+                        createdEngine = instance
+                        self.notice = self.text("正在启动分身所需的引擎…", "Starting the engines for the new instance…")
+                        if !self.devices.contains(where: { $0.id == instance.id }) { self.devices.append(instance) }
+                        self.call("audio.output.get", ["device": source.id]) { muteResult in
+                            do {
+                                guard let muted = (try muteResult.get() as? [String: Any])?["muted"] as? Bool else {
+                                    throw CenterMessageError(message: self.text("无法读取引擎静音状态。", "Could not read the engine mute setting."))
+                                }
+                                self.call("audio.output.set", ["device": instance.id, "muted": muted]) { setResult in
+                                    guard case .success = setResult else { if case .failure(let error) = setResult { finish(error) }; return }
+                                    self.start(source.id, batchCompletion: { sourceResult in
+                                        guard case .success = sourceResult else { if case .failure(let error) = sourceResult { finish(error) }; return }
+                                        self.start(instance.id, batchCompletion: { targetResult in
+                                            guard case .success = targetResult else { if case .failure(let error) = targetResult { finish(error) }; return }
+                                            self.notice = self.text("正在安装应用分身…", "Installing app instance…")
+                                            self.call("app.copy_install", ["device": source.id, "target": instance.id, "package": app.package]) { result in
+                                                switch result {
+                                                case .failure(let error): finish(error)
+                                                case .success:
+                                                    self.rememberApps([app], device: instance.id)
+                                                    self.refresh()
+                                                    finish()
+                                                    self.openSeparateAppWindow(app, device: instance.id)
+                                                }
+                                            }
+                                        })
+                                    })
+                                }
+                            } catch { finish(error) }
+                        }
+                    } catch { finish(error) }
+                }
+            } catch { finish(error) }
+        }
+    }
+
+    /// Existing installations keep their current instance as the shared engine.
+    /// Once chosen, do not silently switch to another instance if it disappears.
+    private func sharedAppEngine() -> Device? {
+        if let id = sharedAppEngineID { return devices.first { $0.id == id } }
+        return devices.first(where: { $0.id == selected }) ?? devices.first
+    }
+
+    func setSharedAppEngine(_ id: String) {
+        sharedAppEngineID = id.isEmpty ? nil : id
+        UserDefaults.standard.set(sharedAppEngineID, forKey: "appLibrarySharedEngine")
+    }
+
+    func reloadLibraryApps(device: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        call("app.list", ["device": device]) { result in
+            completion(Result {
+                let list = try self.decode(result.get(), as: AppList.self)
+                self.rememberApps(list.apps, device: device)
+            })
+        }
+    }
+
+    func chooseAppPackages(device: String? = nil) {
+        guard !devices.isEmpty else {
+            if isEmptyDeviceLibrary { openFirstEngineSetup() }
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = PlayerDrop.packageTypes
+        panel.message = text("选择 APK、XAPK、APKM 或 APKS。安装时将按需启动目标引擎。", "Choose APK, XAPK, APKM or APKS files. The target engine will start if needed.")
+        guard panel.runOwnedModal() == .OK else { return }
+        installAppPackages(panel.urls, preferredDevice: device)
+    }
+
+    func uninstallLibraryApp(_ app: AndroidApp, device: Device) {
+        let alert = NSAlert()
+        alert.messageText = text("卸载 \(app.name)？", "Uninstall \(app.name)?")
+        let target = engineDisplayName(device)
+        alert.alertStyle = .warning
+        alert.informativeText = text("将删除“\(target)”中的 \(app.name) 及其数据。", "This removes \(app.name) and its data from \(target).")
+        alert.addButton(withTitle: text("取消", "Cancel"))
+        alert.addButton(withTitle: text("卸载", "Uninstall")).keyEquivalent = ""
+        guard alert.runOwnedModal() == .alertSecondButtonReturn else { return }
+        start(device.id, batchCompletion: { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error): self.showError(error)
+            case .success:
+                self.operation("app.uninstall", id: device.id, params: ["package": app.package], then: { [weak self] in
+                    guard let self, let installed = self.lastInstalledApps[device.id] else { return }
+                    self.rememberApps(installed.filter { $0.package != app.package }, device: device.id)
+                })
+            }
+        })
+    }
+
+    func receiveAppPackages(_ providers: [NSItemProvider], preferredDevice: String? = nil) -> Bool {
+        guard !providers.isEmpty, !devices.isEmpty else { return false }
+        var packages: [URL] = []
+        var skipped: [String] = []
+        func read(_ index: Int) {
+            guard index < providers.count else {
+                installAppPackages(packages, preferredDevice: preferredDevice, skipped: skipped)
+                return
+            }
+            providers[index].loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                DispatchQueue.main.async {
+                    if let url, url.isFileURL, PlayerDrop.isPackage(url) {
+                        packages.append(url)
+                    } else {
+                        skipped.append(url?.lastPathComponent ?? providers[index].suggestedName
+                                       ?? self.text("文件 \(index + 1)", "File \(index + 1)"))
+                    }
+                    read(index + 1)
+                }
+            }
+        }
+        read(0)
+        return true
+    }
+
+    func installAppPackages(_ packages: [URL], preferredDevice: String? = nil,
+                            skipped: [String] = [], presentingWindow: NSWindow? = nil, completion: (() -> Void)? = nil) {
+        guard !packages.isEmpty else {
+            if !skipped.isEmpty {
+                showError(text("没有可安装的文件：", "No supported packages: ") + skipped.joined(separator: ", "))
+            }
+            completion?()
+            return
+        }
+        guard !installingAppPackages else { showError(text("已有应用正在安装。", "An app installation is already in progress.")); completion?(); return }
+        let candidates = devices
+        guard let first = candidates.first else {
+            showError(text("请先创建引擎，再安装应用。", "Create an engine before installing apps."))
+            completion?()
+            return
+        }
+        let explicitTarget = preferredDevice.flatMap { id in candidates.first { $0.id == id } }
+        let suggested = explicitTarget ?? sharedAppEngine() ?? first
+        let unavailableDefault = sharedAppEngineID != nil && sharedAppEngine() == nil
+        let chooseTarget = explicitTarget == nil && (candidates.count > 1 || preferredDevice != nil || unavailableDefault)
+        let owner = presentingWindow ?? NSApp.keyWindow?.sheetParent ?? NSApp.keyWindow ?? centerWindow
+        func presentInstallAlert(_ alert: NSAlert, completion: @escaping (NSApplication.ModalResponse) -> Void) {
+            if let window = owner ?? centerWindow { alert.beginSheetModal(for: window, completionHandler: completion) }
+            else { completion(alert.runOwnedModal()) }
+        }
+        if chooseTarget || !skipped.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = text("确认安装应用", "Confirm App Installation")
+            let ignored = skipped.joined(separator: "\n")
+            let summary = [text("将安装 \(packages.count) 个应用", "\(packages.count) apps to install"),
+                           skipped.isEmpty ? nil : text("将跳过不支持的文件：", "Unsupported files will be skipped:") + "\n" + ignored]
+                .compactMap { $0 }.joined(separator: "\n\n")
+            alert.informativeText = (preferredDevice != nil || unavailableDefault) && explicitTarget == nil
+                ? text("原目标引擎不可用。", "The previous target engine is unavailable.")
+                : text("目标引擎将在需要时启动。", "The target engine will start if needed.")
+            let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 380, height: 160))
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 8
+            stack.addArrangedSubview(NSTextField(labelWithString: text("安装到", "Install to")))
+            let picker = NSPopUpButton()
+            let titles = candidates.map(engineDisplayName)
+            let duplicateTitles = Set(titles).count < titles.count
+            for (index, title) in titles.enumerated() {
+                picker.addItem(withTitle: duplicateTitles ? "\(index + 1). \(title)" : title)
+                picker.lastItem?.representedObject = candidates[index].id
+            }
+            picker.selectItem(at: candidates.firstIndex(where: { $0.id == suggested.id }) ?? 0)
+            picker.isEnabled = explicitTarget == nil && candidates.count > 1
+            stack.addArrangedSubview(picker)
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            let list = NSTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 105))
+            list.font = .systemFont(ofSize: 13)
+            list.string = summary
+            list.isEditable = false
+            list.isVerticallyResizable = true
+            list.autoresizingMask = [.width]
+            scroll.documentView = list
+            stack.addArrangedSubview(scroll)
+            scroll.widthAnchor.constraint(equalToConstant: 380).isActive = true
+            scroll.heightAnchor.constraint(equalToConstant: 105).isActive = true
+            alert.accessoryView = stack
+            alert.addButton(withTitle: text("安装", "Install"))
+            alert.addButton(withTitle: text("取消", "Cancel"))
+            presentInstallAlert(alert) { response in
+                guard response == .alertFirstButtonReturn, let id = picker.selectedItem?.representedObject as? String,
+                      let engine = self.devices.first(where: { $0.id == id }) else { completion?(); return }
+                begin(engine)
+            }
+        } else { begin(suggested) }
+        func begin(_ engine: Device) {
+        guard !installingAppPackages else { showError(text("已有应用正在安装。", "An installation is in progress.")); completion?(); return }
+            let id = engine.id
+            let target = engineDisplayName(engine)
+            var results: [(source: URL, package: String?, name: String?, error: String?)] = []
+
+            func showProgress(_ title: String, index: Int? = nil, detail: String? = nil, fraction: Double? = nil) {
+                let position = index.map { "\($0 + 1)/\(packages.count)" }
+                let subtitle = [target, position, detail].compactMap { $0 }.joined(separator: " · ")
+                appInstallation = AppInstallationProgress(title: title, detail: subtitle,
+                                                           fraction: fraction.map { min(max($0, 0), 1) })
+            }
+
+            func displayName(_ result: (source: URL, package: String?, name: String?, error: String?)) -> String {
+                if let package = result.package,
+                   let app = lastInstalledApps[id]?.first(where: { $0.package == package && $0.name != package }) {
+                    return app.name
+                }
+                if let name = result.name, name != result.package, !name.isEmpty { return name }
+                return result.source.lastPathComponent
+            }
+
+            func refreshAfterInstall() {
+                showProgress(text("正在刷新应用列表…", "Refreshing app list…"))
+                reloadLibraryApps(device: id) { result in finish(refreshResult: result) }
+            }
+
+            func finish(refreshResult: Result<Void, Error>? = nil) {
+                appInstallation = nil
+                let failed = results.filter { $0.error != nil }.map(\.source)
+                let alert = NSAlert()
+                alert.messageText = text("\(target) 的安装结果", "Installation Results for \(target)")
+                let openApp: AndroidApp?
+                if packages.count == 1, failed.isEmpty, let package = results.first?.package {
+                    openApp = AndroidApp(package: package, name: displayName(results[0]),
+                                         icon: lastInstalledApps[id]?.first { $0.package == package }?.icon)
+                } else { openApp = nil }
+                let names = results.map(displayName)
+                let nameCounts = Dictionary(grouping: names, by: { $0 }).mapValues(\.count)
+                let summary = zip(results, names).map { result, name in
+                    let filename = result.source.lastPathComponent
+                    let label = nameCounts[name, default: 0] > 1 && filename != name ? "\(name) (\(filename))" : name
+                    return label + " · " + (result.error ?? text("已安装", "Installed"))
+                }.joined(separator: "\n")
+                let refreshMessage: String?
+                let refreshFailed: Bool
+                switch refreshResult {
+                case .success?:
+                    refreshMessage = text("应用列表已更新。", "App list updated.")
+                    refreshFailed = false
+                case .failure(let error)?:
+                    refreshMessage = text("应用列表更新失败：", "Could not update the app list: ") + readable(error)
+                    refreshFailed = true
+                    alert.alertStyle = .warning
+                case nil:
+                    refreshMessage = nil
+                    refreshFailed = false
+                }
+                if failed.isEmpty && !refreshFailed {
+                    notice = text("\(target) 已安装 \(results.count) 个应用。", "Installed \(results.count) apps on \(target).")
+                    completion?()
+                    return
+                }
+                if results.count <= 3 {
+                    alert.informativeText = [summary, refreshMessage].compactMap { $0 }.joined(separator: "\n\n")
+                } else {
+                    alert.informativeText = refreshMessage ?? ""
+                    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 180))
+                    let list = NSTextView(frame: scroll.bounds)
+                    list.font = .systemFont(ofSize: 13)
+                    list.string = summary
+                    list.isEditable = false
+                    list.isVerticallyResizable = true
+                    list.autoresizingMask = [.width]
+                    scroll.documentView = list
+                    scroll.hasVerticalScroller = true
+                    alert.accessoryView = scroll
+                }
+                alert.addButton(withTitle: text("关闭", "Close"))
+                var followUps: [() -> Void] = []
+                if refreshFailed {
+                    alert.addButton(withTitle: text("重新读取此引擎", "Reload This Engine"))
+                    followUps.append(refreshAfterInstall)
+                }
+                if !failed.isEmpty {
+                    alert.addButton(withTitle: text("重试失败项", "Retry Failed Items"))
+                    followUps.append { self.installAppPackages(failed, preferredDevice: id, presentingWindow: owner, completion: completion) }
+                }
+                if let openApp {
+                    alert.addButton(withTitle: text("打开 \(openApp.name)", "Open \(openApp.name)"))
+                    followUps.append { self.openSeparateAppWindow(openApp, device: id); completion?() }
+                }
+                presentInstallAlert(alert) { response in
+                    let index = response.rawValue - NSApplication.ModalResponse.alertSecondButtonReturn.rawValue
+                    if followUps.indices.contains(index) { followUps[index]() } else { completion?() }
+                }
+            }
+            func install(_ index: Int) {
+                guard index < packages.count else {
+                    guard results.contains(where: { $0.error == nil }) else { finish(); return }
+                    refreshAfterInstall()
+                    return
+                }
+                let source = packages[index]
+                let staged = FileManager.default.temporaryDirectory.appendingPathComponent("miko-install-\(UUID().uuidString).\(source.pathExtension)")
+                var identifiedPackage: String?
+                var appName: String?
+                func complete(error: String? = nil) {
+                    try? FileManager.default.removeItem(at: staged)
+                    results.append((source, identifiedPackage, appName, error))
+                    install(index + 1)
+                }
+                showProgress(text("正在读取安装包…", "Reading app package…"), index: index)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let access = source.startAccessingSecurityScopedResource()
+                    defer { if access { source.stopAccessingSecurityScopedResource() } }
+                    let copied = Result { try FileManager.default.copyItem(at: source, to: staged) }
+                    DispatchQueue.main.async {
+                        switch copied {
+                        case .failure(let error): complete(error: self.readable(error))
+                        case .success:
+                            self.call("app.inspect", ["apk": staged.path, "language": self.language == 0 ? "en" : "zh"]) { inspection in
+                                let info = (try? inspection.get()) as? [String: Any]
+                                let package = info?["package"] as? String
+                                identifiedPackage = package
+                                appName = info?["name"] as? String
+                                let title = appName.map { self.text("正在安装 \($0)…", "Installing \($0)…") }
+                                    ?? self.text("正在安装应用…", "Installing app…")
+                                showProgress(title, index: index)
+                                let params: [String: Any] = ["apk": staged.path, "replace": true]
+                                let installProgress: BatchDeviceOperations.Progress = { message, _, fraction in
+                                    let step = OperationMessages.progress(message, language: self.language)
+                                    showProgress(title, index: index, detail: step.isEmpty ? nil : step, fraction: fraction)
+                                }
+                                func useInstalledPackage(_ value: Any) {
+                                    identifiedPackage = (value as? [String: Any])?["package"] as? String ?? identifiedPackage
+                                }
+                                self.operation("file.install", id: id, params: params, batchProgress: installProgress, batchCompletion: { result in
+                                    switch result {
+                                    case .success: complete()
+                                    case .failure(let error):
+                                        guard let package, CenterModel.isSignatureMismatch(error.localizedDescription) else {
+                                            complete(error: self.readable(error))
+                                            return
+                                        }
+                                        let conflictName = self.lastInstalledApps[id]?.first { $0.package == package && $0.name != package }?.name
+                                            ?? appName ?? self.text("此应用", "This App")
+                                        let alert = NSAlert()
+                                        alert.alertStyle = .warning
+                                        alert.messageText = self.text("\(conflictName) 的签名不一致", "\(conflictName) Signatures Do Not Match")
+                                        alert.informativeText = self.text("继续会先卸载“\(target)”中的 \(conflictName)，并永久删除该应用的数据。",
+                                                                          "Continuing uninstalls \(conflictName) from \(target) and permanently removes its data.")
+                                        alert.addButton(withTitle: self.text("取消", "Cancel"))
+                                        alert.addButton(withTitle: self.text("卸载并重新安装", "Uninstall and Reinstall")).keyEquivalent = ""
+                                        presentInstallAlert(alert) { response in
+                                        guard response == .alertSecondButtonReturn else {
+                                            complete(error: self.text("已取消签名冲突处理", "Signature conflict replacement cancelled"))
+                                            return
+                                        }
+                                        self.operation("app.uninstall", id: id, params: ["package": package], batchCompletion: { removed in
+                                            switch removed {
+                                            case .failure(let error): complete(error: self.readable(error))
+                                            case .success:
+                                                self.operation("file.install", id: id, params: params, batchProgress: installProgress, batchCompletion: { retry in
+                                                    switch retry {
+                                                    case .success: complete()
+                                                    case .failure(let error): complete(error: self.readable(error))
+                                                    }
+                                                }, valueCompletion: useInstalledPackage)
+                                            }
+                                        })
+                                        }
+                                    }
+                                }, valueCompletion: useInstalledPackage)
+                            }
+                        }
+                    }
+                }
+            }
+            let bootTitle = engine.running
+                ? text("正在连接引擎以安装应用…", "Connecting to the engine to install apps…")
+                : text("正在启动引擎以安装应用…", "Starting the engine to install apps…")
+            showProgress(bootTitle)
+            start(id, batchProgress: { message, _, fraction in
+                let step = OperationMessages.progress(message, language: self.language)
+                showProgress(bootTitle, detail: step.isEmpty ? nil : step, fraction: fraction)
+            }, batchCompletion: { result in
+                switch result {
+                case .failure(let error):
+                    results = packages.map { ($0, nil, nil, self.readable(error)) }
+                    finish()
+                case .success:
+                    install(0)
+                }
+            })
+        }
+    }
+}

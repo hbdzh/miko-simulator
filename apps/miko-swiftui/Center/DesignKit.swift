@@ -18,7 +18,7 @@ struct WbPillButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let compact = controlSize == .small || controlSize == .mini
-        let foreground = prominent ? WbColor.raised
+        let foreground = prominent ? WbColor.accentOnAccent
             : (configuration.role == .destructive ? WbColor.negative : WbColor.textPrimary)
         configuration.label
             .font(.system(size: compact ? 11 : 12, weight: .medium))
@@ -26,15 +26,15 @@ struct WbPillButtonStyle: ButtonStyle {
             .padding(.horizontal, compact ? 10 : 14)
             .padding(.vertical, compact ? 4 : 6)
             .background(
-                prominent ? AnyShapeStyle(WbColor.textPrimary) : AnyShapeStyle(Color.primary.opacity(0.035)),
-                in: Capsule()
+                prominent ? WbColor.accent : WbColor.control,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
             .overlay(
-                Capsule()
-                    .strokeBorder(prominent ? .clear : WbColor.borderDefault.opacity(0.8), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(prominent ? .clear : WbColor.borderSubtle, lineWidth: 0.5)
             )
             .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1.0) : 0.45)
-            .contentShape(Capsule())
+            .contentShape(RoundedRectangle(cornerRadius: 7))
     }
 }
 
@@ -68,9 +68,9 @@ struct WbSegmentedControl<Value: Hashable>: View {
                         if !iconOnly { Text(option.title).lineLimit(1) }
                     }
                     .font(.system(size: fontSize, weight: .medium))
-                    .foregroundStyle(selected ? Color(nsColor: .alternateSelectedControlTextColor) : WbColor.textPrimary)
+                    .foregroundStyle(selected ? WbColor.accentOnAccent : WbColor.textPrimary)
                     .frame(maxWidth: .infinity, minHeight: segmentHeight)
-                    .background(selected ? Color(nsColor: .controlAccentColor).opacity(0.88) : .clear,
+                    .background(selected ? WbColor.accent : .clear,
                                 in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .contentShape(Rectangle())
                 }
@@ -92,32 +92,24 @@ struct WbSegmentedControl<Value: Hashable>: View {
             default: break
             }
         }
-        if #available(macOS 26.0, *) {
-            segments.glassEffect(.regular, in: shape)
-        } else {
-            segments.background(.regularMaterial, in: shape)
-        }
+        segments.background(WbColor.control, in: shape)
     }
 }
 
 // MARK: - Surfaces
 
-/// Shared translucent card used throughout the app.
+/// Shared opaque card used throughout the app.
 struct WbCardMaterial: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var radius: CGFloat = 16
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let dark = colorScheme == .dark
         content
             .background {
-                shape.fill(reduceTransparency ? Color(nsColor: .windowBackgroundColor) : Color.white.opacity(dark ? 0.08 : 0.36))
-                    .shadow(color: .black.opacity(dark ? 0.10 : 0.08), radius: 12, y: 5)
+                shape.fill(WbColor.raised)
                     .allowsHitTesting(false)
             }
-            .overlay(shape.strokeBorder(dark ? Color.white.opacity(0.16) : Color.black.opacity(0.12)).allowsHitTesting(false))
+            .overlay(shape.strokeBorder(WbColor.borderDefault).allowsHitTesting(false))
     }
 }
 
@@ -125,19 +117,6 @@ extension View {
     /// Native, borderless menu picker; keeps standard keyboard and accessibility behavior.
     func wbDropdownStyle() -> some View {
         pickerStyle(.menu).buttonStyle(.borderless).controlSize(.regular)
-    }
-}
-
-/// A raised card: the base material for panels and sheets.
-struct WbCard<Content: View>: View {
-    var padding: CGFloat = WbSpace.lg
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        content()
-            .padding(padding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .modifier(WbCardMaterial())
     }
 }
 
@@ -162,17 +141,6 @@ struct WbDivider: View {
 }
 
 // MARK: - Headers and labels
-
-/// Small uppercase-style label above a group of rows.
-struct WbGroupLabel: View {
-    var text: String
-    var body: some View {
-        Text(text)
-            .wbFont(WbType.label)
-            .foregroundStyle(WbColor.textSecondary)
-            .padding(.leading, WbSpace.xxs)
-    }
-}
 
 /// A card header: title on the left, an optional trailing control on the right.
 struct WbCardHeader<Trailing: View>: View {
@@ -236,6 +204,16 @@ struct WbStatusLabel: View {
 /// from every view body evaluation.
 private final class WbCachedImage: NSObject {
     let image: NSImage?
+    lazy var coverTint: Color? = {
+        guard let image, let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let pixel = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1,
+                                           bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                           isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: pixel)?.cgContext else { return nil }
+        context.interpolationQuality = .high
+        context.draw(source, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return pixel.colorAt(x: 0, y: 0).map { Color(nsColor: $0) }
+    }()
 
     init(_ image: NSImage?) {
         self.image = image
@@ -259,28 +237,26 @@ enum WbImageCache {
     /// An image at an absolute file path, or `nil` when the file is missing or
     /// not a decodable image. Misses are cached too.
     static func image(atPath path: String) -> NSImage? {
+        file(atPath: path).image
+    }
+
+    @MainActor static func coverTint(atPath path: String?) -> Color? {
+        path.flatMap { file(atPath: $0).coverTint }
+    }
+
+    private static func file(atPath path: String) -> WbCachedImage {
         cachedImage(for: "file:\(path)") {
             NSImage(contentsOfFile: path)
         }
     }
 
-    /// A PNG in the main bundle, by resource name without the extension.
-    static func image(named name: String) -> NSImage? {
-        cachedImage(for: "resource:\(name)") {
-            guard let url = Bundle.main.url(forResource: name, withExtension: "png") else {
-                return nil
-            }
-            return NSImage(contentsOf: url)
-        }
-    }
-
-    private static func cachedImage(for key: String, load: () -> NSImage?) -> NSImage? {
+    private static func cachedImage(for key: String, load: () -> NSImage?) -> WbCachedImage {
         let cacheKey = key as NSString
         if let cached = images.object(forKey: cacheKey) {
-            return cached.image
+            return cached
         }
-        let image = load()
-        images.setObject(WbCachedImage(image), forKey: cacheKey)
+        let image = WbCachedImage(load())
+        images.setObject(image, forKey: cacheKey)
         return image
     }
 }
@@ -288,26 +264,6 @@ enum WbImageCache {
 // MARK: - Device thumbnail
 
 /// AppKit-drawn device artwork inside a rounded bezel, matching the card system.
-struct WbDeviceThumbnail: View {
-    var name: String = "device-list"
-    var width: CGFloat = 52
-    var height: CGFloat = 96
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: WbRadius.sm + 2, style: .continuous)
-                .fill(WbColor.bezel)
-            DeviceArt(name: name, width: width)
-        }
-        .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: WbRadius.sm + 2, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: WbRadius.sm + 2, style: .continuous)
-                .strokeBorder(WbColor.borderSubtle, lineWidth: 1)
-        )
-    }
-}
-
 // MARK: - App tile
 
 struct WbAppIcon: View {
@@ -337,27 +293,6 @@ struct WbAppIcon: View {
 }
 
 // MARK: - Buttons
-
-/// A compact flat action used in the "common actions" strip: icon + label with
-/// a hover background and no permanent fill.
-struct WbFlatActionLabel: View {
-    var title: String
-    var icon: String
-
-    var body: some View {
-        HStack(spacing: WbSpace.xs) {
-            Image(systemName: icon)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(WbColor.accentText)
-            Text(title)
-                .wbFont(WbType.body)
-                .foregroundStyle(WbColor.textPrimary)
-        }
-        .padding(.horizontal, WbSpace.sm)
-        .frame(height: 28)
-        .contentShape(RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
-    }
-}
 
 // MARK: - Form rows
 
@@ -395,18 +330,6 @@ extension WbFormRow where Control == EmptyView {
     }
 }
 
-/// A grouped card of form rows with hairline separators between them.
-struct WbFormGroup<Content: View>: View {
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        VStack(spacing: 0) {
-            content()
-        }
-        .wbCardSurface()
-    }
-}
-
 /// Row divider inset from the card edge, for grouped form rows.
 struct WbRowDivider: View {
     var inset: CGFloat = WbSpace.lg
@@ -420,34 +343,116 @@ struct WbRowDivider: View {
 
 // MARK: - Sidebar
 
-/// One navigation row in the settings window.
-struct WbSidebarRow: View {
-    var title: String
-    var icon: String
-    var selected: Bool
+/// The main working windows use one full-height rail and a single content surface.
+/// The top of the rail is reserved for the native window buttons.
+struct WbWindowHeader<Actions: View>: View {
+    let title: String
+    var detail: String? = nil
+    @ViewBuilder var actions: () -> Actions
 
     var body: some View {
-        HStack(spacing: WbSpace.sm + 1) {
-            Image(systemName: icon)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(selected ? WbColor.accentText : WbColor.textSecondary)
-                .frame(width: 17)
+        HStack(spacing: 10) {
             Text(title)
-                .wbFont(selected ? WbType.body.weighted(.medium) : WbType.body)
-                .foregroundStyle(selected ? WbColor.textPrimary : WbColor.textSecondary)
-            Spacer(minLength: 0)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(WbColor.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+                .fixedSize()
+            if let detail {
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(WbColor.textSecondary)
+                    .lineLimit(1).truncationMode(.middle).help(detail)
+            }
+            Spacer(minLength: 16)
+            actions()
         }
-        .padding(.horizontal, WbSpace.sm)
-        .frame(height: 31)
-        .background(
-            RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous)
-                .fill(selected ? WbColor.accentContainer : .clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous)
-                .strokeBorder(selected ? WbColor.accentText.opacity(0.18) : .clear, lineWidth: 1)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
+        .padding(.leading, 24)
+        .padding(.trailing, 28)
+        .frame(height: 50)
+        .background {
+            WbColor.surface
+                .gesture(WindowDragGesture())
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+struct WbTextTab: View {
+    let title: String
+    let selected: Bool
+    var width: CGFloat? = nil
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? WbColor.textPrimary : WbColor.textSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 4)
+                .frame(height: 35)
+                .overlay(alignment: .bottom) {
+                    if selected { Capsule().fill(WbColor.accent).frame(height: 2.5) }
+                }
+                .frame(width: width)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct WbWorkspace<Header: View, Navigation: View, Detail: View>: View {
+    @ViewBuilder var header: () -> Header
+    @ViewBuilder var navigation: () -> Navigation
+    @ViewBuilder var detail: () -> Detail
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header()
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
+                    navigation()
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 14)
+                .frame(width: 184)
+                .frame(maxHeight: .infinity, alignment: .topLeading)
+                detail()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(WbColor.surface)
+        .ignoresSafeArea(.container, edges: .top)
+    }
+}
+
+struct WbNavigationButton: View {
+    let title: String
+    let icon: String
+    var selected = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label {
+                Text(title).lineLimit(1).minimumScaleFactor(0.9)
+            } icon: {
+                Image(systemName: icon).frame(width: 20)
+            }
+            .font(.system(size: 13, weight: selected ? .semibold : .regular))
+            .foregroundStyle(selected ? WbColor.accentText : WbColor.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+            .background(selected ? WbColor.raised : .clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(title)
     }
 }
 

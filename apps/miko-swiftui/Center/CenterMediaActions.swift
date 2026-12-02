@@ -27,14 +27,15 @@ extension CenterModel {
         }
     }
     func chooseFile(device:String, apk:Bool) {
+        if apk { chooseAppPackages(device: device); return }
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         if apk { panel.allowedContentTypes = PlayerDrop.packageTypes }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
         operation(apk ? "file.install" : "file.push",id:device,params:apk ? ["apk":url.path,"replace":true] : ["local":url.path])
     }
     func screenshot(device:String) {
         let panel = NSSavePanel(); panel.allowedContentTypes = [.png]; panel.nameFieldStringValue = text("miko 截图.png", "miko screenshot.png")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
         operation("media.screenshot",id:device,params:["path":url.path])
     }
     func openScreenshotFolder() {
@@ -45,6 +46,7 @@ extension CenterModel {
         } catch { showError(error) }
     }
     func toggleRecording(device: String) {
+        if avoAppWindows.stopRecording(device: device) { return }
         if let player = players[device], player.transport.linkState.isRunning {
             player.transport.toggleRecording()
             return
@@ -66,7 +68,21 @@ extension CenterModel {
     func launch(_ app:AndroidApp, device:String) {
         openGame(device)
         call("app.launch", ["device":device,"package":app.package]) { [weak self] result in
-            if case .failure(let error) = result { self?.showError(self?.readable(error) ?? error.localizedDescription) }
+            guard let self, case .failure(let error) = result else { return }
+            let message = self.readable(error)
+            if let player = self.players[device], let window = player.window,
+               window.isVisible, !window.isMiniaturized, let onStatus = player.transport.onStatus {
+                onStatus(message)
+            } else if self.centerWindow?.isKeyWindow == true {
+                self.showError(message)
+            } else {
+                let alert = NSAlert()
+                alert.messageText = self.text("无法启动 \(app.name)", "Could not launch \(app.name)")
+                alert.informativeText = message
+                alert.addButton(withTitle: self.text("好", "OK"))
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runOwnedModal()
+            }
         }
     }
 }

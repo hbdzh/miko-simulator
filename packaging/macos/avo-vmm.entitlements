@@ -4,6 +4,8 @@
 <dict>
     <key>com.apple.security.hypervisor</key>
     <true/>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
     <!-- avo-vmm extracts and loads its embedded, ad-hoc signed Vulkan layer. -->
     <key>com.apple.security.cs.disable-library-validation</key>
     <true/>

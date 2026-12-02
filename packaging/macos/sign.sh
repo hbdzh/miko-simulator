@@ -55,8 +55,7 @@ case "$kind" in
         sign "$helpers/adb"
         sign "$helpers/miko"
         sign "$helpers/miko-center-bridge"
-        sign "$target/Contents/MacOS/Miko"
-        sign "$target"
+        sign --entitlements "$script_dir/miko.entitlements" "$target"
         codesign --verify --strict --verbose=2 "$target"
         ;;
     dmg)

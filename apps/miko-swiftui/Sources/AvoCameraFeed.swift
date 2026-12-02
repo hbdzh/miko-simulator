@@ -6,16 +6,49 @@ import Darwin
 import Foundation
 
 enum AvoCameraFeed {
-    private struct Format: Equatable {
+    private struct Format: Equatable, Sendable {
         let width: Int
         let height: Int
         let fps: Int
+    }
+
+    static func macDevice(_ id: String) -> AVCaptureDevice? {
+        id.isEmpty ? AVCaptureDevice.default(for: .video) : AVCaptureDevice(uniqueID: id)
     }
 
     static func run(_ arguments: [String]) throws {
         guard arguments.count == 5 else { throw POSIXError(.EINVAL) }
         let socketPath = arguments[0]
         let sources = [(arguments[1], arguments[2]), (arguments[3], arguments[4])]
+        let sizes = [(640, 480), (1280, 720), (1920, 1080)]
+        let prepared: [Task<[Data?], Never>?] = sources.map { kind, file in
+            guard kind == "image" || kind == "video" else { return nil }
+            return Task.detached {
+                let url = URL(fileURLWithPath: file)
+                let image: CIImage?
+                if kind == "image" {
+                    image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
+                } else {
+                    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+                    generator.appliesPreferredTrackTransform = true
+                    if let (frame, _) = try? await generator.image(at: .zero) {
+                        image = CIImage(cgImage: frame)
+                    } else {
+                        image = nil
+                    }
+                }
+                guard let image else { return [] }
+                let context = CIContext()
+                return sizes.map { width, height in
+                    try? jpeg(image, format: Format(width: width, height: height, fps: 30), context: context)
+                }
+            }
+        }
+        // Keep separate feed connections so simultaneous cameras cannot interleave packets.
+        let firstFrameOutputs: [FileHandle?] = sources.map { kind, _ in
+            guard kind == "image" || kind == "video" else { return nil }
+            return try? FileHandle(fileDescriptor: connect(socketPath, command: "camera feed"), closeOnDealloc: true)
+        }
         let socket = try connect(socketPath, command: "subscribe")
         guard let input = fdopen(socket, "r") else {
             close(socket)
@@ -27,6 +60,8 @@ enum AvoCameraFeed {
         var tasks: [Int: Task<Void, Never>] = [:]
         defer {
             tasks.values.forEach { $0.cancel() }
+            prepared.forEach { $0?.cancel() }
+            firstFrameOutputs.forEach { try? $0?.close() }
             free(buffer)
             fclose(input)
         }
@@ -51,6 +86,19 @@ enum AvoCameraFeed {
             tasks[index] = Task.detached {
                 await old?.value
                 do {
+                    if let preparation = prepared[index], let output = firstFrameOutputs[index],
+                       let size = sizes.firstIndex(where: { $0.0 == width && $0.1 == height }) {
+                        let frames = await preparation.value
+                        try Task.checkCancellation()
+                        if frames.indices.contains(size), let jpeg = frames[size] {
+                            var packet = Data(capacity: 16 + jpeg.count)
+                            for value in [index, width, height, jpeg.count] {
+                                withUnsafeBytes(of: UInt32(value).littleEndian) { packet.append(contentsOf: $0) }
+                            }
+                            packet.append(jpeg)
+                            try? output.write(contentsOf: packet)
+                        }
+                    }
                     try await stream(socketPath, index: index, format: format, kind: kind, file: file)
                 } catch is CancellationError {
                 } catch {
@@ -75,6 +123,19 @@ enum AvoCameraFeed {
             }
             packet.append(jpeg)
             try output.write(contentsOf: packet)
+        }
+        if kind == "mac" {
+            guard let device = macDevice(file) else { throw CocoaError(.fileNoSuchFile) }
+            guard await AVCaptureDevice.requestAccess(for: .video) else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            try Task.checkCancellation()
+            let (frames, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let capture = try MacCapture(device: device, format: format, output: continuation)
+            capture.start()
+            defer { capture.stop() }
+            for await frame in frames { try send(frame) }
+            return
         }
         if kind == "image" {
             guard let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else {
@@ -120,6 +181,56 @@ enum AvoCameraFeed {
             colorSpace: CGColorSpaceCreateDeviceRGB(), options: [:]
         ) else { throw CocoaError(.fileWriteUnknown) }
         return jpeg
+    }
+
+    private final class MacCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+        private let session = AVCaptureSession()
+        private let queue = DispatchQueue(label: "miko.camera.capture")
+        private let context = CIContext()
+        private let format: Format
+        private let output: AsyncStream<Data>.Continuation
+        private var due = CMTime.invalid
+
+        init(device: AVCaptureDevice, format: Format, output: AsyncStream<Data>.Continuation) throws {
+            self.format = format
+            self.output = output
+            super.init()
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            let presets: [(AVCaptureSession.Preset, Int, Int)] = [
+                (.vga640x480, 640, 480), (.hd1280x720, 1280, 720), (.hd1920x1080, 1920, 1080)
+            ]
+            if let preset = presets.first(where: {
+                $0.1 >= format.width && $0.2 >= format.height && session.canSetSessionPreset($0.0)
+            })?.0 {
+                session.sessionPreset = preset
+            }
+            let input = try AVCaptureDeviceInput(device: device)
+            let video = AVCaptureVideoDataOutput()
+            video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            video.alwaysDiscardsLateVideoFrames = true
+            guard session.canAddInput(input) else { throw POSIXError(.EBUSY) }
+            session.addInput(input)
+            guard session.canAddOutput(video) else { throw POSIXError(.EIO) }
+            session.addOutput(video)
+            video.setSampleBufferDelegate(self, queue: queue)
+        }
+
+        func start() { queue.async { self.session.startRunning() } }
+
+        func stop() {
+            output.finish()
+            queue.sync { session.stopRunning() }
+        }
+
+        func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+            let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            guard !due.isValid || time >= due, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            due = time + CMTime(seconds: 0.8 / Double(format.fps), preferredTimescale: 600)
+            if let frame = try? jpeg(CIImage(cvPixelBuffer: pixels), format: format, context: context) {
+                self.output.yield(frame)
+            }
+        }
     }
 
     private static func connect(_ path: String, command: String) throws -> Int32 {

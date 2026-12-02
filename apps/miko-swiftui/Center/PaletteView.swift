@@ -8,23 +8,30 @@ struct CommandPaletteView: View {
     @ObservedObject var model: CenterModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var entries: [PaletteEntry] { model.paletteFiltered }
-
     /// VoiceOver label for a row: title, then the subtitle that explains it.
     private func paletteRowLabel(_ entry: PaletteEntry) -> String {
         entry.subtitle.isEmpty ? entry.title : entry.title + "，" + entry.subtitle
     }
-    private var visible: [PaletteEntry] { entries }
+
+    private func sectionTitle(_ kind: PaletteKind) -> String {
+        switch kind {
+        case .application: return model.text("应用", "Apps")
+        case .device: return model.text("引擎", "Engines")
+        default: return model.text("工具与设置", "Tools & Settings")
+        }
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let entries = model.paletteFiltered
+        let selectedID = entries.first { $0.id == model.paletteSelectedID }?.id ?? entries.first?.id
+        return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 21, weight: .regular))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 PaletteSearchField(text: $model.paletteQuery,
-                                   placeholder: model.text("搜索命令或设备…", "Search commands or devices…"))
+                                   placeholder: model.text("搜索应用、引擎或命令…", "Search apps, engines, or commands…"))
                     .frame(height: 32)
             }
             .padding(.horizontal, 22)
@@ -40,21 +47,29 @@ struct CommandPaletteView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(visible.enumerated()), id: \.element.id) { index, entry in
+                            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                                let selected = entry.id == selectedID
+                                if index == 0 || entries[index - 1].section != entry.section {
+                                    Text(sectionTitle(entry.section)).font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 5)
+                                        .accessibilityAddTraits(.isHeader)
+                                }
                                 Button {
-                                    model.closeOverlay()
-                                    model.runPaletteAction(entry.action)
-                                } label: { PaletteRow(entry: entry, selected: index == model.paletteSelection) }
-                                .buttonStyle(.plain).id(index)
-                                .onHover { if $0 { model.paletteSelection = index } }
+                                    model.activatePaletteEntry(entry.id)
+                                } label: { PaletteRow(entry: entry, selected: selected) }
+                                .buttonStyle(.plain)
+                                .onHover { if $0 { model.paletteSelectedID = entry.id } }
                                 .accessibilityLabel(paletteRowLabel(entry))
                                 .accessibilityHint(model.text("按 Return 运行", "Press Return to run"))
+                                .accessibilityAddTraits(selected ? .isSelected : [])
                                 .help(entry.title)
                             }
                         }.padding(8)
                     }
-                    .onChange(of: model.paletteSelection) { selection in
-                        withAnimation(WbMotion.scroll.animation(reduceMotion: reduceMotion)) { proxy.scrollTo(selection) }
+                    .onChange(of: selectedID) { _, id in
+                        if let id {
+                            withAnimation(WbMotion.scroll.animation(reduceMotion: reduceMotion)) { proxy.scrollTo(id) }
+                        }
                     }
                 }
             }
@@ -62,9 +77,6 @@ struct CommandPaletteView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .modifier(LightweightPanelSurface())
-        .onChange(of: entries.count) { count in
-            model.paletteSelection = min(model.paletteSelection, max(0, count - 1))
-        }
         .tint(WbColor.accent)
         .preferredColorScheme(model.colorScheme)
         .environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
@@ -77,14 +89,14 @@ private struct PaletteRow: View {
 
     private var symbol: String {
         switch entry.action {
-        case .openDevice: return "arrow.up.forward.app"
+        case .openApp, .openDevice: return "arrow.up.forward.app"
         case .startDevice: return WbIcon.play
         case .stopDevice: return WbIcon.stop
         case .restartDevice: return WbIcon.refresh
         case .editDevice: return WbIcon.settings
         case .deleteDevice: return WbIcon.trash
         case .folderSync: return "arrow.triangle.2.circlepath"
-        case .advancedTools: return WbIcon.advancedTools
+        case .advancedTools, .tool: return WbIcon.advancedTools
         case .rootTools: return WbIcon.rootTab
         case .installAPK: return WbIcon.installAPK
         case .sendFile: return "paperplane"
@@ -96,6 +108,10 @@ private struct PaletteRow: View {
         case .toggleAppearance: return "circle.lefthalf.filled"
         case .tasks: return WbIcon.tasks
         case .openSynchronizer: return "rectangle.on.rectangle"
+        case .engineManagement: return "cpu"
+        case .systemStatus: return "chart.bar.xaxis"
+        case .imageManagement: return "externaldrive"
+        case .workflows: return "point.3.connected.trianglepath.dotted"
         }
     }
 
@@ -104,7 +120,7 @@ private struct PaletteRow: View {
             Image(systemName: symbol)
                 .font(.system(size: WbIconSize.iconSm, weight: .medium))
                 .frame(width: WbIconSize.iconMd)
-                .foregroundStyle(WbColor.textSecondary)
+                .foregroundStyle(selected ? WbColor.accentText : WbColor.textSecondary)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: WbSpace.xxs) {
                 Text(entry.title).lineLimit(1).truncationMode(.middle).font(.system(size: 13, weight: .medium))
@@ -124,7 +140,7 @@ private struct PaletteRow: View {
         .padding(.horizontal, WbSpace.md)
         .frame(height: 54)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(selected ? Color.primary.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(selected ? WbColor.accentContainer : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .contentShape(Rectangle())
     }
 }

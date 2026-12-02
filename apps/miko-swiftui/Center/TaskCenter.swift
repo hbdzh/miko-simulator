@@ -96,10 +96,14 @@ enum TaskCatalog {
         }
     }
 
-    /// "1.2 / 2.3 GB" for a download, else nil.
     static func byteDetail(_ bytes: JobBytesInfo?) -> String? {
         guard let bytes, bytes.total > 0 else { return nil }
-        return String(format: "%.1f / %.1f GB", Double(bytes.done) / 1e9, Double(bytes.total) / 1e9)
+        let units: [(Double, String)] = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
+        let total = Double(bytes.total)
+        if let (scale, unit) = units.first(where: { total >= $0.0 }) {
+            return String(format: "%.1f / %.1f %@", locale: Locale.current, Double(bytes.done) / scale, total / scale, unit)
+        }
+        return "\(bytes.done) / \(bytes.total) B"
     }
 
     /// Human title for a job kind; `deviceName` is appended when known.
@@ -108,20 +112,16 @@ enum TaskCatalog {
         switch job.kind {
         case "audio.inject": base = text("麦克风音频注入", "Microphone playback")
         case "root.writable_system": base = text("设置系统分区写入", "Changing system write access")
-        case "image.install", "sdk.install":
+        case "image.install":
             base = message.isEmpty ? text("正在下载镜像", "Downloading") : text("下载镜像", "Downloading image")
         case "device.start":
-            base = text("启动设备", "Starting device")
+            base = text("启动引擎", "Starting engine")
+        case "device.restart":
+            base = text("重启引擎", "Restarting engine")
         case "device.stop":
-            base = text("停止设备", "Stopping device")
-        case "device.hibernate":
-            base = text("休眠设备", "Hibernating device")
-        case "snapshot.save":
-            base = text("保存快照", "Saving snapshot")
-        case "snapshot.load":
-            base = text("恢复快照", "Restoring snapshot")
-        case "snapshot.delete":
-            base = text("删除快照", "Deleting snapshot")
+            base = text("停止引擎", "Stopping engine")
+        case "gps.route":
+            base = text("GPS 轨迹播放", "GPS route playback")
         case "file.install":
             base = text("安装应用", "Installing app")
         case "app.uninstall":

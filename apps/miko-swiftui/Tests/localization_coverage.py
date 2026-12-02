@@ -35,8 +35,7 @@ English mode it renders verbatim. This gate finds those leaks structurally:
                         CenterModel.creationError().
   R5 player-status      Chinese literal passed to the player onStatus sink with
                         neither an en.lproj key nor a localized() prefix.
-  R6 bridge-diagnostic  Chinese literal in a user-visible diagnostic of the two
-                        bridge binaries (player bridge, center bridge).
+  R6 bridge-diagnostic  Chinese literal in a user-visible center bridge diagnostic.
   R7 bilingual-helper   t()/model.text() call with a Chinese first argument but
                         no English second argument (or Chinese in the English
                         slot).
@@ -904,7 +903,6 @@ def hygiene_warnings(
 
 
 BRIDGE_ROLES = {
-    "bridge/src/main.rs": "player bridge (miko-swiftui-bridge)",
     "bridge/src/bin/miko-center-bridge.rs": "center bridge (miko-center-bridge)",
     "bridge/src/bin/miko-offline-copy.rs": "offline copy helper (no user text)",
 }
@@ -1125,7 +1123,7 @@ func statuses() {
         {"Center/R6.swift": "import SwiftUI\n"},
         keys,
         rust={
-            "bridge/src/main.rs": """
+            "bridge/src/bin/miko-center-bridge.rs": """
 fn run() {
     bail!("未翻译的桥接错误");
     eprintln!("MIKO_OPERATION:{}", json!({"message": "未翻译的桥接消息"}));
@@ -1146,8 +1144,8 @@ fn fixture() { assert_eq!("中文输入", "中文输入"); }
         "R6 bridge-diagnostic",
         _finding_keys(gate),
         {
-            ("bridge/src/main.rs", "bridge-diagnostic", "未翻译的桥接错误"),
-            ("bridge/src/main.rs", "bridge-diagnostic", "未翻译的桥接消息"),
+            ("bridge/src/bin/miko-center-bridge.rs", "bridge-diagnostic", "未翻译的桥接错误"),
+            ("bridge/src/bin/miko-center-bridge.rs", "bridge-diagnostic", "未翻译的桥接消息"),
         },
     )
 

@@ -11,7 +11,7 @@ extension CenterModel {
     func handleShortcutEvent(_ event: NSEvent) -> Bool {
         // A sheet owns its keyboard while it is up (its own Esc/Return before
         // the center's globals); do not steal keys across windows.
-        guard sheet == nil else { return false }
+        guard !formBlocks(event.window ?? centerWindow) else { return false }
         if !paletteOpen, !tasksOpen, (listHasKeyboardFocus || Self.isDeviceListFocused(event.window)) {
             if event.keyCode == 48 { keyboardDevice = nil }
             if event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
@@ -51,16 +51,12 @@ extension CenterModel {
         case .dismissOverlay:
             guard paletteOpen || tasksOpen else { return false }
             closeOverlay()
-        case .paletteUp:
-            paletteSelection = PaletteCatalog.move(selection: paletteSelection, by: -1, count: paletteResultCount)
-        case .paletteDown:
-            paletteSelection = PaletteCatalog.move(selection: paletteSelection, by: 1, count: paletteResultCount)
+        case .paletteUp, .paletteDown:
+            paletteSelection = PaletteCatalog.move(selection: paletteSelection, by: command == .paletteUp ? -1 : 1, count: paletteFiltered.count)
         case .paletteConfirm:
             let entries = paletteFiltered
-            guard paletteSelection >= 0, paletteSelection < entries.count else { return false }
-            let entry = entries[paletteSelection]
-            closeOverlay()
-            runPaletteAction(entry.action)
+            guard let entry = entries.first(where: { $0.id == paletteSelectedID }) ?? entries.first else { return false }
+            activatePaletteEntry(entry.id)
         }
         return true
     }

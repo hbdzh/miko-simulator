@@ -15,8 +15,13 @@ const EMPTY: [(&str, u64); 3] = [
     ("frp.img", 1 << 20),
 ];
 
-pub fn prepare_device(image: &Path, root: &Path, device: &str) -> MikoResult<PathBuf> {
-    let result = prepare(image, root, device);
+pub fn prepare_device(
+    image: &Path,
+    root: &Path,
+    device: &str,
+    data_mib: Option<u32>,
+) -> MikoResult<PathBuf> {
+    let result = prepare(image, root, device, data_mib);
     result.map_err(|error| {
         MikoError::sdk(format!(
             "preparing Cuttlefish disks on the same APFS volume: {error}"
@@ -61,7 +66,58 @@ pub fn clone_device(devices: &Path, source: &str, target: &str) -> MikoResult<()
     clone()
 }
 
-fn prepare(image: &Path, root: &Path, device: &str) -> io::Result<PathBuf> {
+/// Rebuild a stopped device's disks while keeping its profile and shared folder.
+pub fn reset_device(
+    image: &Path,
+    root: &Path,
+    device: &str,
+    data_mib: Option<u32>,
+) -> MikoResult<()> {
+    let data = root.join("devices").join(device);
+    if !data.exists() {
+        return Ok(());
+    }
+    let reset = || -> MikoResult<()> {
+        let error = |e| MikoError::sdk(format!("resetting Cuttlefish device: {e}"));
+        let disk = data.join("disks");
+        let mut locks = Vec::new();
+        for path in [data.join("vm.lock"), disk.join("vm.lock")] {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(error)?;
+            file.try_lock()
+                .map_err(|e| MikoError::busy(format!("device is in use: {e}")))?;
+            locks.push(file);
+        }
+        prepare_device(image, root, device, data_mib)?;
+        let temporary = format!("reset-{}", uuid::Uuid::new_v4().simple());
+        let fresh = prepare_device(image, root, &temporary, data_mib)?;
+        let backup = fresh.join("previous-disks");
+        if let Err(e) = fs::rename(&disk, &backup) {
+            let _ = fs::remove_dir_all(&fresh);
+            return Err(error(e));
+        }
+        if let Err(e) = fs::rename(fresh.join("disks"), &disk) {
+            if let Err(restore) = fs::rename(&backup, &disk) {
+                return Err(MikoError::sdk(format!(
+                    "reset failed: {e}; restoring disks failed: {restore}; previous disks remain at {}",
+                    backup.display()
+                )));
+            }
+            let _ = fs::remove_dir_all(&fresh);
+            return Err(error(e));
+        }
+        fs::remove_dir_all(&fresh).map_err(error)?;
+        drop(locks);
+        Ok(())
+    };
+    reset()
+}
+
+fn prepare(image: &Path, root: &Path, device: &str, data_mib: Option<u32>) -> io::Result<PathBuf> {
     let image = image.canonicalize()?;
     let marker = image.as_os_str().as_encoded_bytes();
     let devices = root.join("devices");
@@ -100,7 +156,12 @@ fn prepare(image: &Path, root: &Path, device: &str) -> io::Result<PathBuf> {
             File::create(&disk)?.set_len(bytes)?;
             fs::set_permissions(disk, fs::Permissions::from_mode(0o444))?;
         }
-        fs::rename(staging.path(), &template)?;
+        // Concurrent first boots can finish the same immutable template together.
+        match fs::rename(staging.path(), &template) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && template.is_dir() => {}
+            Err(e) => return Err(e),
+        }
     }
 
     let staging = tempfile::tempdir_in(devices)?;
@@ -108,7 +169,13 @@ fn prepare(image: &Path, root: &Path, device: &str) -> io::Result<PathBuf> {
     fs::create_dir(&disks)?;
     for name in COPY.into_iter().chain(EMPTY.map(|(name, _)| name)) {
         let disk = disks.join(name);
-        crate::cow::clone_file(&template.join(name), &disk)?;
+        if name == "userdata.img"
+            && let Some(mib) = data_mib
+        {
+            File::create(&disk)?.set_len(u64::from(mib) * 1024 * 1024)?;
+        } else {
+            crate::cow::clone_file(&template.join(name), &disk)?;
+        }
         fs::set_permissions(disk, fs::Permissions::from_mode(0o600))?;
     }
     fs::write(staging.path().join("image-path"), marker)?;

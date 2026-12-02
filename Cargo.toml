@@ -15,11 +15,9 @@ members = [
     "xtask",
 ]
 default-members = ["apps/miko"]
-# Root tooling remains outside the Avo application while its support is deferred.
-exclude = ["crates/miko-root", "crates/miko-helper", "crates/miko-cpio", "crates/miko-sync"]
 
 [workspace.package]
-version = "0.13.1"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -45,7 +43,6 @@ miko-automation = { path = "crates/miko-automation" }
 
 # Runtime + serialization
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "fs", "sync", "time", "signal"] }
-tokio-stream = "0.1.19"
 async-trait = "0.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }

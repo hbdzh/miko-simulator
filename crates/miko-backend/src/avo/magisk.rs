@@ -53,7 +53,7 @@ fi
 const SHELL_POLICY: &str = r#"
 m=/debug_ramdisk/magisk
 [ -x "$m" ] || m=magisk
-"$m" --sqlite 'REPLACE INTO policies (uid,policy,until,logging,notification) VALUES(2000,2,0,0,0)' >/dev/null && "$m" -v
+"$m" --sqlite 'REPLACE INTO policies (uid,policy,until,logging,notification) VALUES(2000,2,0,0,0)' >/dev/null
 "#;
 
 fn io(error: impl std::fmt::Display) -> MikoError {
@@ -184,29 +184,27 @@ async fn patch(
 }
 
 async fn allow_shell(adb: &Adb, version: &str, cancel: &Cancel) -> MikoResult<()> {
-    let verify = |result: &str| result.trim().split(':').next() == Some(version);
-    let command = format!(
-        "timeout 3 sh -c {}",
-        shell_quote(&super::root_command(SHELL_POLICY))
-    );
-    if adb
-        .shell(&command)
-        .await
-        .is_ok_and(|result| verify(&result))
-    {
-        return Ok(());
-    }
-    // A configured Magisk manager may intercept su. Temporarily use ADB's
-    // existing debug root to allow only the Android shell UID, then restore it.
+    // Set the shell policy before the first su request can reach Magisk's manager.
     adb.root().await?;
     wait_for_adbd(adb, "0", cancel).await?;
-    let result = adb.shell(SHELL_POLICY).await;
+    let policy = adb.shell(SHELL_POLICY).await;
     adb.unroot().await?;
     wait_for_adbd(adb, "2000", cancel).await?;
-    if verify(&result?) {
+    policy?;
+
+    let output = adb
+        .shell("su -c 'id -u && magisk -v'")
+        .await
+        .map_err(|error| MikoError::root_failed(format!("verifying Magisk shell root: {error}")))?;
+    let mut lines = output.trim().lines();
+    if lines.next() == Some("0")
+        && lines.next().and_then(|line| line.split(':').next()) == Some(version)
+    {
         Ok(())
     } else {
-        Err(io("Magisk did not start from the patched init_boot"))
+        Err(MikoError::root_failed(
+            "ADB shell did not obtain Magisk root",
+        ))
     }
 }
 

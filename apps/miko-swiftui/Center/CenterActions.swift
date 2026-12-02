@@ -31,12 +31,55 @@ extension CenterModel {
     }
 
     var paletteEntries: [PaletteEntry] {
-        PaletteCatalog.items(devices: paletteDevices, sdkReady: !devices.isEmpty,
-                             text: { [self] chinese, english in text(chinese, english) })
+        var apps: [String: (AndroidApp, Device)] = [:]
+        for engine in devices {
+            for app in lastInstalledApps[engine.id] ?? [] {
+                if apps[app.package] == nil || appPreferredDevices[app.package] == engine.id {
+                    apps[app.package] = (app, engine)
+                }
+            }
+        }
+        let appEntries = apps.values.filter { !busy.contains($0.1.id) }.sorted { $0.0.name.localizedStandardCompare($1.0.name) == .orderedAscending }.map { app, engine in
+            let action = PaletteAction.openApp(package: app.package, engine: engine.id)
+            return PaletteEntry(id: PaletteCatalog.actionKey(action), kind: .application,
+                                title: text("打开 \(app.name)", "Open \(app.name)"),
+                                subtitle: "\(engineDisplayName(engine)) · \(app.package)", keyboard: "", action: action)
+        }
+        return appEntries + PaletteCatalog.items(devices: paletteDevices, sdkReady: !devices.isEmpty,
+                                                 text: { [self] chinese, english in text(chinese, english) })
     }
 
     var paletteFiltered: [PaletteEntry] {
-        PaletteCatalog.filter(paletteEntries, query: paletteQuery)
+        let searching = !paletteQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let entries = PaletteCatalog.filter(paletteEntries, query: paletteQuery)
+        if searching {
+            let sections = [entries.first?.section ?? .action, .action, .application, .device]
+            var seen: [PaletteKind] = []
+            return sections.flatMap { section -> [PaletteEntry] in
+                guard !seen.contains(section) else { return [] }
+                seen.append(section)
+                return entries.filter { $0.section == section }
+            }
+        }
+        return entries.filter { $0.section == .action }
+             + entries.filter { $0.kind == .application }
+             + entries.filter { $0.kind == .device }
+    }
+
+    var paletteSelection: Int {
+        get { paletteFiltered.firstIndex { $0.id == paletteSelectedID } ?? 0 }
+        set {
+            let entries = paletteFiltered
+            paletteSelectedID = entries.indices.contains(newValue) ? entries[newValue].id : nil
+        }
+    }
+
+    func activatePaletteEntry(_ id: PaletteEntry.ID) {
+        guard let entry = paletteFiltered.first(where: { $0.id == id }) else { return }
+        let owner = paletteOwner
+        finishPaletteAction { [weak self] in
+            self?.runPaletteAction(entry.action, relativeTo: owner)
+        }
     }
 
     /// "Nothing matches “query”." — built through the bilingual helper because
@@ -46,34 +89,72 @@ extension CenterModel {
     }
 
     /// Runs a palette entry; the overlay is already dismissed by the caller.
-    func runPaletteAction(_ action: PaletteAction) {
-        guard !onboardingInstallForegroundRequired else { showOnboardingInstallBlocker(); return }
+    func runPaletteAction(_ action: PaletteAction, relativeTo source: NSWindow? = NSApp.keyWindow) {
+        let owner = source ?? centerWindow
         switch action {
-        case .newDevice: present(.newDevice)
+        case .newDevice: present(.newDevice, relativeTo: owner)
         case .setupSDK: present(.setupSDK)
         case .settings: present(.settings)
-        case .tasks: openTasks()
+        case .tasks: openTasks(relativeTo: owner)
         case .openSynchronizer: openSyncPanel()
+        case .engineManagement: showAllDevices()
+        case .systemStatus: openSystemStatus()
+        case .imageManagement: present(.imageManagement, relativeTo: owner)
+        case .workflows: openFlowEditor(initialDevices: [])
         case .toggleAppearance: setPreference("appearance", appearance == 2 ? 1 : 2)
+        case .openApp(let package, let engine):
+            if let app = lastInstalledApps[engine]?.first(where: { $0.package == package }) {
+                openSeparateAppWindow(app, device: engine)
+            }
         case .openDevice(let id):
             if devices.first(where: { $0.id == id })?.running == true { openGame(id) } else { start(id) }
         case .startDevice(let id): start(id)
         case .stopDevice(let id): stop(id)
         case .restartDevice(let id): restart(id)
-        case .editDevice(let id): presentDeviceSheet(.edit, device: id)
-        case .deleteDevice(let id): requestDeletion(id)
+        case .editDevice(let id):
+            presentDeviceSettings(id, relativeTo: owner)
+        case .deleteDevice(let id): requestDeletion(id, relativeTo: owner)
         case .folderSync(let id):
-            if selected != id { select(id) }
-            present(.folderSync)
+            openSharedFolder(id, relativeTo: owner)
         case .advancedTools(let id):
-            if let name = devices.first(where: { $0.id == id })?.name { openAdvanced(id, name: name) }
+            if let name = devices.first(where: { $0.id == id })?.name { openAdvanced(id, name: name, relativeTo: owner) }
+        case .tool(let tool):
+            openPaletteTool(tool, owner: owner)
         case .rootTools(let id):
-            if let name = devices.first(where: { $0.id == id })?.name { openAdvanced(id, name: name, root: true) }
-        case .installAPK(let id): chooseFile(device: id, apk: true)
+            if let name = devices.first(where: { $0.id == id })?.name { openAdvanced(id, name: name, root: true, relativeTo: owner) }
+        case .installAPK(let id): chooseAppPackages(device: id)
         case .sendFile(let id): chooseFile(device: id, apk: false)
         case .screenshot(let id): screenshot(device: id)
         case .record(let id): toggleRecording(device: id)
         }
+    }
+
+    private func openPaletteTool(_ tool: PaletteTool, owner: NSWindow?) {
+        let focused = players.first { $0.value.window === owner }?.key ?? avoAppWindows.deviceID(for: owner)
+        guard let first = devices.first else { return }
+        let target: Device
+        if let focused, let device = devices.first(where: { $0.id == focused }) {
+            target = device
+        } else if devices.count == 1 {
+            target = first
+        } else {
+            let candidates = devices.sorted { $0.running && !$1.running }
+            let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 28))
+            let titles = candidates.map { "\(engineDisplayName($0)) · \($0.statusText(language: language))" }
+            let duplicateTitles = Set(titles).count < titles.count
+            for (index, title) in titles.enumerated() {
+                picker.addItem(withTitle: duplicateTitles ? "\(index + 1). \(title)" : title)
+            }
+            picker.selectItem(at: 0)
+            let alert = NSAlert()
+            alert.messageText = text("选择引擎 · ", "Choose an engine · ") + tool.title(text)
+            alert.accessoryView = picker
+            alert.addButton(withTitle: text("打开工具", "Open tool"))
+            alert.addButton(withTitle: text("取消", "Cancel"))
+            guard alert.runOwnedModal() == .alertFirstButtonReturn else { return }
+            target = candidates[picker.indexOfSelectedItem]
+        }
+        openAdvanced(target.id, name: target.name, section: tool.rawValue, relativeTo: owner)
     }
 
     // MARK: - Device state details
@@ -127,7 +208,7 @@ extension CenterModel {
     /// Rows for the task list: active jobs first, then recent finished ones.
     var taskRows: [TaskRow] {
         TaskCatalog.sorted(jobs).map { job in
-            let name = job.device.flatMap { id in devices.first(where: { $0.id == id })?.name }
+            let name = job.device.flatMap { id in devices.first(where: { $0.id == id }).map(engineDisplayName) ?? id }
             let step = OperationMessages.progress(job.message, language: language)
             return TaskRow(
                 id: job.id,
@@ -209,14 +290,12 @@ extension CenterModel {
         case "running":
             return .running
         case "starting", "booting":
-            let message = progress(for: device.id) ?? text("正在启动设备…", "Starting the device…")
+            let message = progress(for: device.id) ?? text("正在启动引擎…", "Starting the engine…")
             return .booting(progress: bootProgressFraction(for: device.id), message: message)
         case "stopping":
             return .booting(progress: nil, message: text("正在停止设备…", "Stopping the device…"))
         case "crashed":
             return .stopped(reason: text("设备异常退出。点按启动可重新启动。", "The device crashed. Press Start to start it again."))
-        case "hibernated":
-            return .stopped(reason: text("设备已休眠。点按启动可唤醒。", "The device is hibernated. Press Start to wake it."))
         default:
             return .stopped(reason: text("设备已停止。点按启动可启动。", "The device is stopped. Press Start to boot it."))
         }

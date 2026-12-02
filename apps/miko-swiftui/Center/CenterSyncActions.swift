@@ -4,8 +4,8 @@ import SwiftUI
 import Foundation
 
 extension CenterModel {
-    func openSyncPanel(preselect devices: [String] = []) {
-        syncPanel.present(model: self, preselect: devices)
+    func openSyncPanel(preselect devices: [String] = [], app: AndroidApp? = nil) {
+        syncPanel.present(model: self, preselect: devices, app: app)
     }
 
     func refreshSyncStatus() {
@@ -36,7 +36,7 @@ extension CenterModel {
                 CenterSyncSession.apply(value, to: self.syncHub)
                 self.reportCurrentSyncLeaderDisplay()
                 // Ensure the leader has an open player window so input flows immediately.
-                if self.players[leader] == nil {
+                if self.players[leader] == nil && !self.avoAppWindows.hasWindow(device: leader) {
                     self.openGame(leader)
                 }
             case .failure(let error):

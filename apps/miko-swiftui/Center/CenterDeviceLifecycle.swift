@@ -6,7 +6,7 @@ final class CenterDeviceLifecycle {
     private(set) var pendingWindowStops = Set<String>()
     private(set) var stoppingDevices = Set<String>()
     private(set) var startingDevices = Set<String>()
-    private var startJobs: [String: String] = [:]
+    private(set) var startJobs: [String: String] = [:]
     private var startCancelRequested = Set<String>()
 
     func requestWindowStop(_ id: String) -> Bool { pendingWindowStops.insert(id).inserted }

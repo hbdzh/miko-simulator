@@ -225,6 +225,21 @@ enum PlayerScriptText {
 // MARK: - Native prompts (NSAlert / NSSavePanel)
 
 enum PlayerScriptPrompts {
+    private static func validatedName(_ field: NSTextField, alert: NSAlert) -> String? {
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        func valid() -> Bool {
+            (1...80).contains(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).count)
+        }
+        alert.buttons[0].isEnabled = valid()
+        let observer = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in
+            alert.buttons[0].isEnabled = valid()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        guard alert.runOwnedModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func askName(defaultValue: String, language: Int) -> String? {
         let alert = NSAlert()
         alert.messageText = t("保存操作录制", "Save operation recording", language)
@@ -234,12 +249,7 @@ enum PlayerScriptPrompts {
         alert.addButton(withTitle: t("取消", "Cancel", language))
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         field.stringValue = defaultValue
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, name.count <= 80 else { return nil }
-        return name
+        return validatedName(field, alert: alert)
     }
 
     static func askRename(current: String, language: Int) -> String? {
@@ -251,12 +261,7 @@ enum PlayerScriptPrompts {
         alert.addButton(withTitle: t("取消", "Cancel", language))
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         field.stringValue = current
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, name.count <= 80 else { return nil }
-        return name
+        return validatedName(field, alert: alert)
     }
 
     static func confirmCompatibility(_ script: PlayerScriptSummary, transport: PlayerTransport) -> Bool {
@@ -268,7 +273,7 @@ enum PlayerScriptPrompts {
         alert.informativeText = String(format: t("录制时为 %d×%d，当前设备为 %d×%d。坐标会按当前画面换算。", "Recorded at %d×%d; this device is %d×%d. Coordinates are mapped to the current display.", transport.language), display.width, display.height, transport.frameWidth, transport.frameHeight)
         alert.addButton(withTitle: t("回放", "Play", transport.language))
         alert.addButton(withTitle: t("取消", "Cancel", transport.language))
-        return alert.runModal() == .alertFirstButtonReturn
+        return alert.runOwnedModal() == .alertFirstButtonReturn
     }
 
     static func confirmDelete(name: String, language: Int) -> Bool {
@@ -277,10 +282,10 @@ enum PlayerScriptPrompts {
         alert.informativeText = String(format: t("「%@」将被删除，无法撤销。",
                                                  "“%@” will be deleted. This cannot be undone.", language),
                                        name)
-        alert.addButton(withTitle: t("删除", "Delete", language))
         alert.addButton(withTitle: t("取消", "Cancel", language))
+        alert.addButton(withTitle: t("删除", "Delete", language)).keyEquivalent = ""
         alert.alertStyle = .warning
-        return alert.runModal() == .alertFirstButtonReturn
+        return alert.runOwnedModal() == .alertSecondButtonReturn
     }
 }
 
@@ -335,26 +340,14 @@ final class PlayerScriptsWindowController: NSWindowController, NSWindowDelegate,
         window.backgroundColor = .clear
         super.init(window: window)
         window.delegate = self
-        let background = NSVisualEffectView()
-        background.material = .underWindowBackground
-        background.blendingMode = .behindWindow
-        background.state = .followsWindowActiveState
         let hosting = NSHostingView(rootView: PlayerScriptsView(transport: transport, perform: { [weak self] action in
             self?.performAction(action)
         }))
-        window.contentView = background
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        background.addSubview(hosting)
-        NSLayoutConstraint.activate([NSLayoutConstraint.Attribute.leading, .trailing, .top, .bottom].map {
-            NSLayoutConstraint(item: hosting, attribute: $0, relatedBy: .equal,
-                               toItem: window.contentLayoutGuide, attribute: $0,
-                               multiplier: 1, constant: 0)
-        })
+        window.installFrostedContent(hosting)
         toolbar.delegate = self
         toolbar.displayMode = .iconAndLabel
         window.toolbar = toolbar
         window.toolbarStyle = .unifiedCompact
-        window.center()
         languageCancellable = transport.$language.sink { [weak self] language in
             self?.window?.title = t("操作录制", "Operation recordings", language)
             self?.toolbar.items.forEach { item in
@@ -370,6 +363,7 @@ final class PlayerScriptsWindowController: NSWindowController, NSWindowDelegate,
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     func show() {
+        window?.positionForOpening(relativeTo: NSApp.keyWindow)
         transport.scriptList()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -401,7 +395,7 @@ final class PlayerScriptsWindowController: NSWindowController, NSWindowDelegate,
         panel.allowedContentTypes = [.json]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
         transport.scriptImport(path: url.path)
     }
     private func performAction(_ action: PlayerScriptAction) {
@@ -412,7 +406,7 @@ final class PlayerScriptsWindowController: NSWindowController, NSWindowDelegate,
         guard transport.linkState.isRunning else {
             let alert = NSAlert()
             alert.messageText = t("请先启动设备", "Start a device first", transport.language)
-            alert.runModal()
+            alert.runOwnedModal()
             return
         }
         switch action {
@@ -488,6 +482,8 @@ struct PlayerScriptsView: View {
                 Spacer()
             }.padding(.horizontal, 14).padding(.vertical, 9)
         }
+        .background(WbColor.surface)
+        .tint(WbColor.accent)
         .onAppear { transport.scriptList() }
         .onReceive(NotificationCenter.default.publisher(for: .playerScriptsChanged)) { _ in
             if transport.linkState.isRunning { transport.scriptList() }
@@ -518,9 +514,13 @@ struct PlayerScriptsView: View {
             Button { optionsFor = script.id } label: { Image(systemName: "slider.horizontal.3") }
                 .buttonStyle(.borderless).help(t("回放设置", "Playback settings", language))
                 .accessibilityLabel(t("回放设置", "Playback settings", language) + " " + script.name)
-                .popover(isPresented: Binding(get: { optionsFor == script.id }, set: { if !$0 { optionsFor = nil } })) {
-                    PlaybackOptionsPopover(language: language, mode: $playbackMode, count: $playbackCount,
-                                           seconds: $playbackSeconds, interval: $playbackInterval, speed: $playbackSpeed)
+                .sheet(isPresented: Binding(get: { optionsFor == script.id }, set: { if !$0 { optionsFor = nil } })) {
+                    VStack(alignment: .trailing) {
+                        PlaybackOptionsPopover(language: language, mode: $playbackMode, count: $playbackCount,
+                                               seconds: $playbackSeconds, interval: $playbackInterval, speed: $playbackSpeed)
+                        Button(t("完成", "Done", language)) { optionsFor = nil }
+                            .keyboardShortcut(.cancelAction).padding([.bottom, .trailing])
+                    }
                 }
             Menu {
                 Button(t("编辑动作…", "Edit actions…", language)) { editingScript = script }
@@ -558,7 +558,7 @@ struct PlayerScriptsView: View {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = t("操作录制.json", "operation-recording.json", language)
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
         transport.scriptExport(id: script.id, path: url.path)
     }
 

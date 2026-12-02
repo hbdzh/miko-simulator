@@ -101,6 +101,8 @@ pub(super) struct Play {
     id: Uuid,
     /// Overrides the script's stored defaults for this run.
     options: Option<PlaybackOptions>,
+    /// Optional independent app display to receive playback input.
+    app_window: Option<super::AppWindowTarget>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,7 +130,7 @@ pub(super) struct PlayControl {
 
 pub(super) struct PlaybackControl {
     pub(super) id: Uuid,
-    owner: u64,
+    pub(super) owner: u64,
     state: watch::Sender<PlaybackState>,
 }
 
@@ -265,21 +267,39 @@ impl AvoProvider {
             .ok_or_else(|| MikoError::not_found("no active recording for this player"))?;
         if matches!(params.command, RecordCommand::Cancel) {
             let owner = recording.owner;
+            let app_window = recording.app_window.is_some();
             session.recording = None;
             drop(slot);
-            let _ = self
-                .submit(
-                    params.boot_id,
-                    InputOwner::Client(owner),
-                    InputEvent::Release,
-                )
-                .await;
+            if app_window {
+                let sync = self.sync.lock().await;
+                if let Some(session) = vm.session.lock().await.as_mut() {
+                    session.instance.release_app_window_touches(owner).await;
+                }
+                if let Some(active) = sync
+                    .as_ref()
+                    .filter(|active| active.leader == params.boot_id)
+                {
+                    self.release_followers(&active.followers).await;
+                }
+            } else {
+                let _ = self
+                    .submit(
+                        params.boot_id,
+                        InputOwner::Client(owner),
+                        InputEvent::Release,
+                    )
+                    .await;
+            }
             return Ok(json!({"state": "stopped"}));
         }
 
         let pause = matches!(params.command, RecordCommand::Pause);
         let now = RecordingClock::now();
         if pause {
+            if recording.app_window.is_some() {
+                recording.recorder.release_inputs(now)?;
+                recording.app_points.clear();
+            }
             recording.recorder.pause(now);
         } else {
             recording.recorder.resume(now);
@@ -325,6 +345,12 @@ impl AvoProvider {
         let options = params.options.unwrap_or(script.playback);
         options.validate()?;
         let vm = self.by_boot(params.boot_id).await?;
+        if params
+            .app_window
+            .is_some_and(|target| target.boot_id != params.boot_id)
+        {
+            return Err(MikoError::usage("app window belongs to a different boot"));
+        }
         let input_owner = InputOwner::Flow(params.play_id);
         let (sender, requests) = watch::channel(PlaybackState::Playing);
         {
@@ -382,6 +408,7 @@ impl AvoProvider {
             loop_number: 1,
             action: None,
         };
+        playback.device.set_app_window(params.app_window, owner);
         let result = async {
             self.submit(params.boot_id, input_owner, InputEvent::Release)
                 .await?;

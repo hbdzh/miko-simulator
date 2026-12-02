@@ -26,12 +26,10 @@ mkdir -p "$out/module-cache"
 # Same source set as build-center.sh, but without Center/main.swift: this
 # executable has its own top-level entry point in Tests/Snapshot/main.swift.
 center_sources=()
-for file in "$root"/apps/miko-swiftui/Center/*.swift; do
-  [[ "$(basename "$file")" == "main.swift" ]] && continue
-  center_sources+=("$file")
-done
-swiftc -target "$miko_swift_target" -module-cache-path "$out/module-cache" \
-  "$root"/apps/miko-swiftui/Sources/*.swift \
+while IFS= read -r file; do
+  [[ "$file" == Center/main.swift ]] || center_sources+=("$root/apps/miko-swiftui/$file")
+done < "$root/apps/miko-swiftui/production-sources.txt"
+swiftc -D MIKO_TEST_PLAYER -target "$miko_swift_target" -module-cache-path "$out/module-cache" \
   "${center_sources[@]}" \
   "$root"/apps/miko-swiftui/Tests/Snapshot/main.swift \
   -o "$out/miko-snapshot"
@@ -45,9 +43,6 @@ python3 "$root/apps/miko-swiftui/Tests/Snapshot/runner-tests.py" "$out/miko-snap
 mkdir -p "$out/en.lproj" "$out/zh-Hans.lproj"
 cp "$root/apps/miko-swiftui/Resources/en.lproj/Localizable.strings" "$out/en.lproj/"
 cp "$root/apps/miko-swiftui/Resources/zh-Hans.lproj/Localizable.strings" "$out/zh-Hans.lproj/"
-cp "$root/apps/miko-swiftui/Resources/device-list-generated.png" "$out/device-list.png"
-cp "$root/apps/miko-swiftui/Resources/device-detail-generated.png" "$out/device-detail.png"
-cp "$root/apps/miko-swiftui/Resources/device-stopped.png" "$out/"
 # The snapshots never touch the user's Miko data; the fixtures do not look at
 # MIKO_HOME at all, but an isolated home keeps any accidental path usage local.
 home="$(mktemp -d "${TMPDIR:-/tmp}/miko-snapshot-home.XXXXXX")"
@@ -61,5 +56,4 @@ MIKO_HOME="$home" "$out/miko-snapshot" \
   --player-bridge "$home/player-fixture" \
   --ui-fixture "$home/ui-fixture" \
   --golden "$root/apps/miko-swiftui/Tests/golden" \
-  --fonts "$root/apps/miko-swiftui/Resources/fonts" \
   "$@"

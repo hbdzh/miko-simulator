@@ -19,9 +19,11 @@
 
 ## 历史资料
 
-- [旧版播放器操作录制](player-scripts.md)及[设备内辅助程序](on-device-helper.md)。
+- [旧版播放器操作录制](player-scripts.md)。
 - [存储迁移约束](storage-migration-design.md)、[画面性能记录](display-performance.md)及[旧版运行时溯源](runtime-provenance-local.md)。
 
 ## 设计
 
 - [设计资料](design/README.md)：设计令牌、组件和界面说明。
+
+- [原生 UI 设计规范](ui-design-system.md)

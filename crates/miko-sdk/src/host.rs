@@ -5,54 +5,6 @@ use std::process::Command;
 
 use miko_core::{ErrorCode, MikoError, MikoResult, ResultExt};
 
-/// The system-image ABI that runs natively on this host.
-pub fn host_abi() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "arm64-v8a"
-    } else {
-        "x86_64"
-    }
-}
-
-/// `host-os` as used in the SDK repository XML.
-pub fn host_os() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "macosx"
-    } else if cfg!(target_os = "windows") {
-        "windows"
-    } else {
-        "linux"
-    }
-}
-
-/// `host-arch` as used in the SDK repository XML.
-pub fn host_arch() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else {
-        "x64"
-    }
-}
-
-/// True if hardware virtualization is usable (HVF on macOS, KVM on Linux).
-pub fn hypervisor_available() -> bool {
-    if cfg!(target_os = "macos") {
-        Command::new("sysctl")
-            .args(["-n", "kern.hv_support"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
-            .unwrap_or(false)
-    } else if cfg!(target_os = "linux") {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/kvm")
-            .is_ok()
-    } else {
-        false
-    }
-}
-
 /// Bytes available to this user on the volume holding `path` (or its nearest
 /// existing ancestor).
 pub fn free_space(path: &Path) -> MikoResult<u64> {
@@ -92,41 +44,13 @@ pub struct HostMemory {
 
 const MB: u64 = 1024 * 1024;
 
-/// Total and available RAM: `sysctl hw.memsize` + `vm_stat` on macOS,
-/// `/proc/meminfo` on Linux, `Win32_OperatingSystem` on Windows (the same
-/// numbers as `GlobalMemoryStatusEx`, without `unsafe`).
+/// Read physical and available host memory using macOS system tools.
 pub fn memory() -> MikoResult<HostMemory> {
-    #[cfg(target_os = "macos")]
-    {
-        let total = command_out("sysctl", &["-n", "hw.memsize"])?;
-        let vm = command_out("vm_stat", &[])?;
-        parse_macos(&total, &vm)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo")
-            .ctx(ErrorCode::Unexpected, "reading /proc/meminfo")?;
-        parse_meminfo(&text)
-    }
-    #[cfg(windows)]
-    {
-        let out = command_out(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "$o = Get-CimInstance Win32_OperatingSystem; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory)\"",
-            ],
-        )?;
-        parse_windows(&out)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        Err(MikoError::unexpected("host memory is unknown on this OS"))
-    }
+    let total = command_out("sysctl", &["-n", "hw.memsize"])?;
+    let vm = command_out("vm_stat", &[])?;
+    parse_macos(&total, &vm)
 }
 
-#[cfg(any(target_os = "macos", windows))]
 fn command_out(program: &str, args: &[&str]) -> MikoResult<String> {
     let out = Command::new(program)
         .args(args)
@@ -178,40 +102,7 @@ pub fn parse_macos(memsize: &str, vm_stat: &str) -> MikoResult<HostMemory> {
     })
 }
 
-/// `/proc/meminfo` (kB).
-pub fn parse_meminfo(text: &str) -> MikoResult<HostMemory> {
-    let kb = |key: &str| -> Option<u64> {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key))
-            .and_then(|r| r.trim().trim_end_matches("kB").trim().parse().ok())
-    };
-    let total = kb("MemTotal:").ok_or_else(|| bad("MemTotal"))?;
-    let available = kb("MemAvailable:")
-        .or_else(|| Some(kb("MemFree:")? + kb("Cached:").unwrap_or(0)))
-        .ok_or_else(|| bad("MemAvailable"))?;
-    Ok(HostMemory {
-        total_mb: total / 1024,
-        available_mb: available / 1024,
-    })
-}
-
-/// `"<TotalVisibleMemorySize> <FreePhysicalMemory>"` (kB).
-pub fn parse_windows(text: &str) -> MikoResult<HostMemory> {
-    let mut n = text
-        .split_whitespace()
-        .map(|v| v.parse::<u64>().map_err(|_| bad("Win32_OperatingSystem")));
-    let total = n.next().ok_or_else(|| bad("Win32_OperatingSystem"))??;
-    let free = n.next().ok_or_else(|| bad("Win32_OperatingSystem"))??;
-    Ok(HostMemory {
-        total_mb: total / 1024,
-        available_mb: free / 1024,
-    })
-}
-
-/// Host memory a process and its direct children use now, in MB: the
-/// emulator launcher runs QEMU as a child. macOS counts the physical
-/// footprint (`top`; RSS misses guest RAM mapped through HVF), Linux `VmRSS`
-/// (KVM guest RAM is in QEMU's RSS). `None` when it can't be measured.
+/// Physical footprint of the VMM process and its direct children, in MiB.
 pub fn process_footprint_mb(pid: u32) -> Option<u64> {
     footprint_of(&process_tree(pid))
 }
@@ -244,7 +135,7 @@ fn parse_ps_cpu(output: &str) -> Option<u32> {
     Some(sum.round() as u32)
 }
 
-/// `pid` and its direct children (the emulator launcher and its QEMU).
+/// Collect the VMM process and its direct children.
 pub fn process_tree(pid: u32) -> Vec<u32> {
     let mut pids = vec![pid];
     if let Ok(out) = Command::new("pgrep")
@@ -260,7 +151,6 @@ pub fn process_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-#[cfg(target_os = "macos")]
 fn footprint_of(pids: &[u32]) -> Option<u64> {
     let mut args = vec![
         "-l".to_string(),
@@ -282,31 +172,6 @@ fn footprint_of(pids: &[u32]) -> Option<u64> {
         })
         .sum();
     (sum > 0).then_some(sum)
-}
-
-#[cfg(target_os = "linux")]
-fn footprint_of(pids: &[u32]) -> Option<u64> {
-    let sum: u64 = pids
-        .iter()
-        .filter_map(|p| {
-            let status = std::fs::read_to_string(format!("/proc/{p}/status")).ok()?;
-            let kb: u64 = status
-                .lines()
-                .find_map(|l| l.strip_prefix("VmRSS:"))?
-                .trim()
-                .trim_end_matches("kB")
-                .trim()
-                .parse()
-                .ok()?;
-            Some(kb / 1024)
-        })
-        .sum();
-    (sum > 0).then_some(sum)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn footprint_of(_pids: &[u32]) -> Option<u64> {
-    None
 }
 
 /// `top`'s MEM column (`4643M`, `812K+`, `2G-`) in MB.
@@ -356,20 +221,6 @@ Pages purgeable:                                   8.
         assert_eq!(m.available_mb, 2672);
         assert!(parse_macos("x", VM_STAT).is_err());
         assert!(parse_macos("1", "no header").is_err());
-
-        let l = parse_meminfo(
-            "MemTotal:       16314020 kB\nMemFree:          812344 kB\nMemAvailable:    9876544 kB\n",
-        )
-        .unwrap();
-        assert_eq!((l.total_mb, l.available_mb), (15931, 9645));
-        let old = parse_meminfo("MemTotal: 2048000 kB\nMemFree: 1024000 kB\nCached: 512000 kB\n")
-            .unwrap();
-        assert_eq!(old.available_mb, 1500, "kernels without MemAvailable");
-        assert!(parse_meminfo("").is_err());
-
-        let w = parse_windows("16658228 8123456\r\n").unwrap();
-        assert_eq!((w.total_mb, w.available_mb), (16267, 7933));
-        assert!(parse_windows("16658228").is_err());
     }
 
     #[test]
@@ -391,14 +242,6 @@ Pages purgeable:                                   8.
             process_footprint_mb(std::process::id()).is_some(),
             "our own footprint"
         );
-    }
-
-    #[test]
-    fn abi_matches_arch() {
-        #[cfg(target_arch = "aarch64")]
-        assert_eq!((host_abi(), host_arch()), ("arm64-v8a", "aarch64"));
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!((host_abi(), host_arch()), ("x86_64", "x64"));
     }
 
     #[test]

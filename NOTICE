@@ -28,13 +28,22 @@ Third-party attributions:
   and PackageInspector.swift.
   macOS screen recording adapts Avo's ScreenRecorder.swift, RecordingAudio.swift
   and CaptureAudio.swift.
+  Secondary display and touch routing adapt Avo's HostAgent.swift.
+  The status item and Dock app bundles follow MenuBarController.swift and ShimBuilder.swift.
+  Android app icons, notifications and web intents adapt Avo's guest/clipboard
+  and guest/links helpers (including the public Links test signing key).
   Android gamepad hotplug adapts Avo's EngineGamepad.swift.
-  Virtual camera framing and system language sync adapt Avo's CameraFeed.swift
-  and guest/macstate, respectively.
+  Virtual camera framing and Mac camera capture adapt Avo's CameraFeed.swift.
+  System language sync, battery simulation and virtual fingerprint controls
+  adapt Avo's guest/macstate, MacState.swift and GuestFingerprints.swift.
   Android 17 guest display and camera compatibility scripts adapt Avo's
   GuestComposer.swift and GuestCamera.swift.
   Device-specific init_boot preparation adapts Avo's MagiskRoot.swift and
   HostAgent.swift and invokes the official Magisk APK's patcher in Android.
+  GPS route playback and network speed profiles adapt Avo's LocationCenter,
+  LocationRoute, RoutePlayback and NetworkSpeed.
+  Android widget hosting adapts Avo's guest/widgets, including its public
+  debug signing key. Diagnostics export adapts DiagnosticsReport.swift.
 - Avo VMM, Copyright 2026 Avo contributors, BSD 3-Clause. The application
   builds the upstream engine from source. crates/miko-sdk/src/cuttlefish.rs
   adapts its Android sparse image expansion. The license is reproduced below.
@@ -46,15 +55,15 @@ Third-party attributions:
   The platform-tools notices are in
   Contents/Resources/licenses/Android-platform-tools-NOTICE.txt.
 - Geist, Geist Mono (c) 2021 Vercel, and Noto Kufi Arabic (c) Google, are
-  distributed with the app under the SIL Open Font License 1.1 (see
+  included in the design source materials under the SIL Open Font License 1.1 (see
   apps/miko-swiftui/Resources/fonts/OFL-*.txt).
 - Lucide icon references are ISC licensed; see assets/lucide/LICENSE-lucide.txt.
 
 Attributions retained for earlier releases:
-- crates/jidr-proto/proto/*.proto: the Android Emulator's public gRPC
+- Historical upstream path crates/jidr-proto/proto/*.proto: the Android Emulator's public gRPC
   definitions, Copyright (C) 2018 The Android Open Source Project, licensed
   under the Apache License 2.0.
-- crates/jidr-root/src/magisk/: the Magisk ramdisk patch and environment
+- Historical upstream path crates/jidr-root/src/magisk/: the Magisk ramdisk patch and environment
   layout (payload extraction, `.backup/.magisk` config, `overlay.d/sbin`
   entries, su-policy grant) is ported from avdroot, Copyright (c) 2026
   ejfkdev, licensed under the MIT License

@@ -642,13 +642,14 @@ final class KeyMappingStore: ObservableObject {
         return true
     }
 
-    func updateForeground(_ package: String, isLauncher: Bool? = false, beforeSwitch: () -> Void) {
-        foregroundIsLauncher = isLauncher
+    func updateForeground(_ package: String?, isLauncher: Bool? = false, beforeSwitch: () -> Void) {
+        if foregroundIsLauncher != isLauncher { foregroundIsLauncher = isLauncher }
         if foregroundPackage != package {
             foregroundPackage = package; manuallyOverriddenPackage = nil
         }
-        associatedProfile = associations.profiles[package]
-        guard UserDefaults.standard.bool(forKey: "miko.keymap.autoSwitch"), associationError == nil, !editing,
+        let association = package.flatMap { associations.profiles[$0] }
+        if associatedProfile != association { associatedProfile = association }
+        guard let package, isLauncher != true, UserDefaults.standard.bool(forKey: "miko.keymap.autoSwitch"), associationError == nil, !editing,
               manuallyOverriddenPackage != package, let profile = associations.profiles[package] else { return }
         let target: String? = profile.isEmpty ? nil : profile
         guard target != activeProfileName else { return }

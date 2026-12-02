@@ -10,7 +10,7 @@
 
 ## 准备环境
 
-使用 Apple Silicon、macOS 15+、Xcode 及仓库固定的 Rust 工具链。以 `cargo xtask ci` 运行 Rust 检查，用 `bash apps/miko-swiftui/test.sh` 运行 Swift 逻辑与本地化检查。
+使用 Apple Silicon、macOS 15+、Xcode 及仓库固定的 Rust 工具链。构建桌面应用或发行包前，运行 `rustup target add aarch64-unknown-linux-musl`，用于编译设备内的 Android ID 工具。以 `cargo xtask ci` 运行 Rust 检查，用 `bash apps/miko-swiftui/test.sh` 运行 Swift 逻辑与本地化检查。
 
 如已备好原版 Avo.app、platform-tools 和已解包的 Cuttlefish arm64 镜像，可设置 `MIKO_AVO_RUNTIME_APP`、`MIKO_AVO_ADB` 和 `MIKO_AVO_IMAGE`，再运行 `cargo xtask e2e-mac`。测试在独立的临时目录中准备 APFS 写层。
 

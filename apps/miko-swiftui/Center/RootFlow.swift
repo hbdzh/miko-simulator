@@ -21,7 +21,7 @@ extension CenterModel {
         if raw.unicodeScalars.contains(where: { $0.value >= 0x2E80 }) { return raw }
         let exact: [(String, String)] = [
             ("Magisk will ask to grant root to Shell. Tap Grant in the device window.",
-             "Magisk 将在设备窗口中请求为 Shell 授予 Root 权限。请在设备窗口中点按“允许”。"),
+             "Magisk 将在引擎窗口中请求为 Shell 授予 Root 权限。请在引擎窗口中点按“允许”。"),
             ("root grant to Shell was denied or timed out; tap Grant and try again, or revert",
              "Shell 未获得 Root 授权（被拒绝或等待超时）；请点按“允许”后重试，或回退到无 Root。"),
             ("cancelled", "已取消"),
@@ -32,15 +32,15 @@ extension CenterModel {
             ("Using bundled Magisk", "正在使用内置 Magisk"),
             ("Downloading Magisk ", "正在下载 Magisk "),
             ("Patching the ramdisk for Magisk ", "正在修补 Magisk 启动镜像 "),
-            ("Stopping before the cold boot", "正在安全停止设备，准备冷启动"),
-            ("Cold booting", "正在冷启动设备"),
+            ("Stopping before the cold boot", "正在安全停止引擎，准备冷启动"),
+            ("Cold booting", "正在冷启动引擎"),
             ("Installing the Magisk app", "正在安装 Magisk 应用"),
             ("Setting up Magisk's environment", "正在配置 Magisk 环境"),
-            ("Play Store: open the Magisk app", "请在设备中打开 Magisk 完成设置，然后为 Shell 授权"),
-            ("Rebooting", "正在重启设备"),
+            ("Play Store: open the Magisk app", "请在引擎中打开 Magisk 完成设置，然后为 Shell 授权"),
+            ("Rebooting", "正在重启引擎"),
             ("Granting the adb shell su access", "正在授予 shell root 权限"),
             ("Verifying root", "正在验证 Root 权限"),
-            ("Magisk will ask to grant root to Shell", "Magisk 将在设备窗口中请求为 Shell 授予 Root 权限。请在设备窗口中点按“允许”。"),
+            ("Magisk will ask to grant root to Shell", "Magisk 将在引擎窗口中请求为 Shell 授予 Root 权限。请在引擎窗口中点按“允许”。"),
         ]
         for (english, chinese) in pairs where raw.hasPrefix(english) {
             return chinese + raw.dropFirst(english.count)
@@ -91,30 +91,15 @@ extension CenterModel {
         }
     }
 
+    func cancelRootSetupJob(_ job: String) {
+        call("jobs.cancel", ["job": job]) { [weak self] result in
+            if case .failure(let error) = result { self?.showError(error) }
+        }
+    }
+
     /// The step clock, e.g. "0:18".
     func rootClock(_ seconds: Int) -> String { RootSteps.clock(seconds) }
 
-    /// The running `root.set` job for a device, for "Stop and revert".
-    /// The center protocol's job events carry the job id, but CenterModel
-    /// keeps those internal, so ask `jobs.list` instead.
-    func findRootJob(device: String, done: @escaping (String?) -> Void) {
-        call("jobs.list", ["all": false]) { result in
-            guard case .success(let value) = result,
-                  let jobs = try? self.decode(value, as: [RootJobRef].self) else { done(nil); return }
-            let match = jobs.first(where: { job in
-                job.kind == "root.set" && job.device == device && ["pending", "running"].contains(job.state)
-            })
-            done(match?.id)
-        }
-    }
-}
-
-/// A `jobs.list` row (miko_core::model::Job, only the fields the sheet needs).
-struct RootJobRef: Decodable {
-    let id: String
-    let kind: String
-    let device: String?
-    let state: String
 }
 
 // MARK: - Tracker
@@ -204,35 +189,18 @@ final class RootFlowStore: ObservableObject {
         guard engine.outcome == nil, !engine.stopRequested else { return }
         engine.stopRequested = true
         revertAfterStop = true
-        model.findRootJob(device: id) { [weak self] job in
-            guard let self else { return }
-            guard let job else {
-                self.model.notice = self.model.text("没有找到正在进行的 Root 任务；请稍后在 Root 管理中回退。",
-                                                    "Couldn't find the running root job; revert from Root management.")
-                self.revertAfterStop = false
-                return
-            }
-            self.model.call("jobs.cancel", ["job": job]) { [weak self] result in
-                if case .failure(let error) = result {
-                    self?.model.notice = OperationMessages.error(error.localizedDescription, language: self?.model.language ?? 1)
-                }
-            }
+        guard let job = model.rootStartJob(id) else {
+            engine.stopRequested = false
+            revertAfterStop = false
+            return
         }
+        model.cancelRootSetupJob(job)
     }
 
-    /// The guided tap's Cancel: stop the wait without reverting; the sheet
-    /// then shows the unverified state (ADR-0002).
     func cancelGrant() {
-        guard engine.outcome == nil else { return }
+        guard engine.outcome == nil, let job = model.rootStartJob(id) else { return }
         engine.stopRequested = true
-        model.findRootJob(device: id) { [weak self] job in
-            guard let self, let job else { return }
-            self.model.call("jobs.cancel", ["job": job]) { [weak self] result in
-                if case .failure(let error) = result {
-                    self?.model.notice = OperationMessages.error(error.localizedDescription, language: self?.model.language ?? 1)
-                }
-            }
-        }
+        model.cancelRootSetupJob(job)
     }
 
     /// "Try again": run the whole setup again.
@@ -248,7 +216,7 @@ final class RootFlowStore: ObservableObject {
 
     /// "Revert to unrooted" from the failed/unverified body.
     func revertToUnrooted() {
-        model.operation("root.set", id: id, params: ["mode": "none"])
+        model.revertFullRoot(id)
     }
 
     /// The log tail, ready for the pasteboard.
@@ -344,7 +312,11 @@ struct FullRootView: View {
     @State private var showSteps = false
     @State private var confirmRevert = false
 
-    init(model: CenterModel, target: RootPresentation) {
+    let onClose: (() -> Void)?
+    private func closePage() { if let onClose { onClose() } else { dismiss() } }
+
+    init(model: CenterModel, target: RootPresentation, onClose: (() -> Void)? = nil) {
+        self.onClose = onClose
         self.model = model
         self.target = target
         _store = StateObject(wrappedValue: RootFlowStore(model: model, target: target))
@@ -384,17 +356,18 @@ struct FullRootView: View {
             Divider()
             footer
         }
-        .frame(width: 600)
+        .frame(maxWidth: onClose == nil ? 600 : .infinity)
+        .background(WbColor.surface)
         .tint(WbColor.accent)
         .onAppear { store.attach() }
         .onDisappear { store.detach() }
-        .onChange(of: store.closeRequested) { close in if close { dismiss() } }
+        .onChange(of: store.closeRequested) { close in if close { closePage() } }
         .alert(t("回退到无 Root？", "Revert to unrooted?"), isPresented: $confirmRevert) {
             Button(t("取消", "Cancel"), role: .cancel) { }
-            Button(t("回退", "Revert"), role: .destructive) { store.revertToUnrooted(); dismiss() }
+            Button(t("回退", "Revert"), role: .destructive) { store.revertToUnrooted(); closePage() }
         } message: {
-            Text(t("将移除 Magisk 并冷启动设备，可能需要一些时间。游戏数据不受影响，但请先保存进度。",
-                   "Magisk is removed and the device cold-boots, which can take a while. Your game data is kept, but save your progress first."))
+            Text(t("将移除 Magisk 并冷启动引擎，可能需要一些时间。游戏数据不受影响，但请先保存进度。",
+                   "Magisk is removed and the engine cold-boots, which can take a while. Your game data is kept, but save your progress first."))
         }
     }
 
@@ -419,7 +392,7 @@ struct FullRootView: View {
                     .wbFont(WbType.label)
                     .foregroundStyle(WbColor.warning)
             }
-            Button(t("关闭", "Close")) { dismiss() }
+            Button(t("关闭", "Close")) { closePage() }
                 .buttonStyle(WbPillButtonStyle())
                 .keyboardShortcut(.cancelAction)
         }.padding(WbSpace.lg)
@@ -448,7 +421,7 @@ struct FullRootView: View {
     private var headline: String {
         switch presentation.phase {
         case .progress: return t("正在配置 Root…", "Setting up root…")
-        case .grant: return t("请在设备窗口中点按“允许”", "Tap Grant on the device")
+        case .grant: return t("请在引擎窗口中点按“允许”", "Tap Grant on the engine")
         case .success: return t("Root 已就绪", "Rooted")
         case .failed: return t("Root 配置失败", "Root failed")
         case .unverified: return t("Root 未验证", "Root unverified")
@@ -473,11 +446,11 @@ struct FullRootView: View {
     private var explanation: String {
         switch presentation.phase {
         case .progress:
-            return t("重启设备完成 Root 配置（约 40 秒）。请保持运行；也可以关闭本面板，配置会继续。",
-                     "Reboots the device to finish root setup (about 40 s). Leave it running; you can close this sheet.")
+            return t("重启引擎完成 Root 配置（约 40 秒）。请保持运行；也可以关闭本面板，配置会继续。",
+                     "Reboots the engine to finish root setup (about 40 s). Leave it running; you can close this sheet.")
         case .grant:
-            return t("Magisk 将要求为 Shell 授予 Root 权限。请在设备窗口中点按“允许”。miko 还会等待 \(presentation.grantLeft)；“永久允许”由你决定。",
-                     "Magisk will ask to grant root to Shell. Tap Grant in the device window. miko waits \(presentation.grantLeft) more; \"Forever\" is up to you.")
+            return t("Magisk 将要求为 Shell 授予 Root 权限。请在引擎窗口中点按“允许”。miko 还会等待 \(presentation.grantLeft)；“永久允许”由你决定。",
+                     "Magisk will ask to grant root to Shell. Tap Grant in the engine window. miko waits \(presentation.grantLeft) more; \"Forever\" is up to you.")
         case .success:
             return t("miko 已确认 su 确实以 Root 身份响应，因此才显示“已就绪”。",
                      "miko checked that su really answers as root before saying so.")
@@ -658,23 +631,23 @@ struct FullRootView: View {
                 Button(t("停止并回退", "Stop and revert"), role: .destructive) { store.stopAndRevert() }
                     .buttonStyle(WbPillButtonStyle())
                 Spacer()
-                Button(t("在后台继续", "Continue in background")) { dismiss() }
+                Button(t("在后台继续", "Continue in background")) { closePage() }
                     .buttonStyle(WbPillButtonStyle())
             case .grant:
                 Button(t("取消", "Cancel"), role: .destructive) { store.cancelGrant() }
                     .buttonStyle(WbPillButtonStyle())
                 Spacer()
-                Button(t("在后台继续", "Continue in background")) { dismiss() }
+                Button(t("在后台继续", "Continue in background")) { closePage() }
                     .buttonStyle(WbPillButtonStyle())
             case .success:
                 Button(showSteps ? t("隐藏步骤", "Hide steps") : t("显示步骤", "Show steps")) { showSteps.toggle() }
                     .buttonStyle(WbPillButtonStyle())
                 if presentation.canOpenPlayer {
-                    Button(t("打开设备窗口", "Open device window")) { model.openGame(target.id) }
+                    Button(t("打开引擎窗口", "Open engine window")) { model.openGame(target.id) }
                         .buttonStyle(WbPillButtonStyle())
                 }
                 Spacer()
-                Button(t("完成", "Done")) { dismiss() }
+                Button(t("完成", "Done")) { closePage() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
             case .failed:
@@ -704,7 +677,7 @@ struct FullRootView: View {
                 Text(t("正在回退…", "Reverting…")).wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
             case .idle:
                 Spacer()
-                Button(t("关闭", "Close")) { dismiss() }
+                Button(t("关闭", "Close")) { closePage() }
                     .buttonStyle(WbPillButtonStyle())
             }
         }

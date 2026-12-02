@@ -1,10 +1,12 @@
 //! Authenticated loopback ADB relay for avo-vmm's hybrid vsock.
 //! The handshake follows Avo's Apache-2.0 ADBAuthGate.swift.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -15,14 +17,166 @@ use security_framework_sys::item::{
     kSecAttrKeyClass, kSecAttrKeyClassPublic, kSecAttrKeyType, kSecAttrKeyTypeRSA,
 };
 use security_framework_sys::key::SecKeyCreateWithData;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::sync::{Mutex, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 use tokio::time::timeout;
 
 const CNXN: u32 = u32::from_le_bytes(*b"CNXN");
 const AUTH: u32 = u32::from_le_bytes(*b"AUTH");
 const ADB_PORT: u32 = 6520;
+
+struct PauseState {
+    paused: bool,
+    paused_at: Option<Instant>,
+    last_use: Instant,
+    streams: HashSet<(u64, bool, u32)>,
+    passive: HashSet<(u64, bool, u32)>,
+}
+
+/// Serializes engine pause/resume with ADB traffic for one VM boot.
+pub struct PauseGate {
+    control: PathBuf,
+    state: Mutex<PauseState>,
+    next_connection: AtomicU64,
+    resumed: watch::Sender<Duration>,
+}
+
+impl PauseGate {
+    pub fn new(control: PathBuf) -> Self {
+        let (resumed, _) = watch::channel(Duration::ZERO);
+        Self {
+            control,
+            state: Mutex::new(PauseState {
+                paused: false,
+                paused_at: None,
+                last_use: Instant::now(),
+                streams: HashSet::new(),
+                passive: HashSet::new(),
+            }),
+            next_connection: AtomicU64::new(0),
+            resumed,
+        }
+    }
+
+    pub fn subscribe_resume(&self) -> watch::Receiver<Duration> {
+        self.resumed.subscribe()
+    }
+
+    fn did_resume(&self, state: &mut PauseState) {
+        state.paused = false;
+        if let Some(at) = state.paused_at.take() {
+            self.resumed.send_replace(at.elapsed());
+        }
+    }
+
+    async fn command(&self, command: &str) -> io::Result<()> {
+        timeout(Duration::from_secs(8), async {
+            let mut socket = UnixStream::connect(&self.control).await?;
+            socket.write_all(format!("{command}\n").as_bytes()).await?;
+            let mut line = String::new();
+            BufReader::new(socket).read_line(&mut line).await?;
+            if line.trim() == "ok" {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("Avo control: {}", line.trim())))
+            }
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Avo control timed out"))?
+    }
+
+    pub async fn wake(&self) -> io::Result<()> {
+        let mut state = self.state.lock().await;
+        if state.paused {
+            self.command("resume").await?;
+            self.did_resume(&mut state);
+        }
+        state.last_use = Instant::now();
+        Ok(())
+    }
+
+    pub async fn pause_if_idle(&self, idle: Duration) -> io::Result<bool> {
+        let mut state = self.state.lock().await;
+        if state.paused || !state.streams.is_empty() || state.last_use.elapsed() < idle {
+            return Ok(false);
+        }
+        if let Err(error) = self.command("pause").await {
+            // The engine may have paused even if its reply was lost.
+            let _ = self.command("resume").await;
+            return Err(error);
+        }
+        state.paused = true;
+        state.paused_at = Some(Instant::now());
+        Ok(true)
+    }
+
+    pub async fn paused(&self) -> bool {
+        self.state.lock().await.paused
+    }
+
+    pub async fn defer_pause(&self) {
+        self.state.lock().await.last_use = Instant::now();
+    }
+
+    async fn packet(
+        &self,
+        connection: u64,
+        host: bool,
+        command: u32,
+        local: u32,
+        remote: u32,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let mut state = self.state.lock().await;
+        let local_key = (connection, host, local);
+        let remote_key = (connection, !host, remote);
+        let open = command == u32::from_le_bytes(*b"OPEN");
+        let close = command == u32::from_le_bytes(*b"CLSE");
+        let passive = state.passive.contains(&local_key)
+            || state.passive.contains(&remote_key)
+            || (open
+                && host
+                && [
+                    &b"miko.guest.GuestHelper"[..],
+                    &b"android.hardware.camera.provider-V1-external-service"[..],
+                    &b"dumpsys display | grep mViewports="[..],
+                ]
+                .iter()
+                .any(|name| payload.windows(name.len()).any(|part| part == *name)));
+        if !passive && state.paused {
+            self.command("resume").await?;
+            self.did_resume(&mut state);
+        }
+        if !passive {
+            state.last_use = Instant::now();
+        }
+        if close {
+            state.streams.remove(&local_key);
+            state.streams.remove(&remote_key);
+            state.passive.remove(&local_key);
+            state.passive.remove(&remote_key);
+        } else if passive {
+            if local != 0 {
+                state.passive.insert(local_key);
+            }
+            if remote != 0 {
+                state.passive.insert(remote_key);
+            }
+        } else if open {
+            state.streams.insert(local_key);
+        }
+        Ok(())
+    }
+
+    async fn disconnected(&self, connection: u64) {
+        let mut state = self.state.lock().await;
+        state.streams.retain(|(id, _, _)| *id != connection);
+        state.passive.retain(|(id, _, _)| *id != connection);
+    }
+}
 
 pub struct AdbForwarder {
     address: SocketAddr,
@@ -30,7 +184,11 @@ pub struct AdbForwarder {
 }
 
 impl AdbForwarder {
-    pub async fn start(vsock: PathBuf, public_key: &str) -> io::Result<Self> {
+    pub async fn start(
+        vsock: PathBuf,
+        public_key: &str,
+        activity: Arc<PauseGate>,
+    ) -> io::Result<Self> {
         let key = Arc::new(decode_key(public_key)?);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
@@ -40,8 +198,8 @@ impl AdbForwarder {
                 tokio::select! {
                     accepted = listener.accept(), if clients.len() < 16 => {
                         let Ok((socket, _)) = accepted else { break };
-                        let (key, path) = (key.clone(), vsock.clone());
-                        clients.spawn(async move { let _ = forward(socket, &path, &key).await; });
+                        let (key, path, activity) = (key.clone(), vsock.clone(), activity.clone());
+                        clients.spawn(async move { let _ = forward(socket, &path, &key, &activity).await; });
                     }
                     _ = clients.join_next(), if !clients.is_empty() => {}
                 }
@@ -61,16 +219,65 @@ impl Drop for AdbForwarder {
     }
 }
 
-async fn forward(mut client: TcpStream, path: &Path, key: &SecKey) -> io::Result<()> {
+async fn forward(
+    mut client: TcpStream,
+    path: &Path,
+    key: &SecKey,
+    activity: &PauseGate,
+) -> io::Result<()> {
     let mut guest = timeout(Duration::from_secs(10), async {
         let connect = admit(&mut client, key).await?;
+        activity.wake().await?;
         let mut guest = connect_vsock(path, ADB_PORT).await?;
         guest.write_all(&connect).await?;
         Ok::<_, io::Error>(guest)
     })
     .await??;
-    tokio::io::copy_bidirectional(&mut client, &mut guest).await?;
-    Ok(())
+    let connection = activity.next_connection.fetch_add(1, Ordering::Relaxed);
+    let (client_read, client_write) = client.split();
+    let (guest_read, guest_write) = guest.split();
+    let result = tokio::select! {
+        result = relay(client_read, guest_write, activity, connection, true) => result,
+        result = relay(guest_read, client_write, activity, connection, false) => result,
+    };
+    activity.disconnected(connection).await;
+    result
+}
+
+async fn relay(
+    mut input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    activity: &PauseGate,
+    connection: u64,
+    host: bool,
+) -> io::Result<()> {
+    loop {
+        let mut header = [0u8; 24];
+        match input.read_exact(&mut header).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let word = |offset: usize| {
+            u32::from_le_bytes([
+                header[offset],
+                header[offset + 1],
+                header[offset + 2],
+                header[offset + 3],
+            ])
+        };
+        let length = word(12) as usize;
+        if length > 1024 * 1024 {
+            return Err(io::Error::other("ADB packet exceeds maximum size"));
+        }
+        let mut bytes = vec![0; length];
+        input.read_exact(&mut bytes).await?;
+        activity
+            .packet(connection, host, word(0), word(4), word(8), &bytes)
+            .await?;
+        output.write_all(&header).await?;
+        output.write_all(&bytes).await?;
+    }
 }
 
 /// Connect to an Android guest port through the Avo hybrid vsock socket.

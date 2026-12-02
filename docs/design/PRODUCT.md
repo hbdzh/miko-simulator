@@ -1,6 +1,6 @@
 # Miko (جذر): product brief for designers
 
-> The source of truth for design work. If anything here seems ambiguous, the decisions in `docs/decisions/log.md` settle it.
+> 历史产品设计简报。当前界面规范见 [V2 界面设计系统](../ui-design-system.md)。
 
 ## 1. What Miko is
 

@@ -4,6 +4,7 @@ mod avo;
 mod avo_images;
 mod flow;
 mod flow_device;
+mod folder_sync;
 pub mod jobs;
 mod lifecycle;
 mod locks;
@@ -34,6 +35,7 @@ pub struct Daemon {
     pub(crate) state: Arc<State>,
     pub(crate) avo: Arc<avo::AvoProvider>,
     pub(crate) jobs: Arc<jobs::JobManager>,
+    pub(crate) folder_sync: Arc<folder_sync::SyncProvider>,
     pub(crate) locks: locks::DeviceLocks,
     idle_timeout: Option<std::time::Duration>,
     /// Fired by `daemon.shutdown`.
@@ -85,6 +87,8 @@ impl DaemonBuilder {
         let mut registry = Registry::new();
         registry.register(Arc::new(jobs::JobsProvider::new(jobs.clone())))?;
         registry.register(Arc::new(flow::FlowProvider::with_avo(avo.clone())))?;
+        let folder_sync = Arc::new(folder_sync::SyncProvider::new(state.clone(), avo.clone()));
+        registry.register(folder_sync.clone())?;
         registry.register(avo.clone())?;
         for p in self.providers {
             registry.register(p)?;
@@ -93,6 +97,7 @@ impl DaemonBuilder {
             state,
             avo,
             jobs,
+            folder_sync,
             locks: locks::DeviceLocks::default(),
             idle_timeout,
             stop: tokio::sync::Notify::new(),
@@ -162,6 +167,7 @@ impl Daemon {
                 miko_core::MikoError::busy(format!("cannot open Miko storage: {error}"))
             })?;
         let listener = server::bind(&path)?;
+        self.folder_sync.listen();
         tracing::info!(socket = %path.display(), version = %self.version, "daemon listening");
         let idle = {
             let me = self.clone();
@@ -175,11 +181,36 @@ impl Daemon {
         };
         let reaper = {
             let avo = self.avo.clone();
+            let jobs = self.jobs.clone();
+            let data = self.state.paths.data.clone();
+            let state = self.state.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                let mut checks = 0;
                 loop {
                     tick.tick().await;
                     avo.reap().await;
+                    checks += 1;
+                    if checks >= 15 {
+                        checks = 0;
+                        let active = jobs.list(false);
+                        let global_busy = active.iter().any(|job| job.device.is_none());
+                        let busy_devices = active.iter().filter_map(|job| job.device).collect();
+                        for device in avo
+                            .auto_pause(
+                                crate::avo::auto_pause_minutes(&data),
+                                global_busy,
+                                &busy_devices,
+                            )
+                            .await
+                        {
+                            miko_core::provider::DaemonContext::emit(
+                                &*state,
+                                "device.changed",
+                                serde_json::json!({"device": device}),
+                            );
+                        }
+                    }
                 }
             })
         };

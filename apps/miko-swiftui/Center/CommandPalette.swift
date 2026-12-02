@@ -8,12 +8,52 @@ import Foundation
 /// Icon/grouping of an entry, mirroring the Slint palette's PaletteKind.
 enum PaletteKind: Equatable {
     case device
+    case application
     case action
     case setting
 }
 
+enum PaletteTool: Int, CaseIterable {
+    case battery, gps, network, logcat, root, phone, clipboard, fingerprint, cameras
+    case developer, microphone, recording, sensors, identity, sharedFolder
+
+    func title(_ text: (String, String) -> String) -> String {
+        switch self {
+        case .battery: return text("电池", "Battery")
+        case .gps: return "GPS"
+        case .network: return text("网络", "Network")
+        case .logcat: return "Logcat"
+        case .root: return text("Root 管理", "Root")
+        case .phone: return text("电话与短信", "Calls & SMS")
+        case .clipboard: return text("剪贴板", "Clipboard")
+        case .fingerprint: return text("指纹", "Fingerprint")
+        case .cameras: return text("摄像头", "Cameras")
+        case .developer: return text("开发者选项", "Developer options")
+        case .microphone: return text("麦克风", "Microphone")
+        case .recording: return text("视频录屏", "Screen recording")
+        case .sensors: return text("传感器", "Sensors")
+        case .identity: return text("引擎标识", "Engine identity")
+        case .sharedFolder: return text("共享文件夹", "Shared folder")
+        }
+    }
+
+    private var gpsAliases: [String] {
+        ["定位", "位置", "地图", "location", "positioning", "map"]
+    }
+
+    var searchTerms: String {
+        self == .gps ? gpsAliases.joined(separator: " ") : title { zh, en in zh + " " + en }
+    }
+
+    func matchesName(_ query: String) -> Bool {
+        title { zh, _ in zh }.lowercased() == query || title { _, en in en }.lowercased() == query
+            || (self == .gps && gpsAliases.contains(query))
+    }
+}
+
 /// What running an entry does. Device ids are the daemon's device ids.
 enum PaletteAction: Equatable {
+    case openApp(package: String, engine: String)
     case openDevice(String)
     case startDevice(String)
     case stopDevice(String)
@@ -22,6 +62,7 @@ enum PaletteAction: Equatable {
     case deleteDevice(String)
     case folderSync(String)
     case advancedTools(String)
+    case tool(PaletteTool)
     /// Opens the advanced-tools window on its Root tab (modules, certificates,
     /// build props, auto-grant) — the center's root command surface.
     case rootTools(String)
@@ -35,6 +76,10 @@ enum PaletteAction: Equatable {
     case toggleAppearance
     case tasks
     case openSynchronizer
+    case engineManagement
+    case systemStatus
+    case imageManagement
+    case workflows
 }
 
 struct PaletteEntry: Identifiable, Equatable {
@@ -46,13 +91,23 @@ struct PaletteEntry: Identifiable, Equatable {
     /// Slint shows the matching shortcut here (⌘N, ⌘,); informational only.
     let keyboard: String
     let action: PaletteAction
+
+    var section: PaletteKind {
+        if kind == .application { return .application }
+        switch action {
+        case .openDevice, .startDevice, .stopDevice, .restartDevice, .editDevice, .deleteDevice,
+             .folderSync, .advancedTools, .rootTools, .installAPK, .sendFile, .screenshot, .record:
+            return .device
+        default: return .action
+        }
+    }
 }
 
 /// The subset of a device the palette needs, so the catalog stays pure.
 struct PaletteDevice: Equatable {
     enum State: Equatable {
         case running
-        /// Stopped, hibernated or crashed: safe to start, edit or delete.
+        /// Stopped or crashed: safe to start, edit or delete.
         case stopped
         /// Starting, booting or stopping: only Stop is offered.
         case starting
@@ -89,11 +144,20 @@ enum PaletteCatalog {
         for device in devices {
             add(.device, text("打开 ", "Open ") + device.name, device.status, "", .openDevice(device.id))
         }
-        if !sdkReady {
-            add(.action, text("设置 Android SDK", "Set up Android SDK"),
-                text("查找或安装模拟器和镜像", "Find or install the emulator and an image"), "", .setupSDK)
+        add(.action, text("引擎管理", "Engine Management"), text("多开、批量操作、资源", "Instances, batch actions, resources"), "", .engineManagement)
+        add(.action, text("系统镜像管理", "System Image Management"), text("下载或导入 Android 镜像", "Download or import Android images"), "", .imageManagement)
+        add(.action, text("自动化流程", "Automation Workflows"), text("自动化、工作流、流程编辑器", "Automation and workflow editor"), "", .workflows)
+        if !devices.isEmpty {
+            for tool in PaletteTool.allCases {
+                add(.action, tool.title(text), text("工具箱 · 选择目标引擎", "Toolbox · Choose target engine"), "", .tool(tool))
+            }
         }
-        add(.action, text("新建设备", "New device"), text("根据配置创建设备", "Create a device from a profile"), "⌘N", .newDevice)
+        add(.action, text("系统状态", "System Status"), text("Android 进程、内存、CPU", "Android processes, memory, CPU"), "", .systemStatus)
+        if !sdkReady {
+            add(.action, text("设置运行环境", "Set up runtime"),
+                text("检查模拟器运行环境和镜像", "Check the simulator runtime and images"), "", .setupSDK)
+        }
+        add(.action, text("新建引擎", "New engine"), text("创建 Android 运行环境", "Create an Android runtime"), "⌘N", .newDevice)
         for device in devices {
             if device.canStop {
                 add(.action, text("停止 ", "Stop ") + device.name, text("关闭 Android", "Shuts down Android"), "", .stopDevice(device.id))
@@ -102,34 +166,36 @@ enum PaletteCatalog {
                 add(.action, text("启动 ", "Start ") + device.name, device.android, "", .startDevice(device.id))
             }
             if device.isRunning {
-                add(.action, text("重启 ", "Restart ") + device.name, text("停止并重新启动设备", "Stop and start the device"), "", .restartDevice(device.id))
+                add(.action, text("重启 ", "Restart ") + device.name, text("停止并重新启动引擎", "Stop and start the engine"), "", .restartDevice(device.id))
+            }
+            if device.canConfigure || device.isRunning {
+                add(.action, text("引擎配置 ", "Engine settings ") + device.name, text("名称、内存、CPU、屏幕", "Name, RAM, CPU, screen"), "", .editDevice(device.id))
             }
             if device.canConfigure {
-                add(.action, text("编辑 ", "Edit ") + device.name, text("名称、内存、CPU、屏幕", "Name, RAM, CPU, screen"), "", .editDevice(device.id))
-            }
-            if device.canConfigure {
-                add(.action, text("删除 ", "Delete ") + device.name, text("删除设备及其数据", "Deletes the device and its data"), "", .deleteDevice(device.id))
+                add(.action, text("删除 ", "Delete ") + device.name, text("删除引擎及其数据", "Deletes the engine and its data"), "", .deleteDevice(device.id))
             }
             add(.action, text("共享文件夹 ", "Shared folder ") + device.name, text("查看 Mac 和 Android 的共享路径", "View the shared paths on Mac and Android"), "", .folderSync(device.id))
             add(.action, text("工具箱 ", "Toolbox ") + device.name, text("电池、GPS、网络、传感器", "Battery, GPS, network, sensors"), "", .advancedTools(device.id))
                 add(.action, text("Root 工具 ", "Root tools ") + device.name, text("模块、证书、系统属性、自动授权", "Modules, certificates, build props, auto-grant"), "", .rootTools(device.id))
+            if device.canStart || device.isRunning {
+                add(.action, text("安装应用 ", "Install apps ") + device.name, text("选择安装包，按需启动引擎", "Choose packages and start the engine if needed"), "", .installAPK(device.id))
+            }
             if device.isRunning {
-                add(.action, text("安装 APK ", "Install APK ") + device.name, text("选择本机 APK 并安装", "Choose a local APK and install it"), "", .installAPK(device.id))
                 add(.action, text("发送文件 ", "Send file ") + device.name, text("复制文件到设备下载目录", "Copy a file to the device's Download folder"), "", .sendFile(device.id))
                 add(.action, text("截图 ", "Screenshot ") + device.name, text("保存当前设备画面", "Save the current device screen"), "", .screenshot(device.id))
                 add(.action, text("录屏 ", "Record screen ") + device.name, text("开始或停止录屏", "Start or stop recording"), "", .record(device.id))
             }
         }
         add(.action, text("后台任务", "Background tasks"), text("查看进度或取消正在运行的任务", "See progress or cancel running tasks"), "", .tasks)
-        add(.action, text("多设备同步器", "Synchronizer"), text("同步主控与跟随设备的触控与按键输入", "Mirror input from a leader device to followers"), "⇧⌘Y", .openSynchronizer)
+        add(.action, text("同步器", "Synchronizer"), text("同步主控与跟随引擎的触控与按键输入", "Mirror touch and key input between engines"), "⇧⌘Y", .openSynchronizer)
         add(.setting, text("设置", "Settings"), text("SDK、存储、智能体、关于", "SDK, storage, agents, about"), "⌘,", .settings)
-        add(.setting, text("切换浅色和深色", "Toggle light and dark"), text("外观", "Appearance"), "", .toggleAppearance)
         return entries
     }
 
     /// Stable key for an action, without Swift reflection.
     static func actionKey(_ action: PaletteAction) -> String {
         switch action {
+        case .openApp(let package, let engine): return "app:\(engine):\(package)"
         case .openDevice(let id): return "open:\(id)"
         case .startDevice(let id): return "start:\(id)"
         case .stopDevice(let id): return "stop:\(id)"
@@ -138,6 +204,7 @@ enum PaletteCatalog {
         case .deleteDevice(let id): return "delete:\(id)"
         case .folderSync(let id): return "folderSync:\(id)"
         case .advancedTools(let id): return "advanced:\(id)"
+        case .tool(let tool): return "tool:\(tool.rawValue)"
         case .rootTools(let id): return "root:\(id)"
         case .installAPK(let id): return "install:\(id)"
         case .sendFile(let id): return "send:\(id)"
@@ -149,6 +216,10 @@ enum PaletteCatalog {
         case .toggleAppearance: return "appearance"
         case .tasks: return "tasks"
         case .openSynchronizer: return "synchronizer"
+        case .engineManagement: return "engines"
+        case .systemStatus: return "system-status"
+        case .imageManagement: return "images"
+        case .workflows: return "workflows"
         }
     }
 
@@ -165,18 +236,34 @@ enum PaletteCatalog {
         return true
     }
 
-    /// Entries matching `query`; contiguous title matches rank first, the rest
-    /// keep the catalog order so devices stay grouped.
+    /// Exact tool matches keep only precise results. Other queries retain
+    /// the catalog order within each match rank.
     static func filter(_ entries: [PaletteEntry], query: String) -> [PaletteEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return entries }
+        func rank(_ entry: PaletteEntry) -> Int {
+            let title = entry.title.lowercased()
+            if title == trimmed { return 0 }
+            if case .tool(let tool) = entry.action, tool.matchesName(trimmed) { return 0 }
+            return title.contains(trimmed) ? 1 : 2
+        }
+        let exactTool = entries.contains { entry in
+            if case .tool = entry.action { return rank(entry) == 0 }
+            return false
+        }
         return entries.enumerated()
-            .filter { matches(text: $0.element.title, query: trimmed) || matches(text: $0.element.subtitle, query: trimmed) }
+            .filter { _, entry in
+                if case .deleteDevice = entry.action,
+                   !trimmed.hasPrefix("delete"), !trimmed.hasPrefix("删除") { return false }
+                if exactTool { return rank(entry) < 2 }
+                if case .tool(let tool) = entry.action {
+                    return matches(text: entry.title, query: trimmed) || matches(text: tool.searchTerms, query: trimmed)
+                }
+                return matches(text: entry.title, query: trimmed) || matches(text: entry.subtitle, query: trimmed)
+            }
             .sorted { lhs, rhs in
-                let leftContiguous = lhs.element.title.lowercased().contains(trimmed)
-                let rightContiguous = rhs.element.title.lowercased().contains(trimmed)
-                if leftContiguous != rightContiguous { return leftContiguous }
-                return lhs.offset < rhs.offset
+                let left = rank(lhs.element), right = rank(rhs.element)
+                return left == right ? lhs.offset < rhs.offset : left < right
             }
             .map(\.element)
     }

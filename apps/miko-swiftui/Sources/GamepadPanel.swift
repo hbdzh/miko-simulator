@@ -23,9 +23,9 @@ struct GamepadPanel: View {
                 Text(t("游戏手柄", "Game controllers", language)).font(.headline)
                 Spacer()
                 if transport.gamepadState == .connected {
-                    Button(t("断开", "Disconnect", language)) { transport.onToggleGamepad?() }
+                    Button(t("断开", "Disconnect", language)) { transport.onToggleGamepad?() }.buttonStyle(WbPillButtonStyle())
                 } else if transport.gamepadRecovering {
-                    Button(t("取消自动重连", "Cancel reconnection", language)) { transport.onToggleGamepad?() }
+                    Button(t("取消自动重连", "Cancel reconnection", language)) { transport.onToggleGamepad?() }.buttonStyle(WbPillButtonStyle())
                 }
             }
             Picker(t("模式", "Mode", language), selection: $transport.gamepadMode) {
@@ -33,8 +33,11 @@ struct GamepadPanel: View {
                 Text(t("映射触控", "Touch mapping", language)).tag(GamepadInputMode.touch)
             }.wbDropdownStyle()
             .disabled(transport.gamepadState == .connected || transport.gamepadState == .connecting || transport.gamepadRecovering)
-            if transport.gamepadState == .connected {
-                Text(t("连接时，测试操作也会发送到模拟器。", "When connected, test input is also sent to the emulator.", language))
+            Toggle(t("仅测试输入", "Test Input Only", language), isOn: $transport.gamepadTestOnly)
+            if transport.gamepadTestOnly || transport.gamepadState == .connected {
+                Text(transport.gamepadTestOnly
+                     ? t("可以查看按键与摇杆的实时数值，转发已暂停。", "Live buttons and stick values are visible. Forwarding is paused.", language)
+                     : t("手柄输入正在转发到引擎。", "Controller input is being forwarded to the engine.", language))
                     .font(.caption).foregroundStyle(.secondary)
             }
             if transport.gamepadRecovering && transport.gamepadState == .disconnected {
@@ -44,7 +47,12 @@ struct GamepadPanel: View {
             if let error = transport.gamepadListError {
                 Text(error).foregroundStyle(.secondary)
             } else if transport.gamepads.isEmpty {
-                Text(t("没有检测到游戏手柄", "No game controllers detected", language)).foregroundStyle(.secondary)
+                VStack(spacing: 8) {
+                    Image(systemName: "gamecontroller").font(.system(size: 24)).foregroundStyle(WbColor.textTertiary)
+                    Text(t("没有检测到游戏手柄", "No game controllers detected", language)).font(.system(size: 12, weight: .medium))
+                    Text(t("连接手柄后会显示在这里。", "Connected controllers will appear here.", language))
+                        .font(.system(size: 11)).foregroundStyle(WbColor.textSecondary)
+                }.frame(maxWidth: .infinity, minHeight: 100)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -58,9 +66,10 @@ struct GamepadPanel: View {
                                         tuningPackage = mapping.foregroundPackage
                                         tuning = GamepadTuningStore.load(controller: gamepad, package: tuningPackage)
                                         tuningController = gamepad.id
-                                    }
+                                    }.buttonStyle(WbPillButtonStyle()).controlSize(.small)
                                     if gamepad.boundDevice == nil {
                                         Button(t("连接", "Connect", language)) { transport.onSelectGamepad?(gamepad.id) }
+                                            .buttonStyle(WbPillButtonStyle(prominent: true)).controlSize(.small)
                                             .disabled(transport.gamepadState == .connecting || transport.gamepadState == .connected || transport.gamepadRecovering)
                                     }
                                 }
@@ -97,12 +106,17 @@ struct GamepadPanel: View {
         }
         .padding(16)
         .frame(width: 300, alignment: .leading)
+        .background(WbColor.surface)
+        .tint(WbColor.accent)
         .onAppear {
             transport.gamepadPanelOpen = true
             transport.onRefreshGamepads?()
             transport.onRefreshGamepadStatus?()
         }
-        .onDisappear { transport.gamepadPanelOpen = false }
+        .onDisappear {
+            transport.gamepadPanelOpen = false
+            transport.gamepadTestOnly = false
+        }
         .onReceive(refreshTimer) { _ in transport.onRefreshGamepads?() }
         .onChange(of: tuning) { value in
             guard let gamepad = transport.gamepads.first(where: { $0.id == tuningController }) else { return }
@@ -129,7 +143,9 @@ struct GamepadPanel: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(t("应用：", "App: ", language) + (tuningPackage ?? t("默认", "Default", language)))
                 .font(.caption).foregroundStyle(.secondary)
-            Text(t("调校在下次连接时生效。", "Tuning applies on the next connection.", language))
+            Text(transport.avoSession == nil
+                 ? t("调校在下次连接时生效。", "Tuning applies on the next connection.", language)
+                 : t("调校在下次连接或切换应用时生效。", "Tuning applies on the next connection or app switch.", language))
                 .font(.caption).foregroundStyle(.secondary)
             if !names.isDisjoint(with: ["LeftStickX", "LeftStickY"]) {
                 Text(t("左摇杆", "Left stick", language)).font(.caption.bold())

@@ -9,7 +9,7 @@ struct DeviceToolNavigationItem: Equatable {
 }
 
 /// Native table selection, type-to-select and keyboard navigation, with the
-/// compact integrated layout. Selection drawing/colors belong to AppKit.
+/// compact integrated layout and the shared selected-row appearance.
 struct CompactDeviceToolsSidebar: NSViewRepresentable {
     var items: [DeviceToolNavigationItem]
     @Binding var selection: Int
@@ -30,12 +30,13 @@ struct CompactDeviceToolsSidebar: NSViewRepresentable {
         table.addTableColumn(column)
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.headerView = nil
-        table.style = .sourceList
+        table.style = .plain
+        table.selectionHighlightStyle = .regular
         table.backgroundColor = .clear
         table.rowHeight = 32
         table.intercellSpacing = .zero
         table.floatsGroupRows = false
-        table.allowsEmptySelection = false
+        table.allowsEmptySelection = true
         table.allowsMultipleSelection = false
         table.allowsTypeSelect = true
         table.delegate = context.coordinator
@@ -76,6 +77,7 @@ struct CompactDeviceToolsSidebar: NSViewRepresentable {
                 table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
                 if (table.enclosingScrollView?.contentView.bounds.height ?? 0) > 0 { table.scrollRowToVisible(row) }
             }
+            if !currentItems.contains(where: { $0.section == parent.selection }) { table.deselectAll(nil) }
             refreshCells(table)
             updating = false
         }
@@ -83,7 +85,7 @@ struct CompactDeviceToolsSidebar: NSViewRepresentable {
         func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { currentItems[row].section == nil }
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { currentItems[row].section != nil }
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-            currentItems[row].section == nil ? (row == 0 ? 22 : 28) : 32
+            currentItems[row].section == nil ? (row == 0 ? 19 : 23) : tableView.rowHeight
         }
         func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
             currentItems[row].section == nil ? nil : currentItems[row].title
@@ -98,7 +100,7 @@ struct CompactDeviceToolsSidebar: NSViewRepresentable {
             cell.configure(item, selected: row == tableView.selectedRow)
             return cell
         }
-        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { NSTableRowView() }
+        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { CompactDeviceToolRowView() }
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard let table = notification.object as? NSTableView else { return }
             if !updating, currentItems.indices.contains(table.selectedRow), let section = currentItems[table.selectedRow].section {
@@ -117,6 +119,14 @@ struct CompactDeviceToolsSidebar: NSViewRepresentable {
 }
 
 final class CompactDeviceToolsTableView: NSTableView {}
+
+private final class CompactDeviceToolRowView: NSTableRowView {
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard isSelected else { return }
+        NSColor(WbColor.raised).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 6, yRadius: 6).fill()
+    }
+}
 
 private final class CompactDeviceToolCell: NSTableCellView {
     private let heading: Bool
@@ -154,29 +164,26 @@ private final class CompactDeviceToolCell: NSTableCellView {
         }
     }
     required init?(coder: NSCoder) { nil }
-    // Let standard row emphasis propagate to both native cells. System
-    // selection colors then remain correct for accent changes and key focus.
+    // Refresh text and symbol colors when AppKit changes row emphasis.
     override var backgroundStyle: NSView.BackgroundStyle { didSet { applyColors() } }
     func configure(_ item: DeviceToolNavigationItem, selected: Bool) {
         current = selected
         textField?.stringValue = item.title
         textField?.font = .systemFont(ofSize: heading ? 11 : 13, weight: heading || selected ? .medium : .regular)
         if let symbol = item.symbol {
+            let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+                .applying(.init(paletteColors: [selected ? NSColor(WbColor.accentText) : .secondaryLabelColor]))
             let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
-            image?.isTemplate = true
+                .withSymbolConfiguration(configuration)
+            image?.isTemplate = false
             imageView?.image = image
         }
-        imageView?.contentTintColor = nil
         toolTip = item.title
         applyColors()
     }
     private func applyColors() {
-        textField?.textColor = heading ? .secondaryLabelColor
-            : (backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : .labelColor)
-        // No fixed palette or forced normal background: native template symbols
-        // follow the same emphasized/inactive state as their system row.
-        imageView?.contentTintColor = nil
+        textField?.textColor = heading ? .secondaryLabelColor : (current ? NSColor(WbColor.accentText) : .labelColor)
+        imageView?.contentTintColor = current ? NSColor(WbColor.accentText) : .secondaryLabelColor
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()

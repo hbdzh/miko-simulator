@@ -1,0 +1,212 @@
+--- a/engine/hvf/vmm/src/control.rs
++++ b/engine/hvf/vmm/src/control.rs
+@@ -32,6 +32,7 @@
+ //! microphone on|off                  whether Android may use the Mac's
+ //!                                     microphone (virtio/sound.rs; off, it
+ //!                                     records silence)
++//! output-mute on|off                 mute only this VM's Mac audio output
+ //! tap <x> <y> / swipe <x1> <y1> <x2> <y2> [ms]   pixels of scanout 0 (debugging)
+ //! pause                              stop the vCPUs (pause.rs); `ok` once none
+ //!                                     runs guest code, an error when one does
+@@ -398,6 +399,11 @@
+                 Some("off") => false,
+                 _ => return Err("microphone on|off".into()),
+             }),
++            Some("output-mute") => crate::virtio::sound::OUTPUT.set(match words.get(1).copied() {
++                Some("on") => true,
++                Some("off") => false,
++                _ => return Err("output-mute on|off".into()),
++            })?,
+             Some("location") => {
+                 if words.get(1) == Some(&"off") {
+                     self.gnss.set(None);
+--- a/engine/hvf/vmm/src/main.rs
++++ b/engine/hvf/vmm/src/main.rs
+@@ -8,7 +8,7 @@
+ //!                       [--gpu 2d|gfxstream] [--gfxstream-dir DIR] [--hwc client|host]
+ //!                       [--shared-dir DIR] [--refresh-rate HZ] [--bluetooth CONTROLLER]
+ //!                       [--init-boot FILE] [--cellular TYPE:BARS] [--cameras LIST]
+-//!                       [--no-microphone] [--cpu-clusters LIST] [--hardware NAME]
++//!                       [--no-microphone] [--output-mute-capable] [--cpu-clusters LIST] [--hardware NAME]
+ //!
+ //! --properties names a file of key=value lines that replace the image's
+ //! properties (the device profile's identity, e.g. ro.product.model).
+@@ -121,7 +121,7 @@
+
+ const USAGE: &str = "usage: avo-vmm cuttlefish <image dir> [--instance DIR] [--runtime DIR] [--userdata FILE] [--disks DIR] [--cpus N] [--mem MiB] \
+ [--display WxH] [--density DPI] [--timeout S] [--properties FILE] [--verbose] [--gpu 2d|gfxstream] [--gfxstream-dir DIR] [--bluetooth CONTROLLER] [--init-boot FILE] \
+-[--hwc client|host] [--shared-dir DIR] [--refresh-rate HZ] [--cellular TYPE:BARS] [--cameras LIST] [--no-microphone] [--cpu-clusters LIST] \
++[--hwc client|host] [--shared-dir DIR] [--refresh-rate HZ] [--cellular TYPE:BARS] [--cameras LIST] [--no-microphone] [--output-mute-capable] [--cpu-clusters LIST] \
+ [--hardware NAME] [--exit-on-reboot]";
+
+ /// `--gpu`, `--gfxstream-dir` and `--hwc` together.
+@@ -220,6 +220,10 @@
+             }
+             "--no-microphone" => {
+                 microphone = false;
++                i += 1;
++                continue;
++            }
++            "--output-mute-capable" => {
+                 i += 1;
+                 continue;
+             }
+--- a/engine/hvf/vmm/src/virtio/sound.rs
++++ b/engine/hvf/vmm/src/virtio/sound.rs
+@@ -229,6 +229,76 @@
+
+ static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+
++/// Per-process speaker control. Every live output queue is registered before
++/// it starts and removed before disposal; the lock serializes changes with
++/// queue creation and destruction. Capture and the recording tap are separate.
++pub static OUTPUT: std::sync::LazyLock<Output> = std::sync::LazyLock::new(|| Output {
++    state: Mutex::new(OutputState {
++        muted: std::env::var_os("AVO_VMM_OUTPUT_MUTED").is_some_and(|value| value == "1"),
++        queues: Vec::new(),
++    }),
++});
++
++pub struct Output {
++    state: Mutex<OutputState>,
++}
++
++struct OutputState {
++    muted: bool,
++    queues: Vec<QueueRef>,
++}
++
++impl Output {
++    fn volume(muted: bool) -> f32 {
++        if muted || muted_for_test() { 0.0 } else { 1.0 }
++    }
++
++    pub fn set(&self, muted: bool) -> Result<(), String> {
++        let mut state = self.state.lock().unwrap();
++        let previous = Self::volume(state.muted);
++        let volume = Self::volume(muted);
++        for (index, queue) in state.queues.iter().enumerate() {
++            // SAFETY: the registry lock keeps each queue alive until this call returns.
++            let status = unsafe { AudioQueueSetParameter(queue.0, QUEUE_VOLUME, volume) };
++            if status != 0 {
++                for applied in &state.queues[..index] {
++                    unsafe { AudioQueueSetParameter(applied.0, QUEUE_VOLUME, previous) };
++                }
++                return Err(format!("setting output mute failed: {status}"));
++            }
++        }
++        state.muted = muted;
++        Ok(())
++    }
++
++    fn register(&self, queue: QueueRef) -> Result<(), i32> {
++        let mut state = self.state.lock().unwrap();
++        // SAFETY: the newly created queue is not disposed until it is removed
++        // from this registry; it has not yet been started.
++        let status = unsafe { AudioQueueSetParameter(queue.0, QUEUE_VOLUME, Self::volume(state.muted)) };
++        if status != 0 {
++            return Err(status);
++        }
++        state.queues.push(queue);
++        Ok(())
++    }
++
++    fn unregister(&self, queue: QueueRef) {
++        self.state.lock().unwrap().queues.retain(|item| item.0 != queue.0);
++    }
++
++    fn stop_and_dispose(&self, queue: QueueRef) {
++        let mut state = self.state.lock().unwrap();
++        // SAFETY: the registry lock prevents a volume change until the queue
++        // has stopped and been disposed; callbacks do not acquire this lock.
++        unsafe {
++            AudioQueueStop(queue.0, 1);
++            AudioQueueDispose(queue.0, 1);
++        }
++        state.queues.retain(|item| item.0 != queue.0);
++    }
++}
++
+ /// Whether Android may use the Mac's microphone (Settings › Devices ›
+ /// Microphone: `microphone on|off` on the control socket, `--no-microphone`
+ /// from the start). Off, Android records silence and the microphone is never
+@@ -458,7 +528,7 @@
+             // prompt, which must not hold up this vCPU.
+             self.install(stream, Audio::new(id, Some(tag.clone())));
+             spawn_clock(&self.state, stream, id, params);
+-            if !muted() && MICROPHONE.allowed() {
++            if !muted_for_test() && MICROPHONE.allowed() {
+                 open_microphone(self.state.clone(), id, params, tag);
+             }
+         } else {
+@@ -493,10 +563,14 @@
+             entry.audio.take()
+         };
+         if let Some(Audio { queue: Some(queue), .. }) = audio {
+-            // Never under the lock: callbacks in flight take it.
+-            unsafe {
+-                AudioQueueStop(queue.0, 1);
+-                AudioQueueDispose(queue.0, 1);
++            if stream == PLAYBACK {
++                OUTPUT.stop_and_dispose(queue);
++            } else {
++                // Never under the device lock: callbacks in flight take it.
++                unsafe {
++                    AudioQueueStop(queue.0, 1);
++                    AudioQueueDispose(queue.0, 1);
++                }
+             }
+         }
+     }
+@@ -787,8 +861,9 @@
+     let _ = std::thread::Builder::new().name("avo-speaker".into()).spawn(move || {
+         let began = Instant::now();
+         let opened = open_queue(PLAYBACK, &params, &tag).and_then(|(queue, mut buffers)| {
+-            if muted() {
+-                unsafe { AudioQueueSetParameter(queue.0, QUEUE_VOLUME, 0.0) };
++            if let Err(status) = OUTPUT.register(queue) {
++                unsafe { AudioQueueDispose(queue.0, 1) };
++                return Err(status);
+             }
+             for _ in 0..params.lead_in_periods() {
+                 let Some(buffer) = buffers.pop() else { break };
+@@ -807,6 +882,7 @@
+             match unsafe { AudioQueueStart(queue.0, std::ptr::null()) } {
+                 0 => Ok((queue, buffers)),
+                 status => {
++                    OUTPUT.unregister(queue);
+                     unsafe { AudioQueueDispose(queue.0, 1) };
+                     Err(status)
+                 }
+@@ -839,10 +915,7 @@
+             }
+             Ok((queue, _)) => {
+                 drop(guard);
+-                unsafe {
+-                    AudioQueueStop(queue.0, 1);
+-                    AudioQueueDispose(queue.0, 1);
+-                }
++                OUTPUT.stop_and_dispose(queue);
+             }
+             Err(status) if current => {
+                 drop(guard);
+@@ -889,10 +962,7 @@
+         drop(guard);
+         start_speaker(&state, next, params, tag);
+         if let Some(Audio { queue: Some(queue), .. }) = &old {
+-            unsafe {
+-                AudioQueueStop(queue.0, 1);
+-                AudioQueueDispose(queue.0, 1);
+-            }
++            OUTPUT.stop_and_dispose(*queue);
+         }
+         drop(old);
+         return;
+@@ -1161,6 +1231,6 @@
+ /// `AVO_VMM_MUTE=1` (tests on a Mac someone uses): the Mac plays nothing
+ /// (recordings still get the sound) and its microphone stays closed (Android
+ /// records silence).
+-fn muted() -> bool {
++fn muted_for_test() -> bool {
+     std::env::var_os("AVO_VMM_MUTE").is_some_and(|value| value == "1")
+ }

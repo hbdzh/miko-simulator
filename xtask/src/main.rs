@@ -15,6 +15,7 @@ tasks:
   ci              fmt --check, clippy -D warnings, nextest, license-check
   license-check   enforce Apache Rust crates and exclude retired GUI dependencies (D18)
   e2e-mac         full arm64 end-to-end gate on Apple Silicon (release gate, D28)
+  stage-runtime APP stage the Avo runtime in a fresh app bundle directory
   release         build the macOS release artifacts (Phase 12a)";
 
 fn main() -> ExitCode {
@@ -23,6 +24,10 @@ fn main() -> ExitCode {
         Some("ci") => ci(),
         Some("license-check") => license_check::run(),
         Some("e2e-mac") => e2e_mac(),
+        Some("stage-runtime") if args.len() == 2 => {
+            let root = workspace_root();
+            release::assemble_avo_runtime(&root, &release::target_dir(&root), Path::new(&args[1]))
+        }
         Some("release") => release::run(&args[1..]),
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");

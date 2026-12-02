@@ -11,7 +11,7 @@ struct DeviceRootControls: View {
     @State private var pending: Change?
     private struct Change: Identifiable {
         let id = UUID()
-        let mode: String? // nil opens the guided Full Root flow
+        let mode: String
     }
     private func t(_ zh: String, _ en: String) -> String { model.text(zh, en) }
     private var busy: Bool { model.busy.contains(device.id) }
@@ -29,17 +29,11 @@ struct DeviceRootControls: View {
                 .disabled(!device.stopped || busy)
             }
             Text(device.stopped
-                 ? t("更改模式可能需要重启设备。", "Changing modes may require restarting the device.")
-                 : t("停止设备后可更改 Root 模式。", "Stop the device to change its Root mode."))
+                 ? t("更改模式可能需要重启引擎。", "Changing modes may require restarting the engine.")
+                 : t("停止引擎后可更改 Root 模式。", "Stop the engine to change its Root mode."))
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             DeviceToolActions {
-                if device.root.mode == "magisk" {
-                    Button(t("恢复为无 Root…", "Revert to no Root…"), role: .destructive) { pending = Change(mode: "none") }
-                        .disabled(!device.stopped || busy)
-                    Button(t("设置或修复完整 Root…", "Set up or repair Full Root…")) { pending = Change(mode: nil) }
-                        .disabled(busy)
-                }
                 Button(t("更改模式…", "Change mode…")) { pending = Change(mode: mode) }
                     .disabled(!device.stopped || busy || mode == device.root.mode)
             }
@@ -47,12 +41,10 @@ struct DeviceRootControls: View {
         .onAppear { mode = device.root.mode }
         .onChange(of: device.root.mode) { mode = $0 }
         .alert(item: $pending) { change in
-            let title = change.mode == nil
-                ? t("设置“\(device.name)”的完整 Root？", "Set up Full Root for “\(device.name)”?")
-                : t("更改“\(device.name)”的 Root 模式？", "Change the Root mode for “\(device.name)”?")
-            let detail = change.mode == nil || change.mode == "magisk"
-                ? t("将安装并配置 Magisk，设备可能重启。请先保存游戏进度。", "Installs and configures Magisk; the device may restart. Save your game progress first.")
-                : t("设备可能需要重启，请先保存游戏进度。", "The device may need to restart. Save your game progress first.")
+            let title = t("更改“\(device.name)”的 Root 模式？", "Change the Root mode for “\(device.name)”?")
+            let detail = change.mode == "magisk"
+                ? t("下次启动时将下载并配置 Magisk，首次启动可能需要较长时间。", "Magisk will be downloaded and configured on the next start; the first start may take longer.")
+                : t("更改将在下次启动引擎时生效。", "The change takes effect the next time the engine starts.")
             let action: Alert.Button = change.mode == "none"
                 ? .destructive(Text(t("更改", "Change"))) { perform(change) }
                 : .default(Text(t("继续", "Continue"))) { perform(change) }
@@ -63,14 +55,10 @@ struct DeviceRootControls: View {
 
     private func perform(_ change: Change) {
         guard let current = model.devices.first(where: { $0.id == device.id }), !model.busy.contains(device.id) else { return }
-        if change.mode == nil || change.mode == "magisk" {
-            model.closeDeviceTools(device.id)
-            model.centerWindow?.makeKeyAndOrderFront(nil)
-            model.setupFullRoot(device.id, name: device.name)
-        } else if current.stopped, let mode = change.mode {
-            model.operation("root.set", id: device.id, params: ["mode": mode])
+        if current.stopped {
+            model.operation("root.set", id: device.id, params: ["mode": change.mode])
         } else {
-            model.showError(t("设备状态已变化，请停止设备后重试。", "The device state changed. Stop it and try again."))
+            model.showError(t("引擎状态已变化，请停止引擎后重试。", "The engine state changed. Stop it and try again."))
         }
     }
 }

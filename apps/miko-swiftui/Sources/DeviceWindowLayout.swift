@@ -10,6 +10,13 @@ struct DeviceWindowLayoutSpec {
 }
 
 enum DeviceWindowLayout {
+    /// Keep the standard window buttons and native player actions side by side,
+    /// including when the removable sidebar is collapsed.
+    static func minimumVideoHeight(aspect: CGFloat, nativeControlsWidth: CGFloat) -> CGFloat {
+        guard nativeControlsWidth > 0 else { return 180 }
+        return max(180, ceil((84 + nativeControlsWidth) / aspect))
+    }
+
     /// Fits all windows into one display's visible frame, preserving each
     /// player's content aspect and fixed sidebar/titlebar dimensions.
     static func frames(specs: [DeviceWindowLayoutSpec], visible: CGRect, gap: CGFloat = 12) -> [CGRect]? {

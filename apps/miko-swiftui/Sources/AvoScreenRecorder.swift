@@ -32,13 +32,13 @@ final class AvoScreenRecorder: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var problem: Error?
 
-    init(url: URL, size: CGSize, device: MTLDevice, tap: AvoAudioTap?,
+    init(url: URL, size: CGSize, device: MTLDevice, tap: AvoAudioTap?, fragmented: Bool,
          completion: @escaping (AvoScreenRecorder, Result<Saved, Error>) -> Void) throws {
         let scale = min(1, 4096 / max(size.width, size.height), 2304 / min(size.width, size.height))
         let width = Int(size.width * scale) & ~1
         let height = Int(size.height * scale) & ~1
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
+        if fragmented { writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600) }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [

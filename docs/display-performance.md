@@ -1,10 +1,7 @@
 # Native player measurements
 
-Build and run the current harness with `bash apps/miko-swiftui/bench-player.sh --help`.
-`--self-test` runs offline checks. Live measurements use an already running disposable
-device and explicit panel size; latency probes require show-taps to be enabled. Results
-are written with `--json-out PATH`. Compare like-for-like device, scene, screen refresh
-rate, window size and quality. These measurements do not prove game/audio compatibility.
+The measurements below describe the retired player bridge and are retained as historical
+records. They do not measure the current Avo player or establish game/audio compatibility.
 
 ## Rust control-path allocations (2026-11-14)
 
@@ -36,13 +33,7 @@ At the measured 576×1280 stream size, this removes a 2.8125 MiB packet-payload
 copy per unrotated frame. A rotated frame still needs its rotated pixel buffer.
 `MIKO_PLAYER_FRAME_TRANSPORT=legacy` selects the copied-packet rollback branch.
 
-Reproduce with an installed clean SDK and a disposable real device:
-
-```bash
-python3 scripts/test-player-baseline.py
-python3 scripts/player-baseline.py --sdk /absolute/path/to/clean-test-sdk \
-  --compare-frames --seconds 20
-```
+The following is a historical QEMU measurement; its retired harness is available at the [recorded revision](https://github.com/hbdzh/miko-simulator/tree/a12bbde2e57af96a860bd1449b21e4da9095efe8/scripts). It does not measure the current Avo backend.
 
 Primary measurement revision: `b314318`. Same Release executable/bridge hashes
 for both modes; 3 pairs, ordered legacy/shared, shared/legacy, legacy/shared.

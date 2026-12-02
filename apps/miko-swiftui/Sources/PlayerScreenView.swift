@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 
 final class ScreenView: NSView, NSTextInputClient {
     var transport: PlayerTransport?
+    var showsExternalVideo = false
     var image: CGImage? { didSet { needsDisplay = true } }
     var metalSize: NSSize? { didSet { needsDisplay = true } }
     func setAvoGeometry(_ size: NSSize, rotation next: Int) {
@@ -124,7 +125,7 @@ final class ScreenView: NSView, NSTextInputClient {
         NSGraphicsContext.saveGraphicsState()
         bounds.clip()
         defer { NSGraphicsContext.restoreGraphicsState() }
-        if transport?.avoSession == nil {
+        if transport?.avoSession == nil && !showsExternalVideo {
             NSColor.black.setFill()
             dirtyRect.fill()
         }
@@ -442,9 +443,9 @@ final class ScreenView: NSView, NSTextInputClient {
 
     private let gamepadButtons = ["South", "East", "West", "North", "LeftBumper", "RightBumper", "Back", "Start", "Guide", "LeftStick", "RightStick", "Up", "Down", "Left", "Right", "LeftTrigger", "RightTrigger"]
 
-    fileprivate func resetGamepadPhysicalState() { gamepadPhysicalDown.removeAll() }
+    func resetGamepadPhysicalState() { gamepadPhysicalDown.removeAll() }
 
-    fileprivate func receiveGamepadEvent(_ event: [String: Any]) {
+    func receiveGamepadEvent(_ event: [String: Any]) {
         guard !inputBlocked, let kind = event["kind"] as? String, let control = event["control"] as? String else { return }
         if scriptPlaybackBlocked {
             let down: Bool?
@@ -667,7 +668,7 @@ final class ScreenView: NSView, NSTextInputClient {
         syncFollowerLocked
     }
 
-    fileprivate func releaseHeldInputs() {
+    func releaseHeldInputs() {
         if transport?.mapping.placementMode == MappingPlacementMode.none { editingDrag = nil }
         consumedCancelKeys.removeAll()
         traceRecording = nil
@@ -1024,6 +1025,7 @@ final class ScreenView: NSView, NSTextInputClient {
 
 struct PlayerView: NSViewRepresentable {
     let transport: PlayerTransport
+    let translation: ScreenTranslation
     func makeNSView(context: Context) -> PlayerScreenContainer {
         let view = ScreenView()
         view.transport = transport
@@ -1037,6 +1039,12 @@ struct PlayerView: NSViewRepresentable {
         }
         transport.onFrame = { [weak view] image, rotation in view?.present(image, rotation: rotation) }
         let container = PlayerScreenContainer(screen: view, video: transport.avoSession?.video)
+        translation.language = transport.language
+        translation.capture = { [weak transport, weak view] in transport?.avoSession?.video.translationFrame() ?? view?.image }
+        let overlay = translation.makeView()
+        overlay.frame = container.bounds
+        overlay.autoresizingMask = [.width, .height]
+        container.addSubview(overlay)
         transport.avoSession?.onGeometry = { [weak view] size, rotation in
             view?.setAvoGeometry(size, rotation: rotation)
         }

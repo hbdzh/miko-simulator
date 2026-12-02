@@ -2,9 +2,12 @@
 // Shared-memory reading and IOSurface layout adapted from Avo's
 // FrameBridge.swift and SharedMemory.swift (Apache-2.0).
 import AppKit
+import CoreImage
+import ImageIO
 import IOSurface
 import MetalKit
 import Synchronization
+import SwiftUI
 
 enum AvoSharedMemory {
     private typealias ShmOpen = @convention(c) (UnsafePointer<CChar>, Int32) -> Int32
@@ -95,7 +98,10 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
     private var shownRotation: UInt32 = 0
     private var recorder: AvoScreenRecorder?
     private var recordingNeedsFrame = false
+    private var sharpness = UserDefaults.standard.float(forKey: "avoSharpness")
+    private var preferencesObserver: NSObjectProtocol?
     var onFirstFrame: (() -> Void)?
+    var onFramePresented: ((Int, Int, Int) -> Void)?
     var onDisplaySize: ((NSSize) -> Void)?
 
     init(renderingWith device: MTLDevice) throws {
@@ -114,7 +120,14 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
         clearColor = MTLClearColorMake(0, 0, 0, 1)
         preferredFramesPerSecond = 60
         delegate = self
+        preferencesObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            let value = UserDefaults.standard.float(forKey: "avoSharpness")
+            if value != self.sharpness { self.sharpness = value; self.shownRotation = .max }
+        }
     }
+
+    deinit { if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) } }
 
     @available(*, unavailable)
     required init(coder: NSCoder) { fatalError("AvoPlayerView is created in code") }
@@ -159,9 +172,10 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
-    func startRecording(url: URL, audio: AvoAudioTap?, completion: @escaping (Result<AvoScreenRecorder.Saved, Error>) -> Void) throws {
+    func startRecording(url: URL, audio: AvoAudioTap?, fragmented: Bool = true,
+                        completion: @escaping (Result<AvoScreenRecorder.Saved, Error>) -> Void) throws {
         guard let device, let ring, ring.sequence > 0 else { throw CocoaError(.fileReadUnknown) }
-        recorder = try AvoScreenRecorder(url: url, size: logicalSize(ring), device: device, tap: audio) { [weak self] writer, result in
+        recorder = try AvoScreenRecorder(url: url, size: logicalSize(ring), device: device, tap: audio, fragmented: fragmented) { [weak self] writer, result in
             if let self, self.recorder === writer {
                 self.recorder = nil
                 self.recordingNeedsFrame = false
@@ -174,6 +188,37 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
 
     func finishRecording() { recorder?.finish() }
 
+    func screenshot() -> CGImage? {
+        guard let ring, let texture, let device, shown > 0, let commands = queue.makeCommandBuffer() else { return nil }
+        let size = logicalSize(ring)
+        let width = Int(size.width), height = Int(size.height)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .renderTarget
+        guard let target = device.makeTexture(descriptor: descriptor) else { return nil }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].storeAction = .store
+        guard render(texture, into: pass, size: size, commands: commands) else { return nil }
+        commands.commit()
+        commands.waitUntilCompleted()
+        guard commands.status == .completed else { return nil }
+        let rowBytes = width * 4
+        var pixels = Data(count: rowBytes * height)
+        pixels.withUnsafeMutableBytes { bytes in
+            if let base = bytes.baseAddress {
+                target.getBytes(base, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            }
+        }
+        guard let provider = CGDataProvider(data: pixels as CFData) else { return nil }
+        let bitmap = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue))
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: rowBytes,
+                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmap, provider: provider,
+                       decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    func translationFrame() -> CGImage? { screenshot() }
+
     func draw(in view: MTKView) {
         if let inFlight, inFlight.status != .completed, inFlight.status != .error { return }
         let visible = !isHiddenOrHasHiddenAncestor && window?.isMiniaturized == false
@@ -181,9 +226,11 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
               ring.sequence != shown || drawableSize != shownSize || rotation != shownRotation || recordingNeedsFrame else { return }
         guard let sequence = ring.copyLatest(to: surface),
               let commands = queue.makeCommandBuffer() else { return }
+        var presented = false
         if visible, let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
            render(texture, into: pass, size: drawableSize, commands: commands) {
             commands.present(drawable)
+            presented = true
         } else if recorder == nil { return }
         if let recorder, let target = recorder.target() {
             let pass = MTLRenderPassDescriptor()
@@ -202,6 +249,9 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
         commands.commit()
         inFlight = commands
         let first = shown == 0
+        if presented && sequence != shown {
+            onFramePresented?(texture.width, texture.height, Int(rotation))
+        }
         shown = sequence
         shownSize = drawableSize
         shownRotation = rotation
@@ -218,6 +268,8 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
         encoder.setFragmentTexture(texture, index: 0)
         var turns = rotation
         encoder.setFragmentBytes(&turns, length: MemoryLayout<UInt32>.size, index: 0)
+        var amount = max(0, min(sharpness, 100)) / 100
+        encoder.setFragmentBytes(&amount, length: MemoryLayout<Float>.size, index: 1)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
         return true
@@ -246,13 +298,65 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
             return { float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), uv };
         }
         fragment half4 avo_fragment(Vertex v [[stage_in]], texture2d<half> frame [[texture(0)]],
-                                    constant uint &rotation [[buffer(0)]]) {
+                                    constant uint &rotation [[buffer(0)]], constant float &sharpness [[buffer(1)]]) {
             constexpr sampler s(filter::linear, address::clamp_to_edge);
             float2 uv = v.uv;
             if (rotation == 1) uv = float2(1 - v.uv.y, v.uv.x);
             else if (rotation == 2) uv = 1 - v.uv;
             else if (rotation == 3) uv = float2(v.uv.y, 1 - v.uv.x);
-            return half4(frame.sample(s, uv).rgb, 1);
+            float3 center = float3(frame.sample(s, uv).rgb);
+            if (sharpness > 0) {
+                float2 pixel = 1.0 / float2(frame.get_width(), frame.get_height());
+                float3 neighbors = float3(frame.sample(s, uv + float2(pixel.x, 0)).rgb)
+                    + float3(frame.sample(s, uv - float2(pixel.x, 0)).rgb)
+                    + float3(frame.sample(s, uv + float2(0, pixel.y)).rgb)
+                    + float3(frame.sample(s, uv - float2(0, pixel.y)).rgb);
+                center = clamp(center + sharpness * 0.6 * (center - neighbors * 0.25), 0.0, 1.0);
+            }
+            return half4(half3(center), 1);
         }
         """
+}
+
+struct AvoSharpnessMenu: View {
+    let language: Int
+    @AppStorage("avoSharpness") private var sharpness = 0
+    var body: some View {
+        Picker(t("画面锐化", "Sharpness", language), selection: $sharpness) {
+            Text(t("关闭", "Off", language)).tag(0)
+            Text(t("轻度", "Low", language)).tag(25)
+            Text(t("中度", "Medium", language)).tag(50)
+            Text(t("强", "High", language)).tag(100)
+        }
+    }
+}
+
+enum AvoHeadlessRecording {
+    static func run(_ args: [String]) throws {
+        guard args.count == 4, let rotation = UInt32(args[1]), let seconds = UInt32(args[2]),
+              seconds > 0, let device = MTLCreateSystemDefaultDevice() else {
+            throw CocoaError(.featureUnsupported)
+        }
+        let view = try AvoPlayerView(renderingWith: device)
+        view.isHidden = true
+        view.useFrame(named: args[0], rotation: rotation)
+
+        var outcome: Result<AvoScreenRecorder.Saved, Error>?
+        try view.startRecording(url: URL(fileURLWithPath: args[3]), audio: nil, fragmented: false) { result in
+            outcome = result
+            CFRunLoopStop(CFRunLoopGetMain())
+        }
+        let draw = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
+            view.draw(in: view)
+        }
+        let finish = Timer.scheduledTimer(withTimeInterval: Double(seconds), repeats: false) { _ in
+            draw.invalidate()
+            view.finishRecording()
+        }
+        CFRunLoopRun()
+        draw.invalidate()
+        finish.invalidate()
+        guard let outcome else { throw CocoaError(.fileWriteUnknown) }
+        _ = try outcome.get()
+    }
 }

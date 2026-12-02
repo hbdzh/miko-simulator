@@ -10,13 +10,45 @@ private enum CenterManagedPanel: Equatable {
     case device(CenterSheet)
 }
 
+enum EnginePage {
+    case configuration(Details)
+    case sharing(Device)
+    case root(Device)
+
+    var deviceID: String {
+        switch self {
+        case .configuration(let details): return details.device.id
+        case .sharing(let device), .root(let device): return device.id
+        }
+    }
+}
+
+enum AppLibrarySection: Int, CaseIterable { case home, all, favorites, recent }
+
 final class CenterModel: ObservableObject {
+    @Published var appLibrarySection: AppLibrarySection? = .all
+    @Published var appCenterRequest = 0
+    @Published var favoritePackages = Set(UserDefaults.standard.stringArray(forKey: "appLibraryFavorites") ?? [])
+    @Published var recentPackages = UserDefaults.standard.stringArray(forKey: "appLibraryRecent") ?? []
+    var lastOpenedAppDevices = UserDefaults.standard.dictionary(forKey: "appLibraryLastOpenedDevices") as? [String: String] ?? [:]
+    @Published var engineSearchFocusRequest = 0
+    @Published var appPreferredDevices = UserDefaults.standard.dictionary(forKey: "appLibraryDevices") as? [String: String] ?? [:]
+    @Published var sharedAppEngineID = UserDefaults.standard.string(forKey: "appLibrarySharedEngine")
+    @Published var appTitlebarStyles = UserDefaults.standard.dictionary(forKey: "appTitlebarStyles") as? [String: String] ?? [:]
+    @Published var appInstallation: AppInstallationProgress?
+    var installingAppPackages: Bool { appInstallation != nil }
+    @Published var creatingAppInstance = false
     @Published var devices: [Device] = []
     @Published var deviceListLoaded = false
+    @Published private(set) var deviceListLoading = false
+    @Published private(set) var deviceListError: String?
+    @Published private(set) var refusedStartBudget: (deviceID: String, refusal: BudgetRefusal)?
+    @Published var engineMultiSelectionRequest = 0
     @Published var gridView = false
     @Published var sidebarVisible = true
     @Published private(set) var showingAllDevices = false
-    var isEmptyDeviceLibrary: Bool { deviceListLoaded && devices.isEmpty }
+    @Published private(set) var engineManagementRequest = 0
+    var isEmptyDeviceLibrary: Bool { deviceListLoaded && devices.isEmpty && deviceListError == nil }
     @Published var selected: String?
     @Published private(set) var deviceThumbnails: [String: CGImage] = [:]
     @Published private(set) var cardHardware: [String: DeviceHardware] = [:]
@@ -31,6 +63,13 @@ final class CenterModel: ObservableObject {
     @Published var detailsError: String?
     var detailsReadTimeout: TimeInterval = 8
     @Published var apps: [AndroidApp] = []
+    @Published private(set) var lastInstalledApps: [String: [AndroidApp]] = [:]
+    private var catalogLoaders: [String: AppListLoader<AppList>] = [:]
+    private var appRefreshWork: [String: DispatchWorkItem] = [:]
+    lazy var avoAppWindows = AvoAppWindows(model: self)
+    lazy var androidWidgets = AndroidWidgetWindows(model: self)
+    private var playerDockIcons: [String: AvoAppDockIcon] = [:]
+    lazy var avoMacBridge = AvoMacBridge(model: self)
     @Published var appsLoading = false
     @Published var appsError: String?
     @Published var appsNote: String?
@@ -39,7 +78,6 @@ final class CenterModel: ObservableObject {
     @Published var busy = Set<String>()
     let batchOperations = BatchDeviceOperations()
     private lazy var avoClipboard = AvoClipboard(model: self)
-    let deviceGroups = DeviceGroups()
     private let lifecycle = CenterDeviceLifecycle()
     @Published var recording = Set<String>()
     @Published private var bootProgress: [String:Double] = [:]
@@ -78,35 +116,42 @@ final class CenterModel: ObservableObject {
     }
     @Published var settingsCategory = 0
     private(set) var settingsWindow: SettingsWindowController?
+    @Published var systemStatusDevice: String?
+    var systemStatusWindow: SystemStatusWindowController?
+    var engineManagementWindow: EngineManagementWindowController?
+    var flowEditorWindows: [FlowEditorWindowController] = []
     private(set) var deviceSheetPanel: DeviceSheetPanelController?
     private var pendingSDKPresentation = false
     private var pendingSettingsPresentation = false
     private var sdkSheetIsClosing = false
+    private var pendingForm: CenterManagedPanel?
     private var pendingPanelAfterSDK: CenterManagedPanel?
-    private lazy var panelCoordinator = PanelCoordinator<CenterManagedPanel>(
-        present: { [weak self] panel in self?.showManagedPanel(panel) },
-        dismiss: { [weak self] panel, completion in
-            guard let self else { completion(); return }
-            self.hideManagedPanel(panel, completion: completion)
-        },
-        didDismiss: { [weak self] panel in self?.managedPanelDidClose(panel) }
-    )
+    @Published private(set) var enginePage: EnginePage?
+    @Published var settingsShowsImages = false
+    private weak var imageReturnWindow: NSWindow?
+    private var afterEngineEdit: (() -> Void)?
+    private var formOwner: NSWindow?
+    weak var taskButtonAnchor: NSView?
+    private(set) weak var taskOwner: NSWindow?
+    private lazy var panelCoordinator = makePanelCoordinator()
+    private lazy var overlayCoordinator = makePanelCoordinator()
+
+    private func makePanelCoordinator() -> PanelCoordinator<CenterManagedPanel> {
+        PanelCoordinator<CenterManagedPanel>(
+            present: { [weak self] panel in self?.showManagedPanel(panel) },
+            dismiss: { [weak self] panel, completion in
+                guard let self else { completion(); return }
+                self.hideManagedPanel(panel, completion: completion)
+            },
+            didDismiss: { [weak self] panel in self?.managedPanelDidClose(panel) }
+        )
+    }
     private(set) var taskPanel: TaskPanelController?
+    weak var paletteOwner: NSWindow?
     private(set) var paletteWindow: PaletteWindowController?
     @Published var tileURL = ""
     @Published var dataDirectory: String?
-    @Published var rootPresentation: RootPresentation?
     @Published var fullRoot: [String:FullRootState] = [:]
-    @Published var onboardingInstallForegroundRequired = false
-    @Published var sdkInstalling = false
-    @Published var sdkInstallJob: String?
-    @Published var sdkCancelPending = false
-    @Published var sdkInstallMessage = ""
-    @Published var sdkInstallFraction: Double?
-    @Published var sdkInstallError: String?
-    @Published var sdkInstallSucceeded: Bool?
-    private var sdkCancellation = SDKCancellationRequest()
-
     // Connection to the daemon through the center bridge.
     @Published private(set) var connection: ConnectionPhase = .connecting
     private let reconnectPolicy = ReconnectPolicy.standard
@@ -126,7 +171,7 @@ final class CenterModel: ObservableObject {
     /// Methods answered by the bridge itself, without the daemon. A reply to
     /// one of them does not prove the daemon is reachable.
     private let localMethods: Set<String> = ["center.prefs.get", "center.prefs.set", "center.paths",
-                                             "center.about"]
+                                             "center.about", "center.storage.estimate", "center.storage.migrate"]
 
     // Background tasks (daemon jobs).
     @Published private(set) var jobs: [JobInfo] = []
@@ -142,35 +187,71 @@ final class CenterModel: ObservableObject {
 
     // Transient feedback and overlays.
     @Published var toast: Toast?
+    private(set) var toastInEngineWindow = false
     private var toastDismissWork: DispatchWorkItem?
     @Published private(set) var paletteOpen = false
     @Published private(set) var tasksOpen = false
     @Published private(set) var quitReason: String?
     @Published private(set) var sheet: CenterSheet?
     @Published private(set) var imageInventoryRevision: UInt64 = 0
+    let imageDownload = ImageDownloadState()
+    func imageInventoryDidChange() { imageInventoryRevision &+= 1 }
     @Published var searchFocusRequest = 0
-    @Published var deleteTarget: DeviceDeletionTarget?
-    var deleteRequested: Bool {
-        get { deleteTarget != nil }
-        set { if !newValue { deleteTarget = nil } }
-    }
-    func requestDeletion(_ id: String) {
+    var deleteTarget: DeviceDeletionTarget?
+
+    func requestReset(_ id: String, relativeTo owner: NSWindow?, onConfirmed: @escaping () -> Void = {}) {
         guard let device = devices.first(where: { $0.id == id }), device.stopped, !busy.contains(id) else { return }
-        deleteTarget = DeviceDeletionTarget(id: id, name: device.name)
+        let target = DeviceDeletionTarget(id: id, name: device.name)
+        guard let owner else { return }
+        confirmEngineAction(on: owner, title: text("将“\(device.name)”恢复出厂设置？", "Factory reset “\(device.name)”?"),
+                            message: text("引擎内的应用与 Android 数据将被删除，无法撤销。引擎配置和 Mac 共享文件夹会保留。", "Apps and Android data will be permanently deleted. Engine settings and Mac shared folders are kept."),
+                            action: text("恢复出厂设置", "Factory reset")) {
+            onConfirmed()
+            self.confirmReset(target)
+        }
+    }
+    private func confirmReset(_ target: DeviceDeletionTarget) {
+        guard let device = devices.first(where: { $0.id == target.id }), device.stopped, !busy.contains(target.id) else {
+            showError(text("引擎状态已变化，请停止引擎后重试。", "The engine state changed. Stop it and try again.")); return
+        }
+        operation("device.reset", id: target.id)
+    }
+    func requestDeletion(_ id: String, relativeTo owner: NSWindow? = NSApp.keyWindow) {
+        guard let owner, let device = devices.first(where: { $0.id == id }), device.stopped, !busy.contains(id) else { return }
+        let target = DeviceDeletionTarget(id: id, name: device.name)
+        deleteTarget = target
+        confirmEngineAction(on: owner, title: text("删除“\(device.name)”及全部数据？", "Delete “\(device.name)” and all its data?"),
+                            message: text("此引擎中的应用、游戏和 Android 数据将被永久删除。", "Apps, games and Android data in this engine will be permanently deleted."),
+                            action: text("删除", "Delete"), onCancel: {
+            if self.deleteTarget == target { self.deleteTarget = nil }
+        }) { self.confirmDeletion(target) }
+    }
+    func confirmEngineAction(on owner: NSWindow, title: String, message: String, action: String,
+                             onCancel: @escaping () -> Void = {}, confirm: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: text("取消", "Cancel"))
+        alert.addButton(withTitle: action).hasDestructiveAction = true
+        alert.beginSheetModal(for: owner) { response in
+            if response == .alertSecondButtonReturn { confirm() } else { onCancel() }
+        }
     }
     func confirmDeletion(_ target: DeviceDeletionTarget) {
-        deleteTarget = nil
+        if deleteTarget == target { deleteTarget = nil }
         guard let device = devices.first(where: { $0.id == target.id }), device.stopped, !busy.contains(target.id) else {
-            showError(text("设备状态已变化，请重新确认删除目标。", "The device state changed. Review the deletion target again."))
+            showError(text("引擎状态已变化，请重新确认删除目标。", "The engine state changed. Review the deletion target again."))
             return
         }
         operation("device.delete", id: target.id)
     }
     @Published var reinstallPrompt: ReinstallPrompt?
-    @Published var paletteQuery = "" { didSet { if paletteSelection != 0 { paletteSelection = 0 } } }
-    @Published var paletteSelection = 0
+    @Published var paletteQuery = "" {
+        didSet { if paletteQuery != oldValue { paletteSelectedID = nil } }
+    }
+    @Published var paletteSelectedID: PaletteEntry.ID?
     private var pendingSheetAfterDetails: CenterSheet?
-    private var directEditDetails: Details?
+
     @Published private(set) var directEditLoadingID: String?
 
     private lazy var bridge = CenterBridgeProcess(executable: centerExecutable,
@@ -263,7 +344,9 @@ final class CenterModel: ObservableObject {
         call("center.paths") { [weak self] result in
             if case .success(let value) = result, let paths = value as? [String:Any] {
                 self?.dataDirectory = paths["data"] as? String
-                if let data = paths["data"] as? String { self?.deviceGroups.load(dataDirectory: data) }
+                if let data = paths["data"] as? String {
+                    self?.loadAppCatalog(dataDirectory: data)
+                }
             }
         }
         refresh()
@@ -411,9 +494,6 @@ final class CenterModel: ObservableObject {
         }
     }
 
-    /// The viewport scrolls; every matching entry is keyboard-accessible.
-    var paletteResultCount: Int { paletteFiltered.count }
-
     var connectionLabel: String {
         switch connection {
         case .connecting: return text("正在连接…", "Connecting…")
@@ -441,7 +521,7 @@ final class CenterModel: ObservableObject {
         guard bridge.isRunning, bridge.canWrite, let data = try? JSONSerialization.data(withJSONObject:["id":id,"method":method,"params":params]) else {
             done(.failure(CenterMessageError(message: text("后台未连接", "The background service is not connected")))); return
         }
-        let readOnly = ["host.budget", "device.list", "device.details", "app.list", "app.inspect", "image.list", "image.inventory", "profile.list", "snapshot.list", "sdk.status", "sdk.license_details", "settings.get", "cache.list", "center.about", "center.paths", "center.prefs.get", "center.quit", "center.storage.estimate", "battery.get", "gps.get", "network.get", "network.proxy.get", "network.shaping.get", "identity.get", "file.sync.list", "input.gamepad.list", "input.gamepad.get", "sensor.get", "logcat.dump", "root.cacert.list", "device.props.get", "dev.get", "clipboard.get", "jobs.list", "jobs.get", "daemon.status", "flow.status", "flow.validate"]
+        let readOnly = ["host.budget", "memory_budget.get", "device.list", "device.details", "app.list", "app.inspect", "image.list", "image.inventory", "profile.list", "sdk.status", "settings.get", "cache.list", "center.about", "center.paths", "center.prefs.get", "center.quit", "center.storage.estimate", "avo.app_window_info", "battery.get", "gps.get", "gps.route_status", "network.get", "network.proxy.get", "network.shaping.get", "identity.get", "file.sync.list", "input.gamepad.list", "input.gamepad.get", "sensor.get", "logcat.dump", "root.cacert.list", "device.props.get", "dev.get", "clipboard.get", "jobs.list", "jobs.get", "daemon.status", "script.list", "flow.status", "flow.validate"]
         requests.register(id: id, method: method, device: params["device"] as? String,
                           mutation: !readOnly.contains(method), progress: onProgress, completion: done)
         if method == "device.details" || method == "host.budget" || readTimeout != nil {
@@ -450,7 +530,7 @@ final class CenterModel: ObservableObject {
                 self.bridge.cancel(id: id)
                 let message: String
                 if method == "host.budget" { message = self.text("读取内存预算超时，请重试。", "Loading the memory budget timed out. Try again.") }
-                else if method == "device.details" { message = self.text("读取设备详情超时，请重试。", "Loading device details timed out. Try again.") }
+                else if method == "device.details" { message = self.text("读取引擎详情超时，请重试。", "Loading engine details timed out. Try again.") }
                 else { message = self.text("读取应用列表超时，请重试。", "Loading the app list timed out. Try again.") }
                 finished.completion(.failure(CenterMessageError(message: message)))
             }
@@ -494,11 +574,39 @@ final class CenterModel: ObservableObject {
                     avoClipboard.receive(topic, data: data)
                     return
                 }
+                if (topic.hasPrefix("device.notification.") || topic == "device.web_link" || topic == "device.media"),
+                   let data = event["data"] as? [String: Any] {
+                    avoMacBridge.receive(topic, data: data)
+                    return
+                }
+                if topic == "device.apps.changed", let data = event["data"] as? [String: Any],
+                   let device = data["device"] as? String {
+                    scheduleAppRefresh(device)
+                    return
+                }
                 if topic == "device.script", let data = event["data"] as? [String: Any] {
                     for player in players.values { player.transport.avoSession?.receivePlayback(data) }
+                    avoAppWindows.receivePlayback(data)
+                    return
+                }
+                if topic == "device.gamepad.feedback", let data = event["data"] as? [String: Any],
+                   let device = data["device"] as? String, let boot = data["boot_id"] as? String,
+                   let vibrating = data["vibrating"] as? Bool {
+                    avoAppWindows.receiveGamepadFeedback(device: device, boot: boot, vibrating: vibrating)
+                    if vibrating {
+                        let session = syncHub.session
+                        let leader = session?.followers.contains(where: { $0.device == device }) == true ? session?.leader : nil
+                        players[leader ?? device]?.transport.avoSession?
+                            .receiveGamepadFeedback(device: device, bootID: boot, vibrating: true)
+                    } else {
+                        for player in players.values {
+                            player.transport.avoSession?.receiveGamepadFeedback(device: device, bootID: boot, vibrating: false)
+                        }
+                    }
                     return
                 }
                 if topic == "events.lagged" {
+                    for player in players.values { player.transport.avoSession?.stopGamepadFeedback() }
                     for player in players.values where player.transport.gamepadMode == .touch {
                         player.transport.stopGamepadCapture()
                     }
@@ -588,6 +696,7 @@ final class CenterModel: ObservableObject {
         } else {
             if let device = requestDevice, method == "file.install" || method == "file.install_task" || method == "app.uninstall" {
                 appSearch.invalidate(device)
+                scheduleAppRefresh(device)
             }
             completion(.success(event["result"] ?? NSNull()))
             if let method, !localMethods.contains(method) { bridgeAnswered() }
@@ -617,6 +726,7 @@ final class CenterModel: ObservableObject {
 
     private func resetRefreshTracking() {
         refreshInFlight = false; refreshPending = false
+        deviceListLoading = false
         jobsInFlight = false; jobsPending = false
         eventRefreshWork?.cancel(); eventRefreshWork = nil
     }
@@ -649,11 +759,20 @@ final class CenterModel: ObservableObject {
         try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject:value, options:.fragmentsAllowed))
     }
     func text(_ chinese:String, _ english:String) -> String { language == 0 ? english : chinese }
+    var runningEngineSummary: String {
+        let count = devices.filter(\.running).count
+        if count == 0 { return text("没有运行中的引擎", "No engines running") }
+        return text("\(count) 个引擎运行中", count == 1 ? "1 engine running" : "\(count) engines running")
+    }
 
     // MARK: - Feedback and overlays
 
     func showToast(_ text: String, tone: ToastTone = .positive) {
         let toast = tone == .negative ? Toast.negative(text) : Toast.positive(text)
+        let engine = engineManagementWindow?.window
+        toastInEngineWindow = engine?.isVisible == true && NSApp.orderedWindows.first(where: {
+            $0.isVisible && !$0.isMiniaturized && ($0 === engine || $0 === centerWindow)
+        }) === engine
         self.toast = toast
         toastDismissWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -675,22 +794,26 @@ final class CenterModel: ObservableObject {
         switch panel {
         case .palette:
             paletteQuery = ""
-            paletteSelection = 0
+            paletteSelectedID = nil
             paletteOpen = true
             if paletteWindow == nil { paletteWindow = PaletteWindowController(model: self) }
-            paletteWindow?.present(relativeTo: centerWindow ?? NSApp.mainWindow)
+            paletteWindow?.present(relativeTo: paletteOwner ?? centerWindow ?? NSApp.mainWindow)
         case .tasks:
             tasksOpen = true
             if taskPanel == nil { taskPanel = TaskPanelController(model: self) }
-            taskPanel?.showWindow(nil)
+            taskPanel?.showWindow(taskOwner ?? centerWindow)
             startJobsTimer()
             refreshJobs()
         case .device(let kind):
-            guard let parent = centerWindow else { directEditDetails = nil; panelCoordinator.request(nil); return }
+            let parent = formOwner
+            formOwner = nil
+            guard let parent, parent.isVisible, !parent.isMiniaturized else {
+                panelCoordinator.request(nil)
+                return
+            }
             sheet = kind
-            let editDetails = kind == .edit ? directEditDetails : nil
-            directEditDetails = nil
-            deviceSheetPanel = DeviceSheetPanelController(model: self, kind: kind, parent: parent, editDetails: editDetails)
+            deviceSheetPanel = DeviceSheetPanelController(model: self)
+            deviceSheetPanel?.present(relativeTo: parent)
         }
     }
 
@@ -710,14 +833,15 @@ final class CenterModel: ObservableObject {
         case .palette: paletteOpen = false
         case .tasks:
             tasksOpen = false
-            if panelCoordinator.desired != .tasks { quitReason = nil }
+            if overlayCoordinator.desired != .tasks { quitReason = nil }
             if !hasActiveJobs { stopJobsTimer() }
-        case .device(let kind):
+        case .device:
             deviceSheetPanel = nil
             sheet = nil
-            if kind == .imageManagement { imageInventoryRevision &+= 1 }
+
+
         }
-        if panelCoordinator.desired == nil && sheet == nil && !pendingSDKPresentation && !pendingSettingsPresentation {
+        if overlayCoordinator.desired == nil && sheet == nil && !pendingSDKPresentation && !pendingSettingsPresentation {
             switch panel {
             case .palette, .tasks: searchFocusRequest += 1
             case .device: break
@@ -726,17 +850,40 @@ final class CenterModel: ObservableObject {
     }
 
     private func requestManagedPanel(_ panel: CenterManagedPanel) {
-        // Never discard a device form as a side effect of opening another
-        // surface. It must be explicitly saved or cancelled first.
-        if case .device = panelCoordinator.active, panelCoordinator.active != panel { return }
         pendingSDKPresentation = false
         pendingSettingsPresentation = false
         if sheet == .setupSDK || sdkSheetIsClosing {
             pendingPanelAfterSDK = panel
             if sheet == .setupSDK { dismissSDKSheet() }
         } else {
-            panelCoordinator.request(panel)
+            dispatchManagedPanel(panel)
         }
+    }
+
+    private func dispatchManagedPanel(_ panel: CenterManagedPanel) {
+        if case .device = panel {
+            pendingForm = panel
+            overlayCoordinator.dismissCurrent { [weak self] in
+                guard let self, let pending = self.pendingForm else { return }
+                self.pendingForm = nil
+                self.panelCoordinator.request(pending)
+            }
+        } else {
+            overlayCoordinator.request(panel)
+        }
+    }
+
+    func formBlocks(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        if sheet == .setupSDK { return window === centerWindow || window.sheetParent === centerWindow }
+        guard let form = deviceSheetPanel?.window else { return false }
+        return window === form || window === form.sheetParent || window.sheetParent === form
+    }
+
+    private func revealForm() {
+        guard let window = deviceSheetPanel?.window else { return }
+        if let parent = window.sheetParent, parent.isMiniaturized { parent.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
     }
 
     func dismissSDKSheet() {
@@ -754,7 +901,7 @@ final class CenterModel: ObservableObject {
             sheet = .setupSDK
         } else if let pending = pendingPanelAfterSDK {
             pendingPanelAfterSDK = nil
-            panelCoordinator.request(pending)
+            dispatchManagedPanel(pending)
         }
     }
 
@@ -763,52 +910,82 @@ final class CenterModel: ObservableObject {
         panelCoordinator.dismissCurrent(after: completion)
     }
 
-    func openPalette() {
-        guard !onboardingInstallForegroundRequired else { showOnboardingInstallBlocker(); return }
+    func openPalette(relativeTo owner: NSWindow? = NSApp.keyWindow) {
+        guard !formBlocks(owner) else { revealForm(); return }
+        paletteOwner = owner
         requestManagedPanel(.palette)
     }
     func togglePalette() {
-        if panelCoordinator.desired == .palette { hidePalette() } else { openPalette() }
+        if overlayCoordinator.desired == .palette { hidePalette() } else { openPalette() }
     }
     func hidePalette() {
-        guard panelCoordinator.desired == .palette else { return }
-        panelCoordinator.request(nil)
+        guard overlayCoordinator.desired == .palette else { return }
+        overlayCoordinator.request(nil)
+    }
+    func finishPaletteAction(_ action: @escaping () -> Void) {
+        guard overlayCoordinator.desired == .palette else { return }
+        overlayCoordinator.dismissCurrent(after: action)
     }
     func closeOverlay() {
-        switch panelCoordinator.desired {
-        case .palette, .tasks: panelCoordinator.request(nil)
+        switch overlayCoordinator.desired {
+        case .palette, .tasks: overlayCoordinator.request(nil)
         default: break
         }
     }
     func dismissOverlay() { closeOverlay() }
-    func openTasks() {
-        guard !onboardingInstallForegroundRequired else { showOnboardingInstallBlocker(); return }
+    func openTasks(relativeTo owner: NSWindow? = NSApp.keyWindow) {
+        taskOwner = owner ?? centerWindow
+        guard !formBlocks(taskOwner) else { revealForm(); return }
         if !tasksOpen { quitReason = nil }
         requestManagedPanel(.tasks)
     }
     private func setTasksOpen(_ open: Bool) {
         if open { requestManagedPanel(.tasks) }
-        else if panelCoordinator.desired == .tasks { panelCoordinator.request(nil) }
+        else if overlayCoordinator.desired == .tasks { overlayCoordinator.request(nil) }
         if !open && hasActiveJobs { startJobsTimer() }
     }
     func taskPanelDidClose() { setTasksOpen(false) }
-    func showOnboardingInstallBlocker() {
-        showToast(text("请等待安装完成，或先取消安装。", "Wait for installation to finish, or cancel it first."))
+    private func openSettingsWindow(relativeTo owner: NSWindow?) {
+        if settingsWindow == nil { settingsWindow = SettingsWindowController(model: self) }
+        settingsWindow?.window?.positionForOpening(relativeTo: owner ?? centerWindow)
+        settingsWindow?.showWindow(nil)
+        settingsWindow?.window?.makeKeyAndOrderFront(nil)
     }
-    func present(_ sheet: CenterSheet) {
-        guard !onboardingInstallForegroundRequired else { showOnboardingInstallBlocker(); return }
-        if sheet == .newDevice && isEmptyDeviceLibrary { return }
-        if case .device = panelCoordinator.active { return }
+
+    func openFirstEngineSetup() {
+        (NSApp.delegate as? CenterWindowPresenting)?.showCenterWindow()
+    }
+
+    func present(_ sheet: CenterSheet, relativeTo owner: NSWindow? = nil) {
+        let owner = owner ?? NSApp.keyWindow ?? centerWindow
+        if sheet == .imageManagement {
+            imageReturnWindow = owner === settingsWindow?.window ? nil : (owner ?? deviceSheetPanel?.window)
+            settingsCategory = 3
+            settingsShowsImages = true
+            openSettingsWindow(relativeTo: owner)
+            return
+        }
+        if sheet == .edit {
+            if let selected { presentDeviceSettings(selected, relativeTo: owner) }
+            return
+        }
+        if sheet == .folderSync {
+            if let selected { openSharedFolder(selected, relativeTo: owner) }
+            return
+        }
+        if sheet == .newDevice && isEmptyDeviceLibrary { openFirstEngineSetup(); return }
+        if case .device = panelCoordinator.active {
+            if sheet == .settings { openSettingsWindow(relativeTo: owner) } else { revealForm() }
+            return
+        }
         if sheet == .settings {
             guard self.sheet != .setupSDK && !sdkSheetIsClosing else { return }
             pendingSDKPresentation = false
             pendingSettingsPresentation = true
-            panelCoordinator.dismissCurrent { [weak self] in
+            overlayCoordinator.dismissCurrent { [weak self] in
                 guard let self, self.pendingSettingsPresentation else { return }
                 self.pendingSettingsPresentation = false
-                if self.settingsWindow == nil { self.settingsWindow = SettingsWindowController(model: self) }
-                self.settingsWindow?.showWindow(nil)
-                self.settingsWindow?.window?.makeKeyAndOrderFront(nil)
+                self.openSettingsWindow(relativeTo: owner)
             }
         } else if sheet == .setupSDK {
             pendingSettingsPresentation = false
@@ -819,14 +996,69 @@ final class CenterModel: ObservableObject {
             }
             guard self.sheet != .setupSDK else { return }
             pendingSDKPresentation = true
-            panelCoordinator.dismissCurrent { [weak self] in
+            overlayCoordinator.dismissCurrent { [weak self] in
                 guard let self, self.pendingSDKPresentation else { return }
                 self.pendingSDKPresentation = false
                 self.sheet = .setupSDK
             }
         } else {
+            if sheet == .newDevice { revealEngineManager() }
+            formOwner = sheet == .newDevice ? engineManagementWindow?.window : owner ?? centerWindow
+            if let formOwner, formOwner.isMiniaturized { formOwner.deminiaturize(nil) }
             requestManagedPanel(.device(sheet))
         }
+    }
+
+    func openSharedFolder(_ id: String, relativeTo owner: NSWindow?) {
+        guard let device = devices.first(where: { $0.id == id }) else { return }
+        navigateEngine(from: owner) { self.enginePage = .sharing(device) }
+    }
+
+    func openRootStatus(_ device: Device) {
+        navigateEngine(from: NSApp.keyWindow) { self.enginePage = .root(device) }
+    }
+
+    func finishImageManagement() {
+        settingsShowsImages = false
+        imageInventoryDidChange()
+        if let origin = imageReturnWindow, origin.isVisible {
+            origin.makeKeyAndOrderFront(nil)
+        }
+        imageReturnWindow = nil
+    }
+
+    private func navigateEngine(from source: NSWindow?, _ action: @escaping () -> Void) {
+        revealEngineManager(unlessNavigatingFrom: source)
+        if case .configuration = enginePage {
+            afterEngineEdit = action
+            guard let manager = engineManagementWindow?.window else { return }
+            let window = manager.attachedSheet ?? manager
+            guard window.attachedSheet == nil else { return }
+            let alert = NSAlert()
+            alert.messageText = text("请先完成当前配置", "Finish editing this engine first")
+            alert.informativeText = text("保存或取消后，将打开所选页面。", "Save or cancel to open the requested page.")
+            alert.addButton(withTitle: text("好", "OK"))
+            alert.beginSheetModal(for: window)
+        } else {
+            directEditLoadingID = nil
+            action()
+        }
+    }
+
+    func finishEnginePage() {
+        enginePage = nil
+        directEditLoadingID = nil
+        let action = afterEngineEdit
+        afterEngineEdit = nil
+        action?()
+    }
+
+    func engineManagerClosed() {
+        if deviceSheetPanel != nil { dismissDevicePanel() }
+        afterEngineEdit = nil
+        enginePage = nil
+        directEditLoadingID = nil
+        engineManagementWindow = nil
     }
 
     /// Opens a sheet that needs freshly loaded `device.details`.
@@ -838,27 +1070,23 @@ final class CenterModel: ObservableObject {
         } else { present(sheet) }
     }
 
-    /// Load an edit target without changing the device library's selection.
-    func presentDeviceSettingsFromList(_ id: String) {
-        guard !onboardingInstallForegroundRequired else { showOnboardingInstallBlocker(); return }
-        guard directEditLoadingID == nil else { return }
-        if case .device = panelCoordinator.active { return }
-        if case .device = panelCoordinator.desired { return }
-        directEditLoadingID = id
-        call("device.details", ["device": id]) { [weak self] result in
-            guard let self, self.directEditLoadingID == id else { return }
-            self.directEditLoadingID = nil
-            guard self.showingAllDevices, !self.onboardingInstallForegroundRequired,
-                  self.devices.contains(where: { $0.id == id }) else { return }
-            if case .device = self.panelCoordinator.active { return }
-            if case .device = self.panelCoordinator.desired { return }
-            do {
-                let details = try self.decode(result.get(), as: Details.self)
-                guard details.device.id == id else { return }
-                self.directEditDetails = details
-                self.present(.edit)
-            } catch {
-                self.showError(error)
+    /// Open settings from the device list or a player without changing the library selection.
+    func presentDeviceSettings(_ id: String, relativeTo parent: NSWindow?) {
+        if case .configuration(let current) = enginePage, current.device.id == id {
+            revealEngineManager(unlessNavigatingFrom: parent)
+            return
+        }
+        navigateEngine(from: parent) { [weak self] in
+            guard let self else { return }
+            self.directEditLoadingID = id
+            self.call("device.details", ["device": id]) { [weak self] result in
+                guard let self, self.directEditLoadingID == id else { return }
+                self.directEditLoadingID = nil
+                do {
+                    let details = try self.decode(result.get(), as: Details.self)
+                    guard details.device.id == id, self.devices.contains(where: { $0.id == id }) else { return }
+                    self.enginePage = .configuration(details)
+                } catch { self.showError(error) }
             }
         }
     }
@@ -868,9 +1096,9 @@ final class CenterModel: ObservableObject {
     /// Why quitting is unsafe right now; nil means it is safe. The quit path
     /// shows this in the task list instead of blocking silently.
     var quitBlockReason: String? {
-        if migratingStorage { return text("正在迁移设备数据，请等待完成。", "Migrating device data; wait for it to finish.") }
+        if migratingStorage { return text("正在迁移引擎数据，请等待完成。", "Migrating engine data; wait for it to finish.") }
         if hasActiveRecording || !recording.isEmpty { return text("请先停止录屏并等待保存完成。", "Stop recording and wait for it to be saved first.") }
-        if hasPlayers { return self.text("请先关闭游戏窗口。", "Close the game window first.") }
+        if hasPlayers || avoAppWindows.hasWindows { return self.text("请先关闭游戏窗口。", "Close the game window first.") }
         return quitWorkBlockReason
     }
 
@@ -894,18 +1122,25 @@ final class CenterModel: ObservableObject {
               mutationMethods.allSatisfy({ $0 == "device.stop" }),
               stopping.allSatisfy({ deviceStates[$0] == "stopping" }) else { return false }
         return deviceStates.values.allSatisfy { state in
-            ["stopped", "crashed", "hibernated", "stopping"].contains(state)
+            ["stopped", "crashed", "stopping"].contains(state)
         }
     }
 
     var quitWorkBlockReason: String? {
         if hasActiveRecording || !recording.isEmpty { return text("请先停止录屏并等待保存完成。", "Stop recording and wait for it to be saved first.") }
-        let active = activeJobs.count
+        let active = activeJobs.filter { !["device.start", "device.restart", "avo.start", "device.stop", "avo.stop"].contains($0.kind) }.count
         if active > 0 {
             return self.text("还有 \(active) 个后台任务正在运行。取消它们或等待完成后再退出。", "\(active) background task(s) are still running. Cancel them or wait for them to finish before quitting.")
         }
-        if hasMutations { return self.text("正在等待当前设备操作完成…", "Waiting for the current device operation to finish…") }
+        if requests.mutationMethods.contains(where: { !["device.start", "device.restart", "avo.start", "device.stop", "device.stop_task", "avo.status", "avo.foreground", "avo.input", "avo.app_window_input", "avo.app_window_close", "input.gamepad.feedback", "input.gamepad.disconnect", "sync.report"].contains($0) }) {
+            return self.text("正在等待当前引擎操作完成…", "Waiting for the current engine operation to finish…")
+        }
         return nil
+    }
+
+    var hasDeviceStopOperations: Bool {
+        requests.mutationMethods.contains { ["device.stop", "device.stop_task"].contains($0) }
+            || activeJobs.contains { ["device.stop", "avo.stop"].contains($0.kind) }
     }
 
     func presentQuitBlocker() {
@@ -1009,62 +1244,6 @@ final class CenterModel: ObservableObject {
         }
     }
 
-    // MARK: - SDK install
-
-    func startSDKInstall(_ plan: SDKInstallPlan, onFinish: @escaping (Bool) -> Void = { _ in }) {
-        guard !sdkInstalling else { onFinish(false); return }
-        sdkInstalling = true; sdkCancelPending = false; sdkCancellation.reset(); sdkInstallJob = nil; sdkInstallError = nil; sdkInstallFraction = nil; sdkInstallSucceeded = nil
-        sdkInstallMessage = text("正在准备安装…", "Preparing installation…")
-        call(plan.method,plan.parameters,onProgress:{ [weak self] message, job, fraction in
-            guard let self else { return }
-            if let job {
-                self.sdkInstallJob = job; self.ownJobs.insert(job)
-                if self.sdkCancelPending { self.sendSDKCancellation(job) }
-            }
-            if !message.isEmpty { self.sdkInstallMessage = OperationMessages.progress(message,language:self.language) }
-            self.sdkInstallFraction = SDKInstallPlan.validProgress(fraction)
-        }) { [weak self] result in
-            guard let self else { return }
-            let cancellationRequested = self.sdkCancelPending
-            self.sdkInstalling = false; self.sdkCancelPending = false; self.sdkCancellation.reset(); self.sdkInstallJob = nil
-            self.onboardingInstallForegroundRequired = false
-            switch result {
-            case .success:
-                self.sdkInstallSucceeded = true
-                self.sdkInstallMessage = self.text("SDK 安装完成。", "SDK installation complete.")
-                self.showToast(self.sdkInstallMessage)
-                self.refresh(); self.refreshJobs()
-            case .failure(let error):
-                self.sdkInstallSucceeded = false
-                if SDKInstallPlan.wasCancelled(error.localizedDescription,requested:cancellationRequested) {
-                    self.sdkInstallMessage = self.text("SDK 安装已取消。", "SDK installation cancelled.")
-                    self.showToast(self.sdkInstallMessage)
-                } else {
-                    let readable = OperationMessages.error(error.localizedDescription,language:self.language)
-                    self.sdkInstallError = readable
-                    self.sdkInstallMessage = self.text("SDK 安装未完成。", "SDK installation did not finish.")
-                    self.showError(self.sdkInstallMessage + " " + readable)
-                }
-                self.refreshJobs()
-            }
-            onFinish(self.sdkInstallSucceeded == true)
-        }
-    }
-    func cancelSDKInstall() {
-        guard sdkInstalling, sdkCancellation.request() else { return }
-        sdkCancelPending = true
-        if let job = sdkInstallJob { sendSDKCancellation(job) }
-    }
-    private func sendSDKCancellation(_ job: String) {
-        guard sdkInstalling, sdkInstallJob == job, sdkCancellation.takeJob(job) != nil else { return }
-        call("jobs.cancel",["job":job]) { [weak self] result in
-            guard let self, self.sdkInstalling, self.sdkInstallJob == job, case .failure(let error) = result else { return }
-            guard self.sdkCancellation.failed(job: job) else { return }
-            self.sdkCancelPending = false
-            self.sdkInstallError = OperationMessages.error(error.localizedDescription,language:self.language)
-            self.showError(self.sdkInstallError ?? self.readable(error))
-        }
-    }
     var displayNotice: String { OperationMessages.notice(notice,language:language) }
     func creationError(_ error:Error) -> String {
         let message = error.localizedDescription
@@ -1083,18 +1262,23 @@ final class CenterModel: ObservableObject {
     func bootProgressFraction(for device: String) -> Double? { bootProgress[device] }
     func progress(for device:String) -> String? {
         if lifecycle.stoppingDevices.contains(device) {
-            return text("正在安全停止设备，保存状态可能需要几分钟。", "Stopping safely; saving state may take a few minutes.")
+            return text("正在安全停止引擎，保存状态可能需要几分钟。", "Stopping safely; saving state may take a few minutes.")
         }
         if let value = bootProgress[device], devices.first(where: { $0.id == device })?.running != true {
             return text("正在启动 \(Int(value * 100))%", "Starting \(Int(value * 100))%")
         }
         return requests.latestMessage(for: device).map { OperationMessages.progress($0,language:language) }
     }
+    func retryDeviceList() {
+        if bridge.isRunning { refresh() }
+        else { retryConnection() }
+    }
     func refresh() {
         guard bridge.isRunning, !migratingStorage else { return }
         eventRefreshWork?.cancel(); eventRefreshWork = nil
         if refreshInFlight { refreshPending = true; return }
         refreshInFlight = true
+        if devices.isEmpty && !isEmptyDeviceLibrary { deviceListLoading = true }
         refreshGeneration += 1; let generation = refreshGeneration
         let session = bridgeSession
         call("device.list") { [weak self] result in
@@ -1106,27 +1290,43 @@ final class CenterModel: ObservableObject {
                     if session == self.bridgeSession, generation == self.refreshGeneration {
                         switch decoded {
                         case .success(let list): self.applyDeviceList(list)
-                        case .failure(let error): self.notice = error.localizedDescription
+                        case .failure(let error): self.showDeviceListError(error)
                         }
                     }
                     self.finishRefresh(session: session)
                 }
             case .failure(let error):
                 if session == self.bridgeSession, generation == self.refreshGeneration {
-                    self.notice = error.localizedDescription
+                    self.showDeviceListError(error)
                 }
                 self.finishRefresh(session: session)
             }
         }
     }
+    private func showDeviceListError(_ error: Error) {
+        deviceListError = readable(error)
+    }
+
     private func finishRefresh(session: Int) {
         guard session == bridgeSession else { return }
         refreshInFlight = false
+        deviceListLoading = false
         if refreshPending { refreshPending = false; refresh() }
     }
     private func applyDeviceList(_ list: [Device]) {
+
+        avoMacBridge.updateDiskFullDevices(list)
+        if !usesCenterFixture { androidWidgets.update(list) }
         if !usesCenterFixture { avoClipboard.setRunning(list.contains(where: \.running)) }
+        avoMacBridge.retainRunningDevices(Set(list.filter(\.running).map(\.id)))
         let ids = Set(list.map(\.id))
+        if let enginePage, !ids.contains(enginePage.deviceID) { afterEngineEdit = nil; finishEnginePage() }
+        let retainedApps = lastInstalledApps.filter { ids.contains($0.key) }
+        if retainedApps.count != lastInstalledApps.count {
+            for id in lastInstalledApps.keys where !ids.contains(id) { AvoAppShortcuts.update([], device: id) }
+            lastInstalledApps = retainedApps
+            saveAppCatalog()
+        }
         if cardHardware.keys.contains(where: { !ids.contains($0) }) {
             cardHardware = cardHardware.filter { ids.contains($0.key) }
         }
@@ -1134,15 +1334,25 @@ final class CenterModel: ObservableObject {
         let previousID = selected
         let previousState = devices.first(where: { $0.id == previousID })?.status.state
         if devices != list {
+            let previousStates = devices.map { "\($0.id):\($0.status.state)" }
+            let priorDevices = devices
             devices = list
+            for device in list where device.running && !priorDevices.contains(where: { $0.running && $0.id == device.id && $0.boot_id == device.boot_id }) {
+                scheduleAppRefresh(device.id)
+            }
             // Track stops even while the search field is empty, so a restarted
             // device cannot reuse the previous session's app cache.
-            searchDeviceApps()
+            if previousStates != list.map({ "\($0.id):\($0.status.state)" }) { searchDeviceApps() }
         }
+        if deviceListError != nil { deviceListError = nil }
         if !deviceListLoaded { deviceListLoaded = true }
         for device in list where device.running || (device.stopped && !lifecycle.startingDevices.contains(device.id)) { bootProgress.removeValue(forKey: device.id) }
         if !list.contains(where: { $0.id == selected }), selected != nil || !selectionCleared {
-            if let next = filteredDevices.first?.id { select(next) }
+            if let next = filteredDevices.first?.id {
+                let section = appLibrarySection
+                select(next)
+                appLibrarySection = section
+            }
             else {
                 let deliberatelyCleared = selectionCleared
                 setDeviceSelection(nil)
@@ -1198,7 +1408,7 @@ final class CenterModel: ObservableObject {
             case .failure(let error):
                 guard session == self.bridgeSession else { return }
                 self.busy.remove(id); self.refreshJobs()
-                self.showError(self.text("无法确认设备已删除：", "Could not verify device deletion: ") + self.readable(error))
+                self.showError(self.text("无法确认引擎已删除：", "Could not verify engine deletion: ") + self.readable(error))
             case .success(let value):
                 self.decodeDevicesInBackground(value) { [weak self] decoded in
                     guard let self, session == self.bridgeSession else { return }
@@ -1208,22 +1418,40 @@ final class CenterModel: ObservableObject {
                         self.refreshGeneration += 1 // Retire any older list requests.
                         self.applyDeviceList(list)
                         guard !list.contains(where: { $0.id == id }) else {
-                            self.showError(self.text("删除未生效，设备仍在列表中。请重试或检查后台日志。",
-                                                     "Deletion did not take effect. The device is still listed. Retry or check the background logs."))
+                            self.showError(self.text("删除未生效，引擎仍在列表中。请重试或检查后台日志。",
+                                                     "Deletion did not take effect. The engine is still listed. Retry or check the background logs."))
                             return
                         }
-                        self.showToast(self.text("设备已删除", "Device deleted"))
+                        self.showToast(self.text("引擎已删除", "Engine deleted"))
                         then?()
                     case .failure(let error):
-                        self.showError(self.text("无法确认设备已删除：", "Could not verify device deletion: ") + self.readable(error))
+                        self.showError(self.text("无法确认引擎已删除：", "Could not verify engine deletion: ") + self.readable(error))
                     }
                 }
             }
         }
     }
     func showAllDevices() {
+        if case .configuration = enginePage { revealEngineManager(); return }
+        enginePage = nil
+        directEditLoadingID = nil
+        appLibrarySection = nil
         setDeviceSelection(nil)
         showingAllDevices = true
+        engineManagementRequest += 1
+        revealEngineManager()
+    }
+
+    private func revealEngineManager(unlessNavigatingFrom source: NSWindow? = nil) {
+        if let window = engineManagementWindow?.window, window === source,
+           window.isVisible, !window.isMiniaturized { return }
+        if engineManagementWindow == nil {
+            showingAllDevices = true
+            engineManagementWindow = EngineManagementWindowController(model: self)
+            engineManagementWindow?.window?.positionForOpening(relativeTo: source ?? NSApp.keyWindow ?? centerWindow)
+        }
+        if let window = engineManagementWindow?.window, window.isMiniaturized { window.deminiaturize(nil) }
+        engineManagementWindow?.window?.makeKeyAndOrderFront(nil)
     }
     func setDeviceSelection(_ id: String?) {
         guard let id else {
@@ -1238,6 +1466,8 @@ final class CenterModel: ObservableObject {
         if selected != id { select(id) }
     }
     func select(_ id:String) {
+        directEditLoadingID = nil
+        appLibrarySection = nil
         showingAllDevices = false
         pendingSheetAfterDetails = nil
         if !filteredDevices.contains(where: { $0.id == id }) { deviceQuery = "" }
@@ -1264,7 +1494,11 @@ final class CenterModel: ObservableObject {
         appListLoader.cancel()
         appsError = nil
         appsNote = nil
-        guard devices.first(where:{$0.id == id})?.running == true else { apps = []; appsLoading = false; return }
+        guard devices.first(where:{$0.id == id})?.running == true else {
+            apps = lastInstalledApps[id] ?? []
+            appsLoading = false
+            return
+        }
         appsLoading = true
         appListLoader.load(isCurrent: { [weak self] in
             guard let self else { return false }
@@ -1280,6 +1514,7 @@ final class CenterModel: ObservableObject {
             switch result {
             case .success(let list):
                 self.apps = list.apps
+                self.rememberApps(list.apps, device: id)
                 self.appsError = nil
                 if list.apps.isEmpty {
                     self.appsNote = nil
@@ -1293,9 +1528,91 @@ final class CenterModel: ObservableObject {
             }
         })
     }
-    func operation(_ method:String, id:String, params:[String:Any] = [:], batchProgress: BatchDeviceOperations.Progress? = nil, batchCompletion: BatchDeviceOperations.Completion? = nil, then: (() -> Void)? = nil) {
+    private func loadAppCatalog(dataDirectory: String) {
+        let url = URL(fileURLWithPath: dataDirectory).appendingPathComponent("app-catalog.json")
+        guard let data = try? Data(contentsOf: url), let stored = try? JSONDecoder().decode([String: [AndroidApp]].self, from: data) else { return }
+        for (device, apps) in stored where lastInstalledApps[device] == nil && (!deviceListLoaded || devices.contains(where: { $0.id == device })) {
+            lastInstalledApps[device] = apps
+            AvoAppShortcuts.update(apps, device: device)
+        }
+        if let selected, devices.first(where: { $0.id == selected })?.running != true { apps = lastInstalledApps[selected] ?? [] }
+    }
+
+    func rememberApps(_ apps: [AndroidApp], device: String) {
+        lastInstalledApps[device] = apps
+        saveAppCatalog()
+        AvoAppShortcuts.update(apps, device: device)
+    }
+
+    func refreshRunningAppCatalogs() {
+        for device in devices where device.running { scheduleAppRefresh(device.id) }
+    }
+
+    private func scheduleAppRefresh(_ device: String) {
+        appRefreshWork[device]?.cancel()
+        catalogLoaders.removeValue(forKey: device)?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.appRefreshWork.removeValue(forKey: device)
+            guard let engine = self.devices.first(where: { $0.id == device && $0.running }) else { return }
+            let loader = AppListLoader<AppList>()
+            self.catalogLoaders[device] = loader
+            loader.load(isCurrent: { [weak self] in
+                self?.devices.contains { $0.id == device && $0.running && $0.boot_id == engine.boot_id } == true
+            }, request: { [weak self] done in
+                guard let self else { return }
+                self.call("app.list", ["device": device]) { result in
+                    done(result.flatMap { value in Result { try self.decode(value, as: AppList.self) } })
+                }
+            }, onRetry: {}, completion: { [weak self] result in
+                guard let self else { return }
+                self.catalogLoaders.removeValue(forKey: device)
+                guard case .success(let list) = result else { return }
+                self.rememberApps(list.apps, device: device)
+                if self.selected == device { self.apps = list.apps }
+            })
+        }
+        appRefreshWork[device] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    private func saveAppCatalog() {
+        guard let dataDirectory, let data = try? JSONEncoder().encode(lastInstalledApps) else { return }
+        try? data.write(to: URL(fileURLWithPath: dataDirectory).appendingPathComponent("app-catalog.json"), options: .atomic)
+    }
+
+    func openSeparateAppWindow(_ app: AndroidApp, device: String) {
+        avoAppWindows.open(app, device: device)
+    }
+
+    func rememberOpenedApp(_ app: AndroidApp, device: String) {
+        lastOpenedAppDevices[app.package] = device
+        UserDefaults.standard.set(lastOpenedAppDevices, forKey: "appLibraryLastOpenedDevices")
+        recentPackages.removeAll { $0 == app.package }
+        recentPackages.insert(app.package, at: 0)
+        if recentPackages.count > 30 { recentPackages.removeLast(recentPackages.count - 30) }
+        UserDefaults.standard.set(recentPackages, forKey: "appLibraryRecent")
+    }
+
+    func setPreferredAppDevice(_ package: String, device: String) {
+        appPreferredDevices[package] = device
+        UserDefaults.standard.set(appPreferredDevices, forKey: "appLibraryDevices")
+    }
+
+    func setAppTitlebarStyle(_ package: String, style: String?) {
+        appTitlebarStyles[package] = style
+        UserDefaults.standard.set(appTitlebarStyles, forKey: "appTitlebarStyles")
+    }
+
+    func toggleFavorite(_ package: String) {
+        if favoritePackages.contains(package) { favoritePackages.remove(package) }
+        else { favoritePackages.insert(package) }
+        UserDefaults.standard.set(Array(favoritePackages), forKey: "appLibraryFavorites")
+    }
+
+    func operation(_ method:String, id:String, params:[String:Any] = [:], batchProgress: BatchDeviceOperations.Progress? = nil, batchCompletion: BatchDeviceOperations.Completion? = nil, then: (() -> Void)? = nil, valueCompletion: ((Any) -> Void)? = nil) {
         guard !busy.contains(id) else {
-            batchCompletion?(.failure(CenterMessageError(message: text("设备正忙", "Device is busy")))); return
+            batchCompletion?(.failure(CenterMessageError(message: text("引擎正忙", "Engine is busy")))); return
         }
         let stopping = method == "device.stop" || method == "device.stop_task"
         if stopping { lifecycle.beginStop(id) }
@@ -1313,15 +1630,16 @@ final class CenterModel: ObservableObject {
             self.busy.remove(id)
             let stopPending = self.lifecycle.pendingWindowStops.contains(id)
             switch result {
-            case .success:
+            case .success(let value):
                 if stopping, stopPending {
                     self.lifecycle.finishWindowStop(id)
                     self.finishClosingPlayer(id)
                 }
-                if batchCompletion == nil { self.showToast(self.text("操作完成", "Completed")) }
+                if batchCompletion == nil && !(stopping && then != nil) { self.showToast(self.text("操作完成", "Completed")) }
                 self.refresh(); self.refreshJobs()
-                if self.selected == id { self.load(id) }
+                if self.selected == id && !stopping { self.load(id) }
                 if !stopPending { then?() }
+                valueCompletion?(value)
                 batchCompletion?(.success(()))
             case .failure(let error):
                 if stopping, stopPending {
@@ -1332,7 +1650,7 @@ final class CenterModel: ObservableObject {
                 if batchCompletion != nil {
                     batchCompletion?(.failure(CenterMessageError(message: self.readable(error))))
                 } else if method == "file.install", message.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE") {
-                    self.showError(self.text("安装失败：设备空间不足。可释放空间，或新建更大容量的设备。", "Installation failed: the device is out of storage. Free some space or create a larger device."))
+                    self.showError(self.text("安装失败：引擎空间不足。可释放空间，或新建更大容量的引擎。", "Installation failed: the engine is out of storage. Free some space or create a larger engine."))
                 } else if method == "file.install", let apk = args["apk"] as? String,
                           URL(fileURLWithPath: apk).pathExtension.lowercased() == "apk", Self.isSignatureMismatch(message) {
                     self.promptReinstall(device:id, apkPath:apk)
@@ -1349,47 +1667,94 @@ final class CenterModel: ObservableObject {
             || message.contains("INSTALL_FAILED_SHARED_USER_INCOMPATIBLE")
             || message.contains("signatures do not match")
     }
+    func rootStartJob(_ id: String) -> String? { lifecycle.startJobs[id] }
+
+    func revertFullRoot(_ id: String) {
+        func clearMode() {
+            operation("root.set", id: id, params: ["mode": "none"], then: { [weak self] in
+                self?.startStoppedDevice(id)
+            })
+        }
+        call("device.details", ["device": id]) { result in
+            switch result {
+            case .success(let value):
+                if (value as? [String: Any])?["running"] as? Bool == true {
+                    guard self.closePlayerForStop(id) else { return }
+                    self.operation("device.stop", id: id, then: clearMode)
+                } else {
+                    clearMode()
+                }
+            case .failure(let error): self.showError(self.readable(error))
+            }
+        }
+    }
+
     func setupFullRoot(_ id:String, name:String) {
         guard !busy.contains(id) else { return }
         busy.insert(id); fullRoot[id] = .running
-        rootPresentation = RootPresentation(id:id,name:name)
-        call("root.set",["device":id,"mode":"magisk"],onProgress:{ [weak self] _, job, _ in
-            if let job { self?.ownJobs.insert(job) }
-        }) { [weak self] result in
-            guard let self else { return }
-            self.busy.remove(id)
-            switch result {
-            case .success(let value):
-                if let object = value as? [String:Any], let verification = object["verification"] as? [String:Any], verification["ok"] as? Bool == true {
-                    self.fullRoot[id] = .verified(object["magisk_version"] as? String ?? "")
-                    self.showToast(self.text("完整 Root 验证成功。", "Full root verified."))
-                } else {
-                    let reason = self.text("未收到成功的 Root 验证结果。", "Root verification did not report success.")
-                    self.fullRoot[id] = .failed(reason)
-                    self.showError(reason)
-                }
-            case .failure(let error):
-                let message = self.readable(error)
-                self.fullRoot[id] = .failed(message)
-                self.showError(message)
+        func finish(_ result: Result<Any, Error>) {
+            busy.remove(id)
+            if case .success(let value) = result, let reply = value as? [String: Any], reply["verified"] as? Bool == true {
+                fullRoot[id] = .verified("")
+                showToast(text("完整 Root 验证成功。", "Full root verified."))
+            } else {
+                let reason: String
+                if case .failure(let error) = result { reason = readable(error) }
+                else { reason = text("完整 Root 未通过验证。", "Full root verification failed.") }
+                fullRoot[id] = .failed(reason)
+                showError(reason)
             }
-            self.refresh(); self.refreshJobs()
-            if self.selected == id { self.load(id) }
-            self.drainWindowStop(id)
+            refresh(); refreshJobs()
+            if selected == id { load(id) }
+            drainWindowStop(id)
+        }
+        func verify() { call("root.verify", ["device": id]) { finish($0) } }
+        if let device = devices.first(where: { $0.id == id }), device.running {
+            guard device.root.mode == "magisk" else {
+                finish(.failure(CenterMessageError(message: text("请先停止引擎，再启用完整 Root。", "Stop the engine before enabling full root."))))
+                return
+            }
+            verify()
+            return
+        }
+        call("root.set", ["device": id, "mode": "magisk"]) { result in
+            if case .failure = result { finish(result); return }
+            self.busy.remove(id)
+            self.startStoppedDevice(id, batchCompletion: { result in
+                switch result {
+                case .success: self.busy.insert(id); verify()
+                case .failure(let error): finish(.failure(error))
+                }
+            })
         }
     }
+    func focusOrOpenDeviceWindow(_ id: String) {
+        if let player = players[id], player.window != nil {
+            if playerDockIcons[id] == nil {
+                let dock = AvoAppDockIcon(token: UUID().uuidString, focus: { [weak player] in player?.focusFromMenu() }, close: { [weak player] in player?.window?.performClose(nil) })
+                playerDockIcons[id] = dock
+                dock.launch(app: AndroidApp(package: id, name: player.displayTitle, icon: nil))
+            }
+            windowRegistry.clearBackground(id)
+            syncHub.markWindowVisible(for: id)
+            player.focusFromMenu()
+        } else {
+            openGame(id)
+        }
+    }
+
     /// Opens (or reveals) the device window. A device that is still starting
     /// opens in its booting state and a stopped one in its stopped state, with
     /// the window's Start button wired back to `start(_:)` (parity with the
     /// Slint device tab, which keeps the screen visible in every state).
-    func openGame(_ id:String, launch: PlayerLaunchState? = nil, hidden: Bool = false) {
+    func openGame(_ id:String, launch: PlayerLaunchState? = nil, hidden: Bool = false, foregroundStart: Bool = false, onOpen: ((GameWindowController) -> Void)? = nil) {
         guard !lifecycle.pendingWindowStops.contains(id), !lifecycle.stoppingDevices.contains(id) else {
             if hidden { windowRegistry.clearBackground(id) }
             return
         }
+        let startupScreen = foregroundStart ? centerWindow?.screen ?? NSScreen.main : nil
         if !hidden {
             windowRegistry.requestVisible(id)
-            windowRegistry.clearBackground(id)
         }
         if let existing = players[id], let window = existing.window {
             windowRegistry.consumeVisible(id)
@@ -1402,10 +1767,12 @@ final class CenterModel: ObservableObject {
                 if players[id] != nil { existing.stopDeviceOnClose = true }
                 guard players[id] == nil else { return }
             } else if !hidden {
-                windowRegistry.clearBackground(id)
-                syncHub.markWindowVisible(for: id)
-                existing.transport.setDisplayVisible(true)
-                window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true); return
+                if let startupScreen { existing.centerOnScreen(startupScreen) }
+                if foregroundStart { centerWindow?.orderOut(nil); NSApp.setActivationPolicy(.accessory) }
+                focusOrOpenDeviceWindow(id)
+                onOpen?(existing)
+                if foregroundStart { DispatchQueue.main.async { [weak existing] in existing?.focusFromMenu() } }
+                return
             } else {
                 return
             }
@@ -1416,6 +1783,7 @@ final class CenterModel: ObservableObject {
             self.windowRegistry.endOpening(id)
             let becameVisible = self.windowRegistry.consumeVisible(id)
             let effectiveHidden = hidden && !becameVisible
+            if !hidden && launch != nil && !becameVisible { return }
             guard !self.lifecycle.pendingWindowStops.contains(id), !self.lifecycle.stoppingDevices.contains(id) else {
                 if effectiveHidden { self.windowRegistry.clearBackground(id) }
                 return
@@ -1428,7 +1796,7 @@ final class CenterModel: ObservableObject {
                 guard let width = Int(details.config["hw.lcd.width"] ?? ""),
                       let height = Int(details.config["hw.lcd.height"] ?? "") else {
                     if effectiveHidden { self.windowRegistry.clearBackground(id) }
-                    self.showError(self.text("设备尚未就绪", "Device is not ready")); return
+                    self.showError(self.text("引擎尚未就绪", "Engine is not ready")); return
                 }
                 guard let dataDirectory = self.dataDirectory else {
                     if effectiveHidden { self.windowRegistry.clearBackground(id) }
@@ -1442,14 +1810,23 @@ final class CenterModel: ObservableObject {
                 }
                 let launchState = self.lifecycle.startingDevices.contains(id)
                     ? PlayerLaunchState.booting(progress: self.bootProgressFraction(for: id),
-                                                message: self.progress(for: id) ?? self.text("正在启动设备…", "Starting the device…"))
+                                                message: self.progress(for: id) ?? self.text("正在启动引擎…", "Starting the engine…"))
                     : (launch ?? self.playerLaunchState(for: details.device))
                 self.windowRegistry.setInitialLaunchState(launchState, for: id)
                 let player = GameWindowController()
-                if ProcessInfo.processInfo.environment["MIKO_PLAYER_FIXTURE"] != "1" {
+                player.chrome.showCenterAction = {
+                    (NSApp.delegate as? CenterWindowPresenting)?.showCenterWindow()
+                }
+                #if MIKO_TEST_PLAYER
+                let usesTestPlayer = ProcessInfo.processInfo.environment["MIKO_PLAYER_FIXTURE"] == "1"
+                #else
+                let usesTestPlayer = false
+                #endif
+                if !usesTestPlayer {
                     player.transport.avoSession = try AvoPlayerSession(model: self, transport: player.transport, name: id,
                                                                        width: width, height: height)
                     player.transport.windowQuality = quality
+                    player.transport.stopOtherRecording = { [weak self] in self?.avoAppWindows.stopRecording(device: id) ?? false }
                     player.transport.onRecordingChange = { [weak self] state in
                         if state == .idle { self?.recording.remove(id) }
                         else { self?.recording.insert(id) }
@@ -1466,12 +1843,16 @@ final class CenterModel: ObservableObject {
                 player.transport.recordAudio = self.recordAudio
                 player.transport.onReconnect = { [weak self] in self?.openGame(id) }
                 player.transport.onAdvanced = { [weak self] in self?.openAdvanced(id, name:details.device.name) }
+                player.transport.onOpenDeviceSettings = { [weak self, weak player] in
+                    guard let window = player?.window else { return }
+                    self?.presentDeviceSettings(id, relativeTo: window)
+                }
                 player.transport.onSyncEvent = { [weak self] seq, ev in
                     self?.syncHub.handleLeaderEvent(from: id, seq: seq, event: ev)
                 }
                 player.transport.onSyncBusy = { [weak self] msg in
                     guard let self else { return }
-                    self.showError(msg.isEmpty ? self.text("正在录制或回放脚本的设备不能作为跟随端加入同步。", "Devices recording or playing a script cannot join sync as a follower.") : msg)
+                    self.showError(msg.isEmpty ? self.text("正在录制或回放脚本的引擎不能作为跟随端加入同步。", "Engines recording or playing a script cannot join sync as a follower.") : msg)
                     if let session = self.syncHub.session {
                         if session.leader == id || (session.followers.count == 1 && session.followers.first?.device == id) {
                             self.stopSync()
@@ -1510,7 +1891,7 @@ final class CenterModel: ObservableObject {
                     self?.reportSyncDisplayIfNeeded(id: id, frameWidth: frameW, frameHeight: frameH)
                 }
                 player.transport.onSyncTakeOver = { [weak self] in self?.setSyncLeader(id) }
-                player.transport.onOpenSyncPanel = { [weak self] in self?.openSyncPanel() }
+                player.transport.onOpenSyncPanel = { [weak self] in self?.openSyncPanel(preselect: [id]) }
                 player.transport.onToggleGamepad = { [weak self, weak transport = player.transport] in
                     guard let self, let transport else { return }
                     self.toggleGamepad(for: id, transport: transport)
@@ -1592,6 +1973,7 @@ final class CenterModel: ObservableObject {
                 }
                 player.onStopRequested = { [weak self] in self?.stopAfterWindowClose(id) }
                 player.onClose = { [weak self, weak player] in
+                    self?.playerDockIcons.removeValue(forKey: id)?.close()
                     if player?.transport.gamepadMode == .touch {
                         player?.transport.stopGamepadCapture()
                     }
@@ -1601,11 +1983,27 @@ final class CenterModel: ObservableObject {
                     self?.windowRegistry.clearBackground(id)
                     self?.windowRegistry.removePlayer(id)
                     self?.onPlayersChanged?()
+                    if player?.stopDeviceOnClose == true, let self, !self.stopping,
+                       let session = self.syncHub.session,
+                       session.followers.contains(where: { $0.device == id }),
+                       self.devices.contains(where: { $0.id == id && $0.running }) {
+                        self.syncHub.applySession(session)
+                    }
                 }
                 self.windowRegistry.setPlayer(player, for: id)
                 player.open(device:id,width:width,height:height,executable:self.bridgeExecutable,displayName:details.device.name,quality:quality,dataDirectory:dataDirectory,
-                            launch: launchState, hidden: effectiveHidden,
+                            launch: launchState, hidden: effectiveHidden, centeredOn: startupScreen,
                             onStartDevice: { [weak self] in self?.start(id) })
+                if !effectiveHidden {
+                    let dock = AvoAppDockIcon(token: UUID().uuidString, focus: { [weak player] in player?.focusFromMenu() }, close: { [weak player] in player?.window?.performClose(nil) })
+                    self.playerDockIcons[id] = dock
+                    dock.launch(app: AndroidApp(package: id, name: details.device.name, icon: nil))
+                }
+                if foregroundStart && player.window?.isVisible == true {
+                    self.centerWindow?.orderOut(nil)
+                    NSApp.setActivationPolicy(.accessory)
+                    DispatchQueue.main.async { [weak player] in player?.focusFromMenu() }
+                }
                 player.transport.onForegroundChanged = { [weak self, weak player] in
                     guard let self else { return }
                     self.call("app.list", ["device": id]) { [weak self, weak player] result in
@@ -1615,6 +2013,7 @@ final class CenterModel: ObservableObject {
                     }
                 }
                 self.syncHub.registerBridge(player.transport, for: id, background: effectiveHidden)
+                onOpen?(player)
                 self.onPlayersChanged?()
             } catch {
                 if effectiveHidden { self.windowRegistry.clearBackground(id) }
@@ -1715,7 +2114,7 @@ final class CenterModel: ObservableObject {
     private func performScriptAction(_ action: PlayerScriptAction, completion: @escaping (Bool) -> Void) {
         let running = devices.filter { $0.running }
         guard !running.isEmpty else {
-            showError(text("请先启动设备。", "Start a device first."))
+            showError(text("请先启动引擎。", "Start an engine first."))
             completion(false)
             return
         }
@@ -1727,15 +2126,15 @@ final class CenterModel: ObservableObject {
             target = running[0]
         } else {
             let alert = NSAlert()
-            alert.messageText = text("选择目标设备", "Choose a device")
-            alert.informativeText = text("选择要录制或回放操作的设备。", "Choose the device for recording or playback.")
+            alert.messageText = text("选择目标引擎", "Choose an engine")
+            alert.informativeText = text("选择要录制或回放操作的引擎。", "Choose the engine for recording or playback.")
             let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
             picker.isBordered = false
             picker.addItems(withTitles: running.map(\.name))
             alert.accessoryView = picker
             alert.addButton(withTitle: text("继续", "Continue"))
             alert.addButton(withTitle: text("取消", "Cancel"))
-            guard alert.runModal() == .alertFirstButtonReturn else { completion(false); return }
+            guard alert.runOwnedModal() == .alertFirstButtonReturn else { completion(false); return }
             target = running[picker.indexOfSelectedItem]
         }
         if players[target.id] == nil || players[target.id]?.transport.connectionEnded == true {
@@ -1743,7 +2142,7 @@ final class CenterModel: ObservableObject {
         }
         func waitForPlayer(_ remaining: Int) {
             guard let device = self.devices.first(where: { $0.id == target.id }), device.running else {
-                self.showError(self.text("设备已停止。", "The device has stopped.")); completion(false); return
+                self.showError(self.text("引擎已停止。", "The engine has stopped.")); completion(false); return
             }
             if let player = self.players[target.id], player.transport.linkState.isRunning {
                 let transport = player.transport
@@ -1752,7 +2151,7 @@ final class CenterModel: ObservableObject {
                     completion(false); return
                 }
                 guard transport.scriptRecording == .idle && transport.scriptPlayback == .idle else {
-                    self.showError(self.text("目标设备正在录制或回放。", "The selected device is already recording or playing."))
+                    self.showError(self.text("目标引擎正在录制或回放。", "The selected engine is already recording or playing."))
                     completion(false); return
                 }
                 switch action {
@@ -1770,7 +2169,7 @@ final class CenterModel: ObservableObject {
                 return
             }
             guard remaining > 0 else {
-                self.showError(self.text("无法连接目标设备。", "Could not connect to the selected device."))
+                self.showError(self.text("无法连接目标引擎。", "Could not connect to the selected engine."))
                 completion(false); return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { waitForPlayer(remaining - 1) }
@@ -1780,12 +2179,7 @@ final class CenterModel: ObservableObject {
 
     func openAdvanced(_ id:String, name:String, root:Bool = false, section:Int? = nil,
                       relativeTo requestedOwner:NSWindow? = nil) {
-        var owner = requestedOwner ?? NSApp.keyWindow
-        if requestedOwner == nil {
-            while let parent = owner?.parent { owner = parent }
-            while let parent = owner?.sheetParent { owner = parent }
-        }
-        owner = owner ?? centerWindow
+        let owner = requestedOwner ?? NSApp.keyWindow ?? centerWindow
         NSApp.activate(ignoringOtherApps: true)
         if let existing = windowRegistry.tool(id) {
             existing.present(relativeTo: owner, root: root, section: section)
@@ -1804,6 +2198,10 @@ final class CenterModel: ObservableObject {
         openGame(id)
     }
     func isPlayerOpen(_ id:String) -> Bool { players[id] != nil }
+    func isStartingDevice(_ id: String) -> Bool { lifecycle.startingDevices.contains(id) }
+    func canCancelStart(_ id: String) -> Bool {
+        lifecycle.startingDevices.contains(id) && !lifecycle.pendingWindowStops.contains(id)
+    }
     func rememberThumbnail(_ frame: CGImage, device id: String) {
         let scale = min(128.0 / CGFloat(frame.width), 224.0 / CGFloat(frame.height), 1)
         let width = max(1, Int(CGFloat(frame.width) * scale))
@@ -1817,38 +2215,56 @@ final class CenterModel: ObservableObject {
     }
     var hasPlayers: Bool { !players.isEmpty }
 
+    func restoreCenterAfterClosing(_ window: NSWindow) {
+        guard !stopping, window.isVisible else { return }
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, !self.stopping, let center = self.centerWindow,
+                  !center.isVisible, !center.isMiniaturized,
+                  !NSApp.orderedWindows.contains(where: {
+                      $0 !== window && $0.isVisible && !$0.isMiniaturized && $0.isOnActiveSpace && $0.canBecomeMain
+                  }) else { return }
+            (NSApp.delegate as? CenterWindowPresenting)?.showCenterWindow()
+        }
+    }
+
     func arrangePlayerWindows() {
-        var displays: [ObjectIdentifier: (NSScreen, [(GameWindowController, NSWindow, DeviceWindowLayoutSpec)])] = [:]
+        var displays: [ObjectIdentifier: (NSScreen, [(NSWindow, DeviceWindowLayoutSpec)])] = [:]
         var skipped = 0
-        for (_, controller) in players.sorted(by: { $0.key < $1.key }) {
-            guard let window = controller.window, let spec = controller.gridLayoutSpec(),
+        let mainWindows = players.sorted(by: { $0.key < $1.key }).compactMap { _, controller in
+            controller.window.map { ($0, controller.gridLayoutSpec()) }
+        }
+        let windows = mainWindows + avoAppWindows.layoutWindows
+        for (window, layout) in windows where window.isVisible || window.isMiniaturized {
+            guard let spec = layout,
                   let screen = window.screen ?? centerWindow?.screen ?? NSScreen.main else { skipped += 1; continue }
             let key = ObjectIdentifier(screen)
             if displays[key] == nil { displays[key] = (screen, []) }
-            displays[key]?.1.append((controller, window, spec))
+            displays[key]?.1.append((window, spec))
         }
         for (_, (screen, entries)) in displays {
-            guard let frames = DeviceWindowLayout.frames(specs: entries.map { $0.2 }, visible: screen.visibleFrame) else {
+            guard let frames = DeviceWindowLayout.frames(specs: entries.map { $0.1 }, visible: screen.visibleFrame) else {
                 skipped += entries.count; continue
             }
             for (entry, frame) in zip(entries, frames) {
-                if entry.1.isMiniaturized { entry.1.deminiaturize(nil) }
-                entry.1.setFrame(frame, display: true)
+                if entry.0.isMiniaturized { entry.0.deminiaturize(nil) }
+                entry.0.setFrame(frame, display: true)
             }
         }
         if skipped > 0 {
             showError(text("有 \(skipped) 个窗口无法排列：请退出全屏或减少该屏幕上的窗口。", "Could not arrange \(skipped) windows. Exit full screen or reduce the number on that display."))
-        } else if !players.isEmpty {
+        } else if !displays.isEmpty {
             showToast(text("窗口已排列", "Windows arranged"))
         }
     }
     var hasActiveRecording: Bool { players.values.contains { $0.transport.recording != .idle } }
     func closePlayers() {
+        androidWidgets.closeAll()
         for (id, player) in Array(players) {
             player.stopDeviceOnClose = false
             player.window?.performClose(nil)
             if players[id] === player { player.stopDeviceOnClose = true }
         }
+        _ = avoAppWindows.closeForQuit()
     }
     func closePlayerForStop(_ id:String) -> Bool {
         if recording.contains(id) || players[id]?.transport.recording != .idle && players[id] != nil {
@@ -1859,12 +2275,19 @@ final class CenterModel: ObservableObject {
         player?.window?.performClose(nil)
         if players[id] != nil { player?.stopDeviceOnClose = true }
         if players[id] != nil { showError(text("请先关闭游戏窗口。", "Close the game window first.")); return false }
-        return true
+        androidWidgets.close(device: id)
+        return avoAppWindows.close(device: id)
     }
     func stop(_ id:String) {
+        if lifecycle.startingDevices.contains(id) {
+            guard canCancelStart(id), closePlayerForStop(id) else { return }
+            windowRegistry.consumeVisible(id)
+            stopAfterWindowClose(id)
+            return
+        }
         guard !busy.contains(id) else { return }
-        if let player = players[id] { player.window?.performClose(nil) }
-        else { operation("device.stop",id:id) }
+        guard closePlayerForStop(id) else { return }
+        operation("device.stop",id:id)
     }
     func beginBatch(_ action: BatchDeviceOperation, ids: Set<String>) {
         let targets = devices.filter { ids.contains($0.id) }.map { ($0.id, $0.name) }
@@ -1872,29 +2295,29 @@ final class CenterModel: ObservableObject {
         batchOperations.begin(action, devices: targets, execute: { [weak self] action, id, progress, completion in
             guard let self else { completion(.failure(CenterMessageError(message: "Center closed"))); return }
             guard let device = self.devices.first(where: { $0.id == id }) else {
-                completion(.failure(CenterMessageError(message: self.text("找不到设备", "Device not found")))); return
+                completion(.failure(CenterMessageError(message: self.text("找不到引擎", "Engine not found")))); return
             }
             switch action {
             case .start:
-                guard device.stopped || device.running else { completion(.failure(CenterMessageError(message: self.text("设备状态不允许启动", "Device cannot be started in its current state")))); return }
+                guard device.stopped || device.running else { completion(.failure(CenterMessageError(message: self.text("引擎状态不允许启动", "Engine cannot be started in its current state")))); return }
                 self.start(id, batchProgress: progress, batchCompletion: completion)
             case .stop:
                 if device.stopped { completion(.success(())); return }
                 guard !self.busy.contains(id), self.closePlayerForStop(id) else {
-                    completion(.failure(CenterMessageError(message: self.text("设备正忙或播放器未能关闭", "Device is busy or its player could not close")))); return
+                    completion(.failure(CenterMessageError(message: self.text("引擎正忙或运行窗口未能关闭", "Engine is busy or its window could not close")))); return
                 }
                 self.operation("device.stop_task", id: id, batchProgress: progress, batchCompletion: completion)
             case .install(let path):
-                guard device.running else { completion(.failure(CenterMessageError(message: self.text("设备未运行", "Device is not running")))); return }
+                guard device.running else { completion(.failure(CenterMessageError(message: self.text("引擎未运行", "Engine is not running")))); return }
                 self.operation("file.install_task", id: id, params: ["apk": path, "replace": true], batchProgress: progress, batchCompletion: completion)
             case .clone:
-                guard device.stopped else { completion(.failure(CenterMessageError(message: self.text("请先停止设备", "Stop the device before cloning")))); return }
+                guard device.stopped else { completion(.failure(CenterMessageError(message: self.text("请先停止引擎", "Stop the engine before cloning")))); return }
                 cloneNames.formUnion(self.devices.map { $0.name.lowercased() })
                 let name = BatchCloneNaming.next(source: device.name, reserved: &cloneNames)
                 self.operation("device.clone_task", id: id, params: ["name": name], batchProgress: progress, batchCompletion: completion)
             case .delete:
                 guard device.stopped else {
-                    completion(.failure(CenterMessageError(message: self.text("请先停止设备", "Stop the device before deleting")))); return
+                    completion(.failure(CenterMessageError(message: self.text("请先停止引擎", "Stop the engine before deleting")))); return
                 }
                 self.operation("device.delete", id: id, batchProgress: progress, batchCompletion: completion)
             }
@@ -1906,6 +2329,7 @@ final class CenterModel: ObservableObject {
     }
     private func stopAfterWindowClose(_ id: String) {
         guard lifecycle.requestWindowStop(id) else { return }
+        objectWillChange.send()
         players[id]?.transport.stoppingDevice = true
         if busy.contains(id) {
             cancelStartingDeviceIfPossible(id)
@@ -1931,20 +2355,29 @@ final class CenterModel: ObservableObject {
         return true
     }
     func start(_ id:String, batchProgress: BatchDeviceOperations.Progress? = nil, batchCompletion: BatchDeviceOperations.Completion? = nil) {
-        guard let device = devices.first(where: { $0.id == id }) else { batchCompletion?(.failure(CenterMessageError(message: text("找不到设备", "Device not found")))); return }
-        guard !busy.contains(id) else { batchCompletion?(.failure(CenterMessageError(message: text("设备正忙", "Device is busy")))); return }
-        if device.running { if batchCompletion == nil { openGame(id) }; batchCompletion?(.success(())); return }
+        guard let device = devices.first(where: { $0.id == id }) else { batchCompletion?(.failure(CenterMessageError(message: text("找不到引擎", "Engine not found")))); return }
+        guard !busy.contains(id) else { batchCompletion?(.failure(CenterMessageError(message: text("引擎正忙", "Engine is busy")))); return }
+        if device.running {
+            if let batchCompletion {
+                call("avo.status", ["device": id, "hold_active": true]) { result in
+                    batchCompletion(result.map { _ in () })
+                }
+            }
+            return
+        }
+        startStoppedDevice(id, batchProgress: batchProgress, batchCompletion: batchCompletion)
+    }
+
+    private func startStoppedDevice(_ id: String, restarting: Bool = false,
+                                    batchProgress: BatchDeviceOperations.Progress? = nil,
+                                    batchCompletion: BatchDeviceOperations.Completion? = nil) {
         busy.insert(id)
         lifecycle.beginStart(id)
         let booting = PlayerLaunchState.booting(progress: bootProgressFraction(for: id),
-                                                message: self.text("正在启动设备…", "Starting the device…"))
-        if players[id] != nil {
-            applyLaunchState(booting, to: id)
-        } else {
-            openGame(id, launch: booting)
-        }
+                                                message: self.text("正在启动引擎…", "Starting the engine…"))
+        if players[id] != nil { applyLaunchState(booting, to: id) }
         let params: [String:Any] = ["device": id]
-        call("device.start", params, onProgress: { [weak self] message, job, fraction in
+        call(restarting ? "device.restart" : "device.start", params, onProgress: { [weak self] message, job, fraction in
             guard let self else { return }
             if let job {
                 self.ownJobs.insert(job)
@@ -1952,7 +2385,7 @@ final class CenterModel: ObservableObject {
                 self.cancelStartingDeviceIfPossible(id)
             }
             batchProgress?(message, job, fraction)
-            let text = message.isEmpty ? self.text("正在启动设备…", "Starting the device…")
+            let text = message.isEmpty ? self.text("正在启动引擎…", "Starting the engine…")
                                        : OperationMessages.progress(message, language: self.language)
             if !self.lifecycle.pendingWindowStops.contains(id) {
                 self.applyLaunchState(.booting(progress: self.bootProgressFraction(for: id), message: text), to: id)
@@ -1964,22 +2397,28 @@ final class CenterModel: ObservableObject {
             let stopPending = self.lifecycle.pendingWindowStops.contains(id)
             switch result {
             case .success:
+                if self.refusedStartBudget?.deviceID == id { self.refusedStartBudget = nil }
                 if !stopPending {
                     self.applyLaunchState(.running, to: id)
                     if batchCompletion == nil {
-                        self.showToast(self.text("设备已启动。", "Device started."))
+                        self.showToast(restarting ? self.text("引擎已重启。", "Engine restarted.") : self.text("引擎已启动。", "Engine started."))
                     }
                 }
             case .failure(let error):
+                if stopPending {
+                    self.lifecycle.finishWindowStop(id)
+                    self.finishClosingPlayer(id)
+                }
                 let reason: String
                 if let failure = error as? CenterMessageError, failure.code == "resource_exhausted",
                    let data = failure.data, let refusal = try? self.decode(data, as: BudgetRefusal.self) {
+                    self.refusedStartBudget = (id, refusal)
                     reason = refusal.message(language: self.language)
                 } else {
                     reason = self.readable(error)
                 }
                 if !stopPending { self.applyLaunchState(.stopped(reason: reason), to: id) }
-                if batchCompletion == nil && !(stopPending && error.localizedDescription == "cancelled") { self.showError(reason) }
+                if batchCompletion == nil && (!stopPending || error.localizedDescription != "cancelled") { self.showError(reason) }
             }
             self.refresh(); self.refreshJobs()
             if self.selected == id { self.load(id) }
@@ -1991,8 +2430,8 @@ final class CenterModel: ObservableObject {
         }
     }
     func restart(_ id:String) {
-        guard closePlayerForStop(id) else { return }
-        operation("device.stop", id: id, then: { [weak self] in self?.start(id) })
+        guard !busy.contains(id), closePlayerForStop(id) else { return }
+        startStoppedDevice(id, restarting: true)
     }
     private func reportSyncDisplayIfNeeded(id: String, frameWidth: Int, frameHeight: Int) {
         guard let session = syncHub.session,
@@ -2044,8 +2483,8 @@ final class CenterModel: ObservableObject {
             return
         }
         closePlayers()
-        if hasPlayers {
-            completion(.failure(CenterMessageError(message: text("请先关闭所有设备窗口。", "Close all device windows first."))))
+        if hasPlayers || avoAppWindows.hasWindows {
+            completion(.failure(CenterMessageError(message: text("请先关闭所有引擎窗口。", "Close all engine windows first."))))
             return
         }
         windowRegistry.closeAllTools()
@@ -2065,7 +2504,7 @@ final class CenterModel: ObservableObject {
             case .success(let value):
                 do {
                     let info = try self.decode(value, as: StorageMigrationInfo.self)
-                    self.showToast(self.text("设备数据已迁移到新位置。", "Device data migrated to the new location."))
+                    self.showToast(self.text("引擎数据已迁移到新位置。", "Engine data migrated to the new location."))
                     completion(.success(info))
                 } catch {
                     completion(.failure(error))
@@ -2081,6 +2520,8 @@ final class CenterModel: ObservableObject {
         bridgeSession &+= 1
         reconnectAttempt = 0
         reconnectWorkItem?.cancel(); reconnectWorkItem = nil
+        catalogLoaders.values.forEach { $0.cancel() }; catalogLoaders.removeAll()
+        appRefreshWork.values.forEach { $0.cancel() }; appRefreshWork.removeAll()
         failPendingRequests()
         bridge.stopWriting()
         bridge.terminate()
@@ -2096,15 +2537,22 @@ final class CenterModel: ObservableObject {
     }
 
     func close() {
+        stopping = true
+        androidWidgets.closeAll()
         avoClipboard.setRunning(false)
+        avoAppWindows.closeAll()
         syncPanel.close()
         windowRegistry.closeAllTools()
         panelCoordinator.shutdown()
+        overlayCoordinator.shutdown()
         paletteWindow?.close(); paletteWindow = nil
         taskPanel?.close(); taskPanel = nil
         deviceSheetPanel?.dismissPanel(immediately: true); deviceSheetPanel = nil
         settingsWindow?.close(); settingsWindow = nil
-        stopping = true
+        systemStatusWindow?.close(); systemStatusWindow = nil
+        engineManagementWindow?.close(); engineManagementWindow = nil
+        let flowWindows = flowEditorWindows; flowEditorWindows = []
+        flowWindows.forEach { $0.close() }
         requests.cancelDeadlines()
         stopHeartbeat()
         jobsTimer?.invalidate(); jobsTimer = nil

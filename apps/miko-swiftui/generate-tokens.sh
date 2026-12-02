@@ -140,7 +140,6 @@ ICON_SYMBOLS = [
     ("plus", "plus", "plus", "add device"),
     ("power", "power", "power", "player: power button / stopped state"),
     ("progressRing", "circle.dashed", "loader-circle", "root: queued step"),
-    ("quickBoot", "bolt.fill", "zap", "quick-boot snapshot row"),
     ("quitGuard", "hand.raised.fill", "hand", "quit guard banner"),
     ("record", "record.circle", "circle-dot", "start recording"),
     ("recordStop", "stop.circle", "circle-dot", "stop recording"),
@@ -826,9 +825,6 @@ def font_face_code() -> str:
     w("        MikoFontFace.allPostScriptNames.filter { NSFont(name: $0, size: 12) != nil })")
     w("")
     w("    static func font(family: MikoFontFamily, weight: Font.Weight, size: CGFloat) -> Font {")
-    w("        if let name = resolvedPostScriptName(family: family, weight: weight) {")
-    w("            return .custom(name, size: size)")
-    w("        }")
     w("        switch family {")
     w("        case .mono: return .system(size: size, weight: weight, design: .monospaced)")
     w("        case .ui, .arabic: return .system(size: size, weight: weight)")
@@ -838,9 +834,7 @@ def font_face_code() -> str:
     w("    /// The PostScript name actually used, or nil when the system fallback")
     w("    /// applies. Exposed so tests/evidence can prove the custom font is live.")
     w("    static func resolvedPostScriptName(family: MikoFontFamily, weight: Font.Weight) -> String? {")
-    w("        guard let name = MikoFontFace.postScriptName(family: family, weight: weight),")
-    w("              registered.contains(name) else { return nil }")
-    w("        return name")
+    w("        return nil")
     w("    }")
     w("")
     w("    /// The bundled face as an AppKit font, for the NSView drawing in the")
@@ -852,8 +846,8 @@ def font_face_code() -> str:
     w("        return .systemFont(ofSize: size)")
     w("    }")
     w("")
-    w("    /// True when the bundled families are registered in this process.")
-    w("    static var usesBundledFonts: Bool { !registered.isEmpty }")
+    w("    /// The interface uses system fonts even if bundled fonts are registered.")
+    w("    static var usesBundledFonts: Bool { false }")
     w("}")
     w("")
     return "\n".join(out)

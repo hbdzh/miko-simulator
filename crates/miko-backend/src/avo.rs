@@ -1,12 +1,17 @@
 //! Process and host socket integration with an unmodified avo-vmm.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use miko_adb::{Adb, avo::AdbForwarder, shell_quote};
+use miko_adb::{
+    Adb,
+    avo::{AdbForwarder, PauseGate},
+    shell_quote,
+};
 use miko_core::{AudioTap, Cancel, MikoError, MikoResult};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -20,19 +25,39 @@ use uuid::Uuid;
 use crate::frames::FrameRing;
 use crate::guest::{Guest, GuestClient, GuestEvent};
 
+mod app_window;
+mod camera_16;
 mod gamepad;
 mod guest_hal;
 mod magisk;
+mod network;
+mod phone;
+mod sensors;
 mod shared;
+mod uinput;
+pub use app_window::AppWindow;
+pub use network::{apply_shaping, shaping_interfaces};
 pub use shared::{SHARED_ANDROID_PATH, SharedMount};
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Location {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub altitude: f64,
+    pub accuracy: f64,
+    pub speed: f64,
+    pub bearing: f64,
+}
+
 type Control = BufReader<UnixStream>;
-const RPC_TIMEOUT: Duration = Duration::from_secs(3);
+const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 // A fresh userdata image expands Android's APEX packages before boot completes.
 const START_TIMEOUT: Duration = Duration::from_secs(240);
+// First boot may spend several minutes unpacking Android system modules.
+const ANDROID_BOOT_TIMEOUT: Duration = Duration::from_secs(600);
 const EARLY_SCREENSHOT: Duration = Duration::from_secs(20);
 
-fn root_command(script: &str) -> String {
+pub fn root_command(script: &str) -> String {
     let script = shell_quote(script);
     format!("if command -v magisk >/dev/null; then su -M -c {script}; else su 0 sh -c {script}; fi")
 }
@@ -45,8 +70,14 @@ struct FrameSource {
 #[derive(Default)]
 struct Frames {
     source: Option<FrameSource>,
+    app_windows: BTreeMap<u8, FrameLayout>,
     published: bool,
     audio: Option<AudioTap>,
+    playback: bool,
+    capture: bool,
+    cameras: std::collections::BTreeSet<u8>,
+    disk_full: bool,
+    bluetooth_controller: bool,
 }
 
 pub struct DisplayChange {
@@ -115,10 +146,13 @@ pub struct LaunchSpec {
     pub adb_path: PathBuf,
     pub cache_dir: PathBuf,
     pub root_enabled: bool,
+    pub shell_root: bool,
     pub cpus: u8,
     pub memory_mib: u32,
     pub display: (u32, u32),
     pub density: u32,
+    pub audio_enabled: bool,
+    pub output_muted: bool,
     pub properties: &'static str,
     pub cameras: Option<[Option<CameraFile>; 2]>,
 }
@@ -128,9 +162,38 @@ pub struct LaunchSpec {
 pub enum CameraFile {
     Image(PathBuf),
     Video(PathBuf),
+    Mac(String),
 }
 
 pub use miko_core::{ConnectInfo as ConnectionInfo, FrameLayout};
+
+fn bluetooth_controller(spec: &LaunchSpec) -> Option<PathBuf> {
+    let bundled = spec
+        .runtime_app
+        .join("Contents/Resources/bluetooth/rootcanal");
+    let sdk = spec
+        .adb_path
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_owned);
+    std::iter::once(bundled)
+        .chain(
+            [
+                sdk,
+                std::env::var_os("ANDROID_HOME").map(PathBuf::from),
+                std::env::var_os("ANDROID_SDK_ROOT").map(PathBuf::from),
+                dirs::home_dir().map(|home| home.join("Library/Android/sdk")),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|root| root.join("emulator/netsimd")),
+        )
+        .find(|path| {
+            use std::os::unix::fs::PermissionsExt;
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
 
 fn runtime_paths(bundle: &Path) -> (PathBuf, PathBuf) {
     let contents = bundle.join("Contents");
@@ -179,12 +242,18 @@ pub struct Instance {
     adb: Adb,
     log: PathBuf,
     guest: Option<Guest>,
+    sensors: Option<sensors::SensorReplay>,
     shared: Option<shared::SharedFolder>,
     gamepad: Option<gamepad::Gamepad>,
     camera_feed: Option<Child>,
+    camera_provider: Option<JoinHandle<()>>,
     rotation: u32,
     display: (u32, u32),
+    density: u32,
     ready_at: Instant,
+    app_windows: BTreeMap<u8, app_window::Display>,
+    activity: Arc<PauseGate>,
+    clock_task: Option<JoinHandle<()>>,
 }
 
 impl Instance {
@@ -194,16 +263,129 @@ impl Instance {
         } else {
             Self::boot(&spec, None, cancel).await?
         };
-        let file_cameras = spec
+        let custom_cameras = spec
             .cameras
             .as_ref()
             .is_some_and(|cameras| cameras.iter().any(Option::is_some));
-        guest_hal::prepare(&instance.adb()?, file_cameras).await;
+        let adb = instance.adb()?;
+        let camera_16 = custom_cameras && adb.getprop("ro.vendor.build.fingerprint").await.is_ok_and(|v|
+            v == "generic/aosp_cf_arm64_only_phone/vsoc_arm64_only:16/BP4A.251205.006/15581820:userdebug/test-keys");
+        if camera_16 {
+            if adb.shell("getenforce").await?.trim() != "Permissive" {
+                instance.stop().await;
+                return Err(MikoError::sdk(
+                    "Android 16 custom cameras require the image's permissive SELinux mode",
+                ));
+            }
+            if let Err(error) = camera_16::download(&spec.cache_dir).await {
+                instance.stop().await;
+                return Err(error);
+            }
+            if !camera_16::has_manifest(&adb).await? {
+                let needs_reboot = match camera_16::remount(&adb).await {
+                    Ok(restart) => restart,
+                    Err(error) => {
+                        instance.stop().await;
+                        return Err(error);
+                    }
+                };
+                if needs_reboot {
+                    instance.stop().await;
+                    instance = if spec.root_enabled {
+                        magisk::start(&spec, cancel).await?
+                    } else {
+                        Self::boot(&spec, None, cancel).await?
+                    };
+                    let adb = instance.adb()?;
+                    if camera_16::remount(&adb).await? {
+                        instance.stop().await;
+                        return Err(MikoError::sdk(
+                            "Android 16 camera overlay still requires a reboot",
+                        ));
+                    }
+                }
+                if let Err(error) = camera_16::install_manifest(&instance.adb()?).await {
+                    instance.stop().await;
+                    return Err(error);
+                }
+                instance.stop().await;
+                instance = if spec.root_enabled {
+                    magisk::start(&spec, cancel).await?
+                } else {
+                    Self::boot(&spec, None, cancel).await?
+                };
+            }
+        }
+        if spec.shell_root {
+            let adb = instance.adb()?;
+            let result = async {
+                let mut requested = false;
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    cancel.check()?;
+                    if adb.reconnect_device().await.is_ok() {
+                        if adb.shell("id -u").await.is_ok_and(|uid| uid.trim() == "0") {
+                            break Ok(());
+                        }
+                        if !requested {
+                            match adb.root().await {
+                                Ok(()) => requested = true,
+                                Err(error)
+                                    if error.code == miko_core::ErrorCode::NotFound
+                                        || error.code == miko_core::ErrorCode::Busy
+                                        || error
+                                            .message
+                                            .contains("unable to connect for root: closed") => {}
+                                Err(error) => break Err(error),
+                            }
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(MikoError::root_failed("adb did not restart as root"));
+                    }
+                    sleep(Duration::from_millis(500)).await;
+                }
+            }
+            .await;
+            if let Err(error) = result {
+                instance.stop().await;
+                return Err(error);
+            }
+        }
+        if camera_16 {
+            match camera_16::start(&instance.adb()?, &spec.cache_dir).await {
+                Ok(provider) => instance.camera_provider = Some(provider),
+                Err(error) => {
+                    instance.stop().await;
+                    return Err(error);
+                }
+            }
+        }
+        // Without an HCI controller Cuttlefish retries a crashing Bluetooth stack.
+        let has_controller = instance
+            .frames
+            .as_ref()
+            .is_some_and(|(rx, _)| rx.borrow().bluetooth_controller);
+        if !has_controller
+            && let Err(error) = instance
+                .adb()?
+                .shell(&root_command("cmd bluetooth_manager disable"))
+                .await
+        {
+            tracing::warn!(%error, "turning off Bluetooth without a controller");
+        }
+        guest_hal::prepare(&instance.adb()?, custom_cameras).await;
+        if let Err(error) =
+            crate::guest::configure_audio(&instance.adb()?, spec.audio_enabled).await
+        {
+            instance.stop().await;
+            return Err(error);
+        }
         cancel.check()?;
         if let Some(cameras) = spec.cameras
             && cameras.iter().any(Option::is_some)
         {
-            match instance.start_cameras(cameras).await {
+            match instance.start_cameras(cameras, camera_16).await {
                 Ok(feed) => instance.camera_feed = Some(feed),
                 Err(error) => {
                     instance.stop().await;
@@ -248,7 +430,14 @@ impl Instance {
         cancel.check()?;
         let mut command = Command::new(executable);
         command
+            // A timed-out Metal command buffer can recover. Marking the whole Vulkan
+            // device lost here makes gfxstream abort every guest process with the VM.
+            .env("MVK_CONFIG_RESUME_LOST_DEVICE", "1")
             .env("AVO_GPU_CACHE_DIR", data.join("gpu-cache"))
+            .env(
+                "AVO_VMM_OUTPUT_MUTED",
+                if spec.output_muted { "1" } else { "0" },
+            )
             .arg("cuttlefish")
             .arg(&spec.image_dir)
             .arg("--instance")
@@ -270,14 +459,23 @@ impl Instance {
             .arg(spec.cpus.to_string())
             .arg("--mem")
             .arg(spec.memory_mib.to_string());
+        if let Some(controller) = bluetooth_controller(spec) {
+            command.arg("--bluetooth").arg(controller);
+        }
+        if spec.output_muted {
+            command.arg("--output-mute-capable");
+        }
         if let Some(init_boot) = init_boot {
             command.arg("--init-boot").arg(init_boot);
         }
-        if !spec.properties.is_empty() {
-            let properties = runtime.path().join("device.properties");
-            std::fs::write(&properties, spec.properties).map_err(boot_io)?;
-            command.arg("--properties").arg(properties);
-        }
+        // The player attaches after boot. Avoid rendering an invisible boot animation.
+        let properties = runtime.path().join("device.properties");
+        std::fs::write(
+            &properties,
+            format!("debug.sf.nobootanimation=1\n{}", spec.properties),
+        )
+        .map_err(boot_io)?;
+        command.arg("--properties").arg(properties);
         if let Some([back, front]) = &spec.cameras {
             let cameras = match (back.is_some(), front.is_some()) {
                 (true, true) => "back,front",
@@ -294,6 +492,7 @@ impl Instance {
             .kill_on_drop(true)
             .spawn()
             .map_err(boot_io)?;
+        let activity = Arc::new(PauseGate::new(runtime.path().join("control.sock")));
         let mut instance = Self {
             boot_id: Uuid::new_v4(),
             child,
@@ -304,12 +503,18 @@ impl Instance {
             adb,
             log,
             guest: None,
+            sensors: None,
             shared: None,
             gamepad: None,
             camera_feed: None,
+            camera_provider: None,
             rotation: 0,
             display: spec.display,
+            density: spec.density,
             ready_at: Instant::now(),
+            app_windows: BTreeMap::new(),
+            activity,
+            clock_task: None,
         };
         if let Err(error) = instance.wait_until_ready(cancel).await {
             instance.stop().await;
@@ -318,12 +523,16 @@ impl Instance {
         Ok(instance)
     }
 
-    async fn start_cameras(&self, cameras: [Option<CameraFile>; 2]) -> MikoResult<Child> {
+    async fn start_cameras(
+        &self,
+        cameras: [Option<CameraFile>; 2],
+        camera_16: bool,
+    ) -> MikoResult<Child> {
         let adb = self.adb()?;
         let (status, _) = adb
             .shell_status("test -f /apex/com.google.emulated.camera.provider.hal/lib64/camera.device-external-impl.so")
             .await?;
-        if status != 0 {
+        if status != 0 && !camera_16 {
             return Err(MikoError::sdk(
                 "this Cuttlefish image does not have the external V4L2 camera HAL",
             ));
@@ -347,7 +556,7 @@ impl Instance {
                 Some(exe.parent()?.parent()?.join("MacOS/Miko"))
             })
             .filter(|path| path.is_file())
-            .ok_or_else(|| MikoError::sdk("camera files require the Miko macOS app"))?;
+            .ok_or_else(|| MikoError::sdk("custom cameras require the Miko macOS app"))?;
         let mut command = Command::new(binary);
         command
             .arg("--avo-camera-feed")
@@ -359,6 +568,9 @@ impl Instance {
                 }
                 Some(CameraFile::Video(path)) => {
                     command.arg("video").arg(path);
+                }
+                Some(CameraFile::Mac(id)) => {
+                    command.arg("mac").arg(id);
                 }
                 None => {
                     command.args(["none", ""]);
@@ -397,29 +609,87 @@ impl Instance {
             .adb
             .run(&["pubkey", &key_path.to_string_lossy()])
             .await?;
-        let forwarder = AdbForwarder::start(vsock, &key.stdout)
+        let forwarder = AdbForwarder::start(vsock, &key.stdout, self.activity.clone())
             .await
             .map_err(|error| MikoError::sdk(format!("cannot start Avo ADB relay: {error}")))?;
         let serial = forwarder.address().to_string();
         self.forwarder = Some(forwarder);
         let guest = self.adb.device(&serial);
+        let deadline = Instant::now() + ANDROID_BOOT_TIMEOUT;
+        let mut check_data_space = Instant::now() + Duration::from_secs(30);
         loop {
             self.check_boot(deadline, cancel)?;
-            if guest
-                .getprop("sys.boot_completed")
-                .await
+            let boot_completed = guest.getprop("sys.boot_completed").await;
+            if boot_completed
+                .as_deref()
                 .is_ok_and(|value| value.trim() == "1")
             {
+                let mut resumed = self.activity.subscribe_resume();
+                let adb = guest.clone();
+                self.clock_task = Some(tokio::spawn(async move {
+                    while resumed.changed().await.is_ok() {
+                        let pause = *resumed.borrow_and_update();
+                        if pause < Duration::from_secs(1) {
+                            continue;
+                        }
+                        let Ok(auto) = adb.shell("settings get global auto_time").await else {
+                            continue;
+                        };
+                        let target = if auto.trim() != "0" {
+                            let Ok(time) =
+                                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                            else {
+                                continue;
+                            };
+                            time.as_millis().min(i64::MAX as u128) as i64
+                        } else {
+                            let Ok(now) = adb.shell("date +%s%3N").await else {
+                                continue;
+                            };
+                            let Ok(now) = now.trim().parse::<i64>() else {
+                                continue;
+                            };
+                            now.saturating_add(pause.as_millis().min(i64::MAX as u128) as i64)
+                        };
+                        if let Err(error) = adb
+                            .shell(&root_command(&format!("cmd alarm set-time {target}")))
+                            .await
+                        {
+                            tracing::warn!(%error, "could not correct Android clock after idle pause");
+                        }
+                    }
+                }));
                 return Ok(());
             }
-            let _ = self.adb.connect(&serial).await;
-            sleep(Duration::from_millis(350)).await;
+            if Instant::now() >= check_data_space {
+                check_data_space = Instant::now() + Duration::from_secs(30);
+                if guest.shell("df -Pk /data").await.is_ok_and(|out| {
+                    out.lines()
+                        .skip(1)
+                        .any(|row| row.split_whitespace().nth(3) == Some("0"))
+                }) {
+                    return Err(MikoError::boot_timeout(
+                        "Android could not start because its data partition is full",
+                    ));
+                }
+            }
+            if boot_completed.is_err() {
+                let _ = self.adb.connect(&serial).await;
+            }
+            sleep(Duration::from_millis(150)).await;
         }
     }
 
     fn check_boot(&mut self, deadline: Instant, cancel: &Cancel) -> MikoResult<()> {
         cancel.check()?;
         if let Some(status) = self.child.try_wait().map_err(boot_io)? {
+            if std::fs::read_to_string(&self.log)
+                .is_ok_and(|log| log.contains("unknown argument --output-mute-capable"))
+            {
+                return Err(MikoError::sdk(
+                    "the Avo runtime does not support device output mute; update the runtime",
+                ));
+            }
             return Err(MikoError::unexpected(format!(
                 "avo-vmm exited with {status}; log: {}",
                 self.log.display()
@@ -502,6 +772,135 @@ impl Instance {
         Ok(self.adb.device(self.info()?.adb_serial))
     }
 
+    pub async fn shake(&mut self) -> MikoResult<()> {
+        if self.sensors.is_none() {
+            match self.send("shake".into()).await {
+                Ok(()) => return Ok(()),
+                Err(error) if error.message.contains("Android's sensors are not up yet") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let temporary = self.sensors.is_none();
+        let current = self.sensor("get", "acceleration", None).await?;
+        let original: Vec<f32> = serde_json::from_value(current["values"].clone())
+            .map_err(|e| MikoError::sdk(format!("invalid accelerometer reading: {e}")))?;
+        let mut result = Ok(());
+        for step in 0..10 {
+            let mut sample = original.clone();
+            sample[0] += if step % 2 == 0 { 15.0 } else { -15.0 };
+            if let Err(error) = self.sensor("set", "acceleration", Some(&sample)).await {
+                result = Err(error);
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        let restore = self.sensor("set", "acceleration", Some(&original)).await;
+        if temporary {
+            let _ = self.sensor("reset", "", None).await;
+        }
+        result.and(restore.map(|_| ()))
+    }
+
+    pub async fn sensor(
+        &mut self,
+        op: &str,
+        sensor: &str,
+        values: Option<&[f32]>,
+    ) -> MikoResult<serde_json::Value> {
+        if op == "reset" {
+            if let Some(replay) = self.sensors.take() {
+                replay.stop().await;
+            }
+            return Ok(serde_json::json!({}));
+        }
+        if op == "get" && self.sensors.is_none() {
+            return sensors::read(&self.adb()?, self.runtime.path(), sensor).await;
+        }
+        let started = self.sensors.is_none();
+        if started {
+            self.sensors =
+                Some(sensors::SensorReplay::start(&self.adb()?, self.runtime.path()).await?);
+        }
+        let replay = self
+            .sensors
+            .as_mut()
+            .ok_or_else(|| MikoError::sdk("sensor replay unavailable"))?;
+        let result = replay
+            .request(&serde_json::json!({"op": op, "sensor": sensor, "values": values}))
+            .await;
+        if result.is_err() && started {
+            if let Some(replay) = self.sensors.take() {
+                replay.stop().await;
+            }
+        }
+        result
+    }
+
+    pub async fn prepare_audio_input(&self) -> MikoResult<Adb> {
+        let adb = self.adb()?;
+        sensors::install_audio(&adb, self.runtime.path()).await?;
+        Ok(adb)
+    }
+
+    pub async fn set_microphone(&mut self, enabled: bool) -> MikoResult<()> {
+        self.send(
+            if enabled {
+                "microphone on"
+            } else {
+                "microphone off"
+            }
+            .into(),
+        )
+        .await
+    }
+
+    pub async fn enable_virtual_fingerprint(&self) -> MikoResult<bool> {
+        let adb = self.adb()?;
+        let supported = adb
+            .shell("[ \"$(getprop ro.debuggable)\" = 1 ] && if [ -d /apex/com.android.hardware.biometrics.fingerprint.virtual ] || [ -x /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.example ]; then echo yes; fi")
+            .await?;
+        if supported.trim() != "yes" {
+            return Err(MikoError::sdk(
+                "this image does not provide the AOSP virtual fingerprint sensor",
+            ));
+        }
+        let ready = adb
+            .shell("settings get secure biometric_fingerprint_virtual_enabled")
+            .await?
+            .trim()
+            == "1";
+        if !ready {
+            adb.shell(&root_command(
+                "settings put secure biometric_fingerprint_virtual_enabled 1",
+            ))
+            .await?;
+        }
+        Ok(!ready)
+    }
+
+    pub async fn touch_fingerprint(&self, finger: u32, enroll: bool) -> MikoResult<()> {
+        let adb = self.adb()?;
+        if adb
+            .shell("settings get secure biometric_fingerprint_virtual_enabled")
+            .await?
+            .trim()
+            != "1"
+        {
+            return Err(MikoError::usage(
+                "enable the virtual fingerprint sensor first",
+            ));
+        }
+        let mut command = String::new();
+        if enroll {
+            command = format!(
+                "setprop vendor.fingerprint.virtual.next_enrollment {finger}:100,100,100:true && "
+            );
+        }
+        command.push_str(&format!("setprop vendor.fingerprint.virtual.enrollment_hit {finger} && cmd fingerprint fingerdown"));
+        adb.shell(&root_command(&command)).await?;
+        Ok(())
+    }
+
     pub fn shared_mount(&self) -> Option<SharedMount> {
         self.shared.as_ref().map(shared::SharedFolder::status)
     }
@@ -510,6 +909,30 @@ impl Instance {
         self.frames
             .as_ref()
             .and_then(|(state, _)| state.borrow().audio.clone())
+    }
+
+    /// True while the VMM reports that disk writes are waiting for space.
+    pub fn disk_full(&self) -> bool {
+        self.frames
+            .as_ref()
+            .is_some_and(|(state, _)| state.borrow().disk_full)
+    }
+
+    pub fn on_disk_full(&self, notify: impl Fn(bool) + Send + 'static) {
+        let Some((state, _)) = self.frames.as_ref() else {
+            return;
+        };
+        let mut state = state.clone();
+        let mut previous = state.borrow().disk_full;
+        tokio::spawn(async move {
+            while state.changed().await.is_ok() {
+                let current = state.borrow_and_update().disk_full;
+                if current != previous {
+                    previous = current;
+                    notify(current);
+                }
+            }
+        });
     }
 
     pub fn rotation(&self) -> u32 {
@@ -537,6 +960,26 @@ impl Instance {
             }
             sleep(Duration::from_millis(100)).await;
         }
+        // Some launchers request a fixed orientation. Apply the user's manual
+        // rotation to the main display only when Android ignored it above.
+        let previous = adb.shell("wm fixed-to-user-rotation").await?;
+        let previous = previous.trim();
+        adb.shell("wm fixed-to-user-rotation enabled").await?;
+        for _ in 0..8 {
+            self.rotation = self.read_rotation().await?;
+            if self.rotation == target {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        if matches!(
+            previous,
+            "default" | "enabled" | "disabled" | "enabled_if_no_auto_rotation"
+        ) {
+            let _ = adb
+                .shell(&format!("wm fixed-to-user-rotation {previous}"))
+                .await;
+        }
         Err(MikoError::busy(
             "Android did not apply the requested rotation",
         ))
@@ -545,12 +988,14 @@ impl Instance {
     pub fn start_guest(
         &mut self,
         sync_mac_environment: bool,
+        host_web_links: bool,
         notify: impl Fn(GuestEvent) + Send + Sync + 'static,
     ) -> MikoResult<()> {
         self.guest = Some(Guest::start(
             self.adb()?,
             self.runtime.path().to_path_buf(),
             sync_mac_environment,
+            host_web_links,
             notify,
         ));
         Ok(())
@@ -563,8 +1008,92 @@ impl Instance {
             .ok_or_else(|| MikoError::sdk("Avo guest helper is not connected"))
     }
 
+    pub async fn set_output_muted(&mut self, muted: bool) -> MikoResult<()> {
+        let command = if muted {
+            "output-mute on"
+        } else {
+            "output-mute off"
+        };
+        self.send(command.into()).await.map_err(|error| {
+            if error.message.contains("unknown command: output-mute") {
+                MikoError::sdk(
+                    "the Avo runtime does not support device output mute; update the runtime",
+                )
+            } else {
+                error
+            }
+        })
+    }
+
+    pub async fn wake(&self) -> MikoResult<()> {
+        self.activity.wake().await.map_err(boot_io)
+    }
+
+    pub async fn paused(&self) -> bool {
+        self.activity.paused().await
+    }
+
+    pub fn subscribe_resume(&self) -> watch::Receiver<Duration> {
+        self.activity.subscribe_resume()
+    }
+
+    pub async fn defer_pause(&self) {
+        self.activity.defer_pause().await;
+    }
+
+    /// Host CPU percentage and resident memory (MiB) of this device's VMM.
+    pub async fn resource_usage(&self) -> Option<(u64, u64)> {
+        let pid = self.child.id()?;
+        let output = Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "%cpu=,rss="])
+            .output()
+            .await
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut fields = text.split_whitespace();
+        let cpu = fields.next()?.parse::<f64>().ok()?;
+        let rss_kib = fields.next()?.parse::<u64>().ok()?;
+        Some((cpu.round() as u64, rss_kib.div_ceil(1024)))
+    }
+
+    pub async fn pause_if_idle(&self, idle: Duration) -> MikoResult<bool> {
+        if !self.app_windows.is_empty()
+            || self.frames.as_ref().is_none_or(|(frames, _)| {
+                let frames = frames.borrow();
+                frames.disk_full || frames.playback || frames.capture || !frames.cameras.is_empty()
+            })
+        {
+            self.activity.defer_pause().await;
+            return Ok(false);
+        }
+        let Some(pid) = self.child.id() else {
+            return Ok(false);
+        };
+        let output = Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "%cpu="])
+            .output()
+            .await
+            .map_err(boot_io)?;
+        let cpu = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<f64>()
+            .ok();
+        if !output.status.success() || cpu.is_none_or(|cpu| cpu >= 30.0) {
+            self.activity.defer_pause().await;
+            return Ok(false);
+        }
+        self.activity.pause_if_idle(idle).await.map_err(boot_io)
+    }
+
     pub async fn touch(&mut self, points: &[(u32, u16, u16)]) -> MikoResult<()> {
-        let mut command = String::from("touch 0");
+        self.touch_scanout(0, points).await
+    }
+
+    async fn touch_scanout(&mut self, scanout: u8, points: &[(u32, u16, u16)]) -> MikoResult<()> {
+        let mut command = format!("touch {scanout}");
         for (id, x, y) in points {
             let _ = write!(command, " {id}:{x}:{y}");
         }
@@ -575,10 +1104,34 @@ impl Instance {
         self.send(format!("key {code} {}", u8::from(down))).await
     }
 
-    pub async fn set_location(&mut self, location: Option<(f64, f64)>) -> MikoResult<()> {
+    pub async fn set_location(&mut self, location: Option<Location>) -> MikoResult<()> {
         self.send(match location {
-            Some((latitude, longitude)) => format!("location {latitude} {longitude}"),
+            Some(fix) => format!(
+                "location {} {} {} {} {} {}",
+                fix.latitude, fix.longitude, fix.altitude, fix.accuracy, fix.speed, fix.bearing
+            ),
             None => "location off".into(),
+        })
+        .await
+    }
+
+    pub async fn set_network_speed(
+        &mut self,
+        (down, up, latency): (u32, u32, u32),
+    ) -> MikoResult<()> {
+        self.send(if (down, up, latency) == (0, 0, 0) {
+            "network off".into()
+        } else {
+            format!("network {down} {up} {latency}")
+        })
+        .await
+    }
+
+    pub async fn set_cellular(&mut self, enabled: bool, signal: u8) -> MikoResult<()> {
+        self.send(if enabled {
+            format!("cellular lte {signal}")
+        } else {
+            "cellular off".into()
         })
         .await
     }
@@ -609,7 +1162,7 @@ impl Instance {
                 Ok(())
             };
         };
-        if !pad.prepare(&adb, active).await? {
+        if !pad.prepare(&adb, active).await? || pad.report(buttons, axes).await? {
             return Ok(());
         }
         let mut command = format!("gamepad {buttons}");
@@ -617,6 +1170,12 @@ impl Instance {
             let _ = write!(command, " {axis}");
         }
         self.send(command).await
+    }
+
+    pub fn set_gamepad_feedback(&mut self, feedback: impl Fn(bool) + Send + Sync + 'static) {
+        if let Some(pad) = &mut self.gamepad {
+            pad.feedback = Some(Arc::new(feedback));
+        }
     }
 
     pub fn gamepad_idle(&self) -> bool {
@@ -632,6 +1191,7 @@ impl Instance {
     }
 
     async fn send(&mut self, mut command: String) -> MikoResult<()> {
+        self.activity.wake().await.map_err(boot_io)?;
         command.push('\n');
         // An interrupted command may leave an unread reply, so reuse the
         // connection only after the full request has completed.
@@ -649,9 +1209,24 @@ impl Instance {
     }
 
     pub async fn stop(mut self) {
+        let _ = self.activity.wake().await;
+        if let Some(replay) = self.sensors.take() {
+            replay.stop().await;
+        }
+        if let Some(task) = self.clock_task.take() {
+            task.abort();
+        }
         drop(self.guest.take());
         drop(self.shared.take());
         drop(self.camera_feed.take());
+        if let Some(provider) = self.camera_provider.take() {
+            provider.abort();
+        }
+        // Flush guest changes before terminating the VMM on stop or restart.
+        if let Some(forwarder) = &self.forwarder {
+            let adb = self.adb.device(forwarder.address().to_string());
+            let _ = timeout(Duration::from_secs(5), adb.shell("sync")).await;
+        }
         if let Some((_, task)) = self.frames.take() {
             task.abort();
         }
@@ -717,31 +1292,47 @@ async fn subscribe(mut control: Control) -> MikoResult<(watch::Receiver<Frames>,
         {
             let mut words = line.split_whitespace();
             match (words.next(), words.next()) {
-                (Some("frames"), Some("0")) => {
-                    if let (Some(Ok(generation)), Some(name)) = (
+                (Some("frames"), Some(index)) => {
+                    if let (Ok(index), Some(Ok(generation)), Some(name)) = (
+                        index.parse::<u8>(),
                         words.next().map(str::parse),
                         words.nth(4).and_then(|value| value.strip_prefix("shm:")),
                     ) {
-                        let ring = FrameRing::open(name, generation)
-                            .map(Arc::new)
-                            .map_err(|error| format!("mapping Avo scanout 0: {error}"));
-                        sender.send_modify(|frames| {
-                            frames.source = Some(FrameSource {
-                                layout: FrameLayout {
-                                    generation,
-                                    shm_name: name.into(),
-                                },
-                                ring,
-                            })
-                        });
+                        let layout = FrameLayout {
+                            generation,
+                            shm_name: name.into(),
+                        };
+                        if index == 0 {
+                            let ring = FrameRing::open(name, generation)
+                                .map(Arc::new)
+                                .map_err(|error| format!("mapping Avo scanout 0: {error}"));
+                            sender.send_modify(|frames| {
+                                frames.source = Some(FrameSource { layout, ring })
+                            });
+                        } else {
+                            sender.send_modify(|frames| {
+                                frames.app_windows.insert(index, layout);
+                            });
+                        }
                     }
                 }
                 (Some("frame"), Some("0")) if !published => {
                     published = true;
                     sender.send_modify(|frames| frames.published = true);
                 }
-                (Some("frames-off"), Some("0")) => {
-                    sender.send_modify(|frames| frames.source = None);
+                (Some("frames-off"), Some(index)) => {
+                    if let Ok(index) = index.parse::<u8>() {
+                        sender.send_modify(|frames| {
+                            if index == 0 {
+                                frames.source = None;
+                            } else {
+                                frames.app_windows.remove(&index);
+                            }
+                        });
+                    }
+                }
+                (Some("bluetooth"), Some("hci")) => {
+                    sender.send_modify(|frames| frames.bluetooth_controller = true)
                 }
                 (Some("audio"), Some("playback")) => {
                     if let (Some(Ok(epoch)), Some(name)) = (
@@ -753,6 +1344,30 @@ async fn subscribe(mut control: Control) -> MikoResult<(watch::Receiver<Frames>,
                                 epoch,
                                 shm_name: name.into(),
                             });
+                        });
+                    }
+                }
+                (Some("sound"), Some(kind)) => {
+                    let active = words.next() == Some("on");
+                    sender.send_modify(|frames| match kind {
+                        "playback" => frames.playback = active,
+                        "capture" => frames.capture = active,
+                        _ => {}
+                    });
+                }
+                (Some("disk"), Some("full")) => match words.next() {
+                    Some("on") => sender.send_modify(|frames| frames.disk_full = true),
+                    Some("off") => sender.send_modify(|frames| frames.disk_full = false),
+                    _ => {}
+                },
+                (Some("camera"), Some(index)) => {
+                    if let (Ok(index), Some(state)) = (index.parse::<u8>(), words.next()) {
+                        sender.send_modify(|frames| {
+                            if state == "on" {
+                                frames.cameras.insert(index);
+                            } else if state == "off" {
+                                frames.cameras.remove(&index);
+                            }
                         });
                     }
                 }

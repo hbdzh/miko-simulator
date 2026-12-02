@@ -1,4 +1,5 @@
 Sources/AppListLoader.swift
+Center/AppLibraryView.swift
 Sources/AvoCameraFeed.swift
 Sources/AvoPlayerView.swift
 Sources/AvoRecordingAudio.swift
@@ -8,7 +9,6 @@ Sources/DeviceBudget.swift
 Sources/DeviceCameraDraft.swift
 Sources/DeviceCreation.swift
 Sources/DeviceOverviewPrimaryAction.swift
-Sources/DevicePolicies.swift
 Sources/DevicePresentation.swift
 Sources/DeviceSettingsSave.swift
 Sources/DeviceToolOperations.swift
@@ -34,13 +34,17 @@ Sources/PlayerSession.swift
 Sources/PlayerTransport.swift
 Sources/PlayerWindowView.swift
 Sources/RoutePlaybackState.swift
-Sources/SDKInstallPlan.swift
+Sources/ScreenTranslation.swift
 Sources/SyncHub.swift
+Sources/WindowPresentation.swift
 Sources/WindowQuality.swift
 Center/AdvancedTools.swift
+Center/AndroidWidgets.swift
 Center/AllDevicesView.swift
 Center/AuxiliaryWindows.swift
+Center/AvoAppWindows.swift
 Center/AvoCenterAdapter.swift
+Center/AvoMacBridge.swift
 Center/AvoPlayerSession.swift
 Center/AvoSyncAdapter.swift
 Center/BatchDeviceOperations.swift
@@ -60,7 +64,6 @@ Center/DesignKit.swift
 Center/DesignTokens.swift
 Center/DeviceAppSearch.swift
 Center/DeviceComponents.swift
-Center/DeviceGroups.swift
 Center/DeviceLibraryView.swift
 Center/DeviceModel.swift
 Center/DeviceModels.swift
@@ -68,8 +71,8 @@ Center/DeviceRootControls.swift
 Center/DeviceToolPopUp.swift
 Center/DeviceToolsPanel.swift
 Center/DeviceViews.swift
+Center/DiagnosticsExport.swift
 Center/DirectActionLayout.swift
-Center/DockWindowActivation.swift
 Center/EditDeviceView.swift
 Center/FlowEditorView.swift
 Center/FolderSyncView.swift
@@ -89,8 +92,9 @@ Center/RootSteps.swift
 Center/SettingsView.swift
 Center/Shortcuts.swift
 Center/SingleInstance.swift
-Center/SnapshotData.swift
+Center/DeviceFormatting.swift
 Center/SyncPanel.swift
+Center/SystemStatusView.swift
 Center/TaskCenter.swift
 Center/Toasts.swift
 Center/WindowChrome.swift

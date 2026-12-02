@@ -8,6 +8,7 @@
 import AppKit
 import Combine
 import Foundation
+import SwiftUI
 
 /// What the menus need from the app delegate (window ownership stays there).
 protocol CenterWindowPresenting: AnyObject {
@@ -15,17 +16,136 @@ protocol CenterWindowPresenting: AnyObject {
     func showCenterWindow()
 }
 
-extension CenterModel {
-    /// "Open device": focus the existing window for this device (deminiaturise
-    /// a minimized one) instead of opening a second window for the same device.
-    func focusOrOpenDeviceWindow(_ id: String) {
-        if let window = players[id]?.window {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
+private struct CenterStatusPanel: View {
+    @ObservedObject var model: CenterModel
+    @ObservedObject var appWindows: AvoAppWindows
+    @ObservedObject var syncHub: SyncHub
+    let openCenter: () -> Void
+    let openDevices: () -> Void
+    let openApp: (AndroidApp, String) -> Void
+    let wake: (String) -> Void
+    let stop: (String) -> Void
+    let synchronizer: () -> Void
+    let settings: () -> Void
+    let quit: () -> Void
+
+    private func t(_ zh: String, _ en: String) -> String { model.text(zh, en) }
+    private var recent: [(app: AndroidApp, device: Device)] {
+        model.recentPackages.prefix(5).compactMap { package in
+            let available = model.devices.filter { device in
+                model.lastInstalledApps[device.id]?.contains(where: { $0.package == package }) == true
+            }
+            guard let device = available.first(where: { $0.id == model.appPreferredDevices[package] }) ?? available.first,
+                  let app = model.lastInstalledApps[device.id]?.first(where: { $0.package == package }) else { return nil }
+            return (app, device)
         }
-        openGame(id)
+    }
+    private var runningApps: [(app: AndroidApp, device: Device)] {
+        Array(model.devices.flatMap { device in
+            (model.lastInstalledApps[device.id] ?? []).compactMap { app in
+                appWindows.hasWindow(device: device.id, package: app.package) ? (app, device) : nil
+            }
+        }.prefix(5))
+    }
+    private var devices: [Device] {
+        Array(model.devices.sorted {
+            if $0.running != $1.running { return $0.running }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }.prefix(4))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("miko").font(.headline)
+                    Text(model.connection.isOnline
+                         ? model.runningEngineSummary
+                         : t("后台未连接", "Disconnected"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: settings) { Image(systemName: "gearshape") }
+                    .buttonStyle(.borderless).help(t("设置", "Settings"))
+            }
+            if !runningApps.isEmpty {
+                Divider()
+                Text(t("正在运行", "Running Apps")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(Array(runningApps.enumerated()), id: \.offset) { _, item in
+                    Button { openApp(item.app, item.device.id) } label: {
+                        HStack(spacing: 8) {
+                            WbAppIcon(symbol: WbIcon.appEmpty, imagePath: item.app.icon, size: 24)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.app.name).lineLimit(1)
+                                Text(model.appInstanceLabel(item.device)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            Text(t("显示", "Show")).font(.caption).foregroundStyle(.secondary)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+            Divider()
+            Text(t("最近使用", "Recent Apps")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            if recent.isEmpty {
+                Text(t("打开应用后会显示在这里", "Apps you open will appear here"))
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                ForEach(recent, id: \.app.package) { item in
+                    Button { openApp(item.app, item.device.id) } label: {
+                        HStack(spacing: 8) {
+                            WbAppIcon(symbol: WbIcon.appEmpty, imagePath: item.app.icon, size: 24)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.app.name).lineLimit(1)
+                                Text(model.appInstanceLabel(item.device)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            Text(t("打开", "Open")).font(.caption).foregroundStyle(.secondary)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).disabled(model.busy.contains(item.device.id))
+                }
+            }
+            Divider()
+            Text(t("引擎与同步", "Engines & Sync")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            if devices.isEmpty {
+                Text(t("暂无引擎", "No engines")).foregroundStyle(.secondary)
+            } else {
+                ForEach(devices) { device in
+                    HStack(spacing: 8) {
+                        Circle().fill(device.running ? (device.paused == true ? Color.orange : Color.green) : Color.secondary.opacity(0.5)).frame(width: 7, height: 7)
+                        Text(model.engineDisplayName(device)).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(model.isStartingDevice(device.id) ? t("启动中", "Starting") : device.statusText(language: model.language))
+                            .font(.caption).foregroundStyle(.secondary)
+                        if model.isStartingDevice(device.id) {
+                            Button(t("取消", "Cancel")) { stop(device.id) }.disabled(!model.canCancelStart(device.id))
+                        } else if device.running {
+                            if device.paused == true { Button(t("唤醒", "Wake")) { wake(device.id) } }
+                            Button(t("停止", "Stop")) { stop(device.id) }.disabled(model.busy.contains(device.id))
+                        }
+                    }
+                }
+                if model.devices.count > devices.count {
+                    Button(t("查看全部引擎…", "View All Engines…"), action: openDevices).buttonStyle(.link)
+                }
+            }
+            Button(action: synchronizer) {
+                HStack {
+                    Label(t("同步器", "Synchronizer"), systemImage: "rectangle.on.rectangle")
+                    Spacer()
+                    Text(syncHub.session == nil ? t("未开启", "Off") : t("同步中", "Syncing"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+                .buttonStyle(.borderless)
+            Divider()
+            HStack {
+                Button(t("打开应用中心", "Open App Center"), action: openCenter)
+                Spacer()
+                Button(t("退出 miko", "Quit miko"), action: quit)
+            }
+        }
+        .padding(14).frame(width: 320)
     }
 }
 
@@ -39,6 +159,9 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     private weak var viewMenu: NSMenu?
     private weak var windowMenu: NSMenu?
     private weak var appearanceMenu: NSMenu?
+    private var statusItem: NSStatusItem?
+    private let statusPopover = NSPopover()
+    private var loadingStatusApps = Set<String>()
 
     private enum DeviceCommand: Int {
         case open = 100
@@ -73,6 +196,67 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     }
 
     // MARK: - Menu bar
+
+    func installStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let image = NSImage(systemSymbolName: "iphone", accessibilityDescription: t("miko 模拟器", "miko simulator"))
+        image?.isTemplate = true
+        item.button?.image = image
+        item.button?.toolTip = t("miko 模拟器", "miko simulator")
+        item.button?.target = self
+        item.button?.action = #selector(statusItemClicked(_:))
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        statusPopover.behavior = .transient
+        if let model {
+            let controller = NSHostingController(rootView: CenterStatusPanel(model: model, appWindows: model.avoAppWindows, syncHub: model.syncHub,
+                openCenter: { [weak self] in self?.statusPopover.performClose(nil); self?.model?.appLibrarySection = .home; self?.model?.appCenterRequest += 1; self?.showCenter() },
+                openDevices: { [weak self] in self?.statusPopover.performClose(nil); self?.model?.showAllDevices() },
+                openApp: { [weak self] app, id in self?.statusPopover.performClose(nil); self?.model?.openSeparateAppWindow(app, device: id) },
+                wake: { [weak self] id in
+                    self?.model?.call("avo.status", ["device": id, "hold_active": true]) { [weak self] result in
+                        if case .failure(let error) = result { self?.model?.showError(error) }
+                        self?.model?.refresh()
+                    }
+                },
+                stop: { [weak self] id in self?.statusPopover.performClose(nil); self?.model?.stop(id) },
+                synchronizer: { [weak self] in self?.statusPopover.performClose(nil); self?.model?.openSyncPanel() },
+                settings: { [weak self] in self?.statusPopover.performClose(nil); self?.model?.present(.settings) },
+                quit: { [weak self] in self?.statusPopover.performClose(nil); NSApp.terminate(nil) }))
+            controller.sizingOptions = .preferredContentSize
+            statusPopover.contentViewController = controller
+        }
+        statusItem = item
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        if statusPopover.isShown { statusPopover.performClose(nil); return }
+        model?.refresh()
+        for device in model?.devices.filter({ $0.running && $0.paused != true }) ?? [] { loadStatusApps(device: device.id) }
+        statusPopover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+    }
+
+    func removeStatusItem() {
+        statusPopover.performClose(nil)
+        if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+        statusItem = nil
+    }
+
+    private func loadStatusApps(device id: String) {
+        guard let model, loadingStatusApps.insert(id).inserted else { return }
+        model.call("app.list", ["device": id]) { [weak self, weak model] result in
+            guard let self, let model else { return }
+            self.loadingStatusApps.remove(id)
+            guard model.devices.contains(where: { $0.id == id && $0.running }) else { return }
+            let apps = result.flatMap { value in Result { try model.decode(value, as: AppList.self).apps } }
+            switch apps {
+            case .success(let entries):
+                model.rememberApps(entries, device: id)
+            case .failure:
+                break
+            }
+
+        }
+    }
 
     /// Installs the complete main menu (also called again on language change).
     func install() {
@@ -159,11 +343,13 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         menu.addItem(menuItem(t("拷贝", "Copy"), #selector(NSText.copy(_:)), "c", target: nil))
         menu.addItem(menuItem(t("粘贴", "Paste"), #selector(NSText.paste(_:)), "v", target: nil))
         menu.addItem(menuItem(t("全选", "Select All"), #selector(NSText.selectAll(_:)), "a", target: nil))
+        menu.addItem(.separator())
+        menu.addItem(menuItem(t("选择多个引擎", "Select Multiple Engines"), #selector(selectMultipleEngines)))
         return menu
     }
 
     private func buildDeviceMenu() -> NSMenu {
-        let menu = NSMenu(title: t("设备", "Device"))
+        let menu = NSMenu(title: t("引擎", "Engine"))
         menu.delegate = self
         rebuildDeviceMenu(menu)
         return menu
@@ -173,22 +359,23 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     /// window's device and the live device list.
     private func rebuildDeviceMenu(_ menu: NSMenu) {
         menu.removeAllItems()
+        guard let model else { return }
         if let device = targetDevice() {
-            let header = NSMenuItem(title: t("当前设备：\(device.name)", "Current device: \(device.name)"), action: nil, keyEquivalent: "")
+            let header = NSMenuItem(title: t("当前引擎：\(model.engineDisplayName(device))", "Current engine: \(model.engineDisplayName(device))"), action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
             addDeviceCommands(to: menu, id: device.id)
             menu.addItem(.separator())
         }
-        for device in model?.devices ?? [] {
-            let entry = NSMenuItem(title: device.name, action: nil, keyEquivalent: "")
-            let submenu = NSMenu(title: device.name)
+        for device in model.devices {
+            let entry = NSMenuItem(title: model.engineDisplayName(device), action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: model.engineDisplayName(device))
             addDeviceCommands(to: submenu, id: device.id)
             entry.submenu = submenu
             menu.addItem(entry)
         }
-        if !(model?.devices.isEmpty ?? true) { menu.addItem(.separator()) }
-        menu.addItem(menuItem(t("新建设备…", "New Device…"), #selector(newDeviceAction), "n"))
+        if !model.devices.isEmpty { menu.addItem(.separator()) }
+        menu.addItem(menuItem(t("新建引擎…", "New Engine…"), #selector(newDeviceAction), "n"))
     }
 
     private func addDeviceCommands(to menu: NSMenu, id: String) {
@@ -197,22 +384,22 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
             item.representedObject = id
             menu.addItem(item)
         }
-        add(t("打开设备窗口", "Open Device Window"), .open)
+        add(t("打开引擎窗口", "Open Engine Window"), .open)
         add(t("启动", "Start"), .start)
         add(t("停止", "Stop"), .stop)
         add(t("重启", "Restart"), .restart)
         menu.addItem(.separator())
-        add(t("编辑设备…", "Edit Device…"), .edit)
+        add(t("编辑引擎…", "Edit Engine…"), .edit)
         add(t("共享文件夹…", "Shared Folder…"), .folderSync)
         add(t("工具箱…", "Toolbox…"), .tools)
         add(t("Root 管理…", "Root Management…"), .rootTools)
         menu.addItem(.separator())
-        add(t("安装 APK…", "Install APK…"), .installAPK)
+        add(t("安装应用…", "Install Apps…"), .installAPK)
         add(t("发送文件…", "Send File…"), .sendFile)
         add(t("截图", "Screenshot"), .screenshot)
         add(t("录屏", "Record Screen"), .record)
         menu.addItem(.separator())
-        add(t("删除设备…", "Delete Device…"), .delete)
+        add(t("删除引擎…", "Delete Engine…"), .delete)
     }
 
     private func deviceMenuItem(_ title: String, _ command: DeviceCommand, _ key: String) -> NSMenuItem {
@@ -224,35 +411,45 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     }
 
     private func buildViewMenu() -> NSMenu {
-        let menu = NSMenu(title: t("视图", "View"))
+        let menu = NSMenu(title: t("显示", "View"))
         menu.addItem(menuItem(t("命令面板…", "Command Palette…"), #selector(openPaletteAction), "k"))
         menu.addItem(menuItem(t("后台任务…", "Background Tasks…"), #selector(openTasksAction), "j"))
         menu.addItem(menuItem(t("同步器…", "Synchronizer…"), #selector(openSynchronizerAction), "y", modifiers: [.command, .shift]))
-        menu.addItem(menuItem(t("刷新设备", "Refresh Devices"), #selector(refreshDevicesAction), "r"))
+        menu.addItem(menuItem(t("查找…", "Find…"), #selector(focusDeviceSearch), "f"))
+        menu.addItem(menuItem(t("刷新引擎", "Refresh Engines"), #selector(refreshDevicesAction), "r"))
         menu.addItem(menuItem(t("打开截图目录", "Open Screenshots Folder"), #selector(openScreenshotFolderAction)))
         menu.addItem(.separator())
-        let appearance = NSMenu(title: t("外观", "Appearance"))
-        for (tag, title) in [(0, t("跟随系统", "System")), (1, t("浅色", "Light")), (2, t("深色", "Dark"))] {
-            let item = NSMenuItem(title: title, action: #selector(appearanceAction(_:)), keyEquivalent: "")
-            item.tag = tag
-            item.target = self
+        let appearanceTitle = t("外观", "Appearance")
+        let appearance = NSMenu(title: appearanceTitle)
+        appearance.delegate = self
+        for (mode, title) in [(0, t("跟随系统", "System")), (1, t("浅色", "Light")), (2, t("深色", "Dark"))] {
+            let item = menuItem(title, #selector(appearanceAction(_:)))
+            item.tag = mode
             appearance.addItem(item)
         }
-        appearanceMenu = appearance
-        let appearanceItem = NSMenuItem(title: t("外观", "Appearance"), action: nil, keyEquivalent: "")
+        let appearanceItem = NSMenuItem(title: appearanceTitle, action: nil, keyEquivalent: "")
         appearanceItem.submenu = appearance
+        appearanceMenu = appearance
         menu.addItem(appearanceItem)
         menu.addItem(.separator())
-        menu.addItem(menuItem(t("搜索设备", "Search Devices"), #selector(focusDeviceSearch), "f"))
+        menu.addItem(menuItem(t("播放器控制条", "Player Controls"), #selector(togglePlayerControls), "\\"))
         menu.addItem(menuItem(t("显示/隐藏侧边栏", "Show/Hide Sidebar"), #selector(toggleSidebarAction), ""))
         menu.addItem(.separator())
         menu.addItem(menuItem(t("进入全屏", "Enter Full Screen"), #selector(NSWindow.toggleFullScreen(_:)), "f",
                               target: nil, modifiers: [.control, .command]))
+        menu.addItem(.separator())
+        for (tag, title) in [t("引擎列表", "Engine List"), t("引擎卡片", "Engine Cards")].enumerated() {
+            let item = menuItem(title, #selector(changeEngineView(_:)))
+            item.tag = tag
+            menu.addItem(item)
+        }
         return menu
     }
 
     private func buildWindowMenu() -> NSMenu {
         let menu = NSMenu(title: t("窗口", "Window"))
+        menu.addItem(menuItem(t("打开应用中心", "Open App Center"), #selector(openCenterAction), "0"))
+        menu.addItem(.separator())
         menu.addItem(menuItem(t("最小化", "Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m", target: nil))
         menu.addItem(menuItem(t("缩放", "Zoom"), #selector(NSWindow.performZoom(_:)), "", target: nil))
         menu.addItem(.separator())
@@ -278,10 +475,10 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     func dockMenu() -> NSMenu? {
         guard let model else { return nil }
         let menu = NSMenu(title: t("miko 模拟器", "miko simulator"))
-        menu.addItem(menuItem(t("打开设备中心", "Open Device Center"), #selector(openCenterAction)))
+        menu.addItem(menuItem(t("打开应用中心", "Open App Center"), #selector(openCenterAction)))
         menu.addItem(menuItem(t("命令面板", "Command Palette"), #selector(openPaletteAction)))
         menu.addItem(menuItem(t("后台任务", "Background Tasks"), #selector(openTasksAction)))
-        menu.addItem(menuItem(t("新建设备", "New Device"), #selector(newDeviceAction)))
+        menu.addItem(menuItem(t("新建引擎", "New Engine"), #selector(newDeviceAction)))
         guard !model.devices.isEmpty else { return menu }
         menu.addItem(.separator())
         let ordered = model.devices.sorted { lhs, rhs in
@@ -289,7 +486,7 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
         for device in ordered.prefix(6) {
-            let title = (device.running ? "● " : "") + device.name
+            let title = (device.running ? "● " : "") + model.engineDisplayName(device)
             let item = NSMenuItem(title: title, action: #selector(openDockDevice(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = device.id
@@ -300,14 +497,14 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
 
     // MARK: - Key window context
 
-    /// Only a player window supplies an implicit device target.
+    /// A focused Android window supplies its engine target.
     func targetDevice() -> Device? { targetDevice(for: NSApp.keyWindow) }
 
     /// The same rule with an explicit window, so the key-window mapping can be
     /// exercised without relying on the app being active.
     func targetDevice(for window: NSWindow?) -> Device? {
         guard let model else { return nil }
-        if let window, let id = playerDeviceID(for: window) {
+        if let window, let id = playerDeviceID(for: window) ?? model.avoAppWindows.deviceID(for: window) {
             return model.devices.first { $0.id == id }
         }
         return nil
@@ -332,39 +529,33 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     /// A custom device panel is modal to the center, but must not disable
     /// commands for a separate player window that the user has focused.
     private var isCenterModalContext: Bool {
-        guard let model, model.sheet != nil else { return false }
-        guard let key = NSApp.keyWindow else { return true }
-        let panel = model.deviceSheetPanel?.window
-        return key === model.centerWindow || key === panel ||
-            key.sheetParent === model.centerWindow || key.sheetParent === panel
+        guard let key = NSApp.keyWindow else { return NSApp.modalWindow != nil }
+        return key.sheetParent != nil || key.attachedSheet != nil || model?.formBlocks(key) == true
     }
 
     // MARK: - Actions
 
     @objc private func openSettings() {
         guard !isCenterModalContext else { return }
-        showCenter()
         model?.runPaletteAction(.settings)
     }
     @objc private func openCenterAction() { showCenter() }
     @objc private func openPaletteAction() {
-        guard model?.sheet == nil else { return }
-        showCenter()
-        model?.openPalette()
+        guard !isCenterModalContext else { return }
+        let owner = NSApp.keyWindow ?? NSApp.mainWindow
+        if owner == nil { showCenter() }
+        model?.openPalette(relativeTo: owner ?? NSApp.keyWindow)
     }
     @objc private func openTasksAction() {
-        guard model?.sheet == nil else { return }
-        showCenter()
+        guard !isCenterModalContext else { return }
         model?.openTasks()
     }
     @objc private func openSynchronizerAction() {
-        guard model?.sheet == nil else { return }
-        showCenter()
+        guard !isCenterModalContext else { return }
         model?.openSyncPanel()
     }
     @objc private func newDeviceAction() {
         guard !isCenterModalContext else { return }
-        showCenter()
         model?.runPaletteAction(.newDevice)
     }
     @objc private func refreshDevicesAction() {
@@ -375,10 +566,21 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     @objc private func openScreenshotFolderAction() { model?.openScreenshotFolder() }
     @objc private func focusDeviceSearch() {
         guard !isCenterModalContext else { return }
-        showCenter(); model?.hidePalette(); model?.searchFocusRequest += 1
+        guard let model else { return }
+        if let engineWindow = model.engineManagementWindow?.window, NSApp.keyWindow === engineWindow {
+            guard model.enginePage == nil, model.showingAllDevices else { return }
+            model.engineSearchFocusRequest += 1
+        } else if let library = model.centerWindow, NSApp.keyWindow === library {
+            model.searchFocusRequest += 1
+        }
     }
     @objc private func toggleSidebarAction() {
-        keyPlayer()?.toggleSidebarFromMenu()
+        if let player = keyPlayer() { player.toggleSidebarFromMenu() }
+        else { model?.avoAppWindows.toggleSidebar(for: NSApp.keyWindow) }
+    }
+    @objc private func togglePlayerControls() {
+        if let player = keyPlayer() { player.toggleControls() }
+        else { model?.avoAppWindows.toggleControls(for: NSApp.keyWindow) }
     }
     @objc private func appearanceAction(_ sender: NSMenuItem) {
         guard !isCenterModalContext else { return }
@@ -401,7 +603,6 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     private func run(_ command: DeviceCommand, device: Device) {
         switch command {
         case .open:
-            showCenter()
             model?.focusOrOpenDeviceWindow(device.id)
         case .start:
             model?.runPaletteAction(.startDevice(device.id))
@@ -410,13 +611,10 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         case .restart:
             model?.runPaletteAction(.restartDevice(device.id))
         case .edit:
-            showCenter()
             model?.runPaletteAction(.editDevice(device.id))
         case .delete:
-            showCenter()
             model?.runPaletteAction(.deleteDevice(device.id))
         case .folderSync:
-            showCenter()
             model?.runPaletteAction(.folderSync(device.id))
         case .tools:
             model?.runPaletteAction(.advancedTools(device.id))
@@ -444,9 +642,11 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     @objc private func openDockDevice(_ sender: NSMenuItem) {
         guard !isCenterModalContext else { return }
         guard let id = sender.representedObject as? String else { return }
-        showCenter()
         model?.focusOrOpenDeviceWindow(id)
     }
+
+    @objc private func selectMultipleEngines() { model?.engineMultiSelectionRequest += 1 }
+    @objc private func changeEngineView(_ item: NSMenuItem) { model?.gridView = item.tag == 1 }
 
     // MARK: - Validation
 
@@ -459,6 +659,16 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard let model else { return false }
+        if item.action == #selector(focusDeviceSearch) {
+            guard !isCenterModalContext, let key = NSApp.keyWindow else { return false }
+            if key === model.centerWindow { return !model.isEmptyDeviceLibrary }
+            return key === model.engineManagementWindow?.window && model.showingAllDevices && model.enginePage == nil
+        }
+        if item.action == #selector(selectMultipleEngines) || item.action == #selector(changeEngineView(_:)) {
+            if item.action == #selector(changeEngineView(_:)) { item.state = model.gridView == (item.tag == 1) ? .on : .off }
+            guard let manager = model.engineManagementWindow?.window else { return false }
+            return NSApp.keyWindow === manager && manager.attachedSheet == nil && model.showingAllDevices && model.enginePage == nil
+        }
         if isCenterModalContext && (item.action == #selector(openSettings) ||
             item.action == #selector(newDeviceAction) || item.action == #selector(refreshDevicesAction) ||
             item.action == #selector(focusDeviceSearch) || item.action == #selector(deviceAction(_:)) ||
@@ -466,16 +676,18 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         // Overlays stay behind a modal sheet; disabling them keeps the key
         // equivalent from opening a window the user cannot see.
         if item.action == #selector(openPaletteAction) || item.action == #selector(openTasksAction) || item.action == #selector(openSynchronizerAction) {
-            return model.sheet == nil && !model.onboardingInstallForegroundRequired
+            return !isCenterModalContext
         }
         if item.action == #selector(appearanceAction(_:)) { item.state = model.appearance == item.tag ? .on : .off; return true }
+        if item.action == #selector(togglePlayerControls) {
+            return keyPlayer() != nil || model.avoAppWindows.deviceID(for: NSApp.keyWindow) != nil
+        }
         if item.action == #selector(toggleSidebarAction) {
-            guard let player = keyPlayer() else { return false }
-            item.title = player.sidebarVisible ? t("隐藏侧边栏", "Hide Sidebar") : t("显示侧边栏", "Show Sidebar")
+            guard let visible = keyPlayer()?.sidebarVisible ?? model.avoAppWindows.sidebarVisible(for: NSApp.keyWindow) else { return false }
+            item.title = visible ? t("隐藏侧边栏", "Hide Sidebar") : t("显示侧边栏", "Show Sidebar")
             return true
         }
         if item.action == #selector(deviceAction(_:)) {
-            guard !model.onboardingInstallForegroundRequired else { return false }
             guard let command = DeviceCommand(rawValue: item.tag), let id = item.representedObject as? String,
                   let device = model.devices.first(where: { $0.id == id }) else { return false }
             switch command {
@@ -483,9 +695,11 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
             case .start: return device.stopped
             case .stop: return !device.stopped
             case .restart: return device.running
-            case .edit, .delete: return device.stopped
+            case .edit: return !model.busy.contains(id) && model.directEditLoadingID == nil
+            case .delete: return device.stopped
             case .tools, .rootTools: return true
-            case .installAPK, .sendFile, .screenshot, .record: return device.running
+            case .installAPK: return (device.running || device.stopped) && !model.busy.contains(id)
+            case .sendFile, .screenshot, .record: return device.running
             }
         }
         return true

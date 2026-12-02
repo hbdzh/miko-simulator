@@ -15,6 +15,7 @@ import Foundation
 
 extension Notification.Name {
     static let centerActivationRequested = Notification.Name("local.miko.swiftui.center.activate")
+    static let centerAppOpenRequested = Notification.Name("local.miko.swiftui.center.open-app")
 }
 
 final class CenterSingleInstance {
@@ -63,6 +64,12 @@ final class CenterSingleInstance {
         DistributedNotificationCenter.default().postNotificationName(
             .centerActivationRequested, object: nil,
             userInfo: [homeKey: home], deliverImmediately: true)
+    }
+
+    static func requestApp(home: String, device: String, package: String) {
+        DistributedNotificationCenter.default().postNotificationName(
+            .centerAppOpenRequested, object: nil,
+            userInfo: [homeKey: home, "device": device, "package": package], deliverImmediately: true)
     }
 
     /// Observes activation requests for this center's data directory.

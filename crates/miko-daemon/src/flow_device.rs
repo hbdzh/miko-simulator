@@ -1,5 +1,5 @@
 //! Device I/O for workflow jobs. All injected downs are tracked for release.
-use crate::avo::{AvoProvider, InputEvent, InputOwner, UiDump};
+use crate::avo::{AppWindowTarget, AvoProvider, EditingShortcut, InputEvent, InputOwner, UiDump};
 #[cfg(test)]
 use miko_adb::display_orientation;
 use miko_automation::{
@@ -53,6 +53,8 @@ pub struct FlowDevice<'a> {
     keys: std::collections::BTreeSet<String>,
     panel: Option<(u32, u32, u32)>,
     input_attempted: bool,
+    app_window: Option<(AppWindowTarget, u64)>,
+    app_points: std::collections::BTreeMap<u32, (u16, u16)>,
 }
 
 impl<'a> FlowDevice<'a> {
@@ -71,10 +73,30 @@ impl<'a> FlowDevice<'a> {
             keys: Default::default(),
             panel: None,
             input_attempted: false,
+            app_window: None,
+            app_points: Default::default(),
         }
     }
 
-    async fn input(&self, event: InputEvent) -> MikoResult<()> {
+    pub(crate) fn set_app_window(&mut self, target: Option<AppWindowTarget>, owner: u64) {
+        self.app_window = target.map(|target| (target, owner));
+    }
+
+    async fn input(&mut self, event: InputEvent) -> MikoResult<()> {
+        if let Some((target, owner)) = self.app_window {
+            let meta = self.keys.iter().fold(0, |meta, key| {
+                meta | match key.to_ascii_lowercase().as_str() {
+                    "shift" => 1,
+                    "alt" => 2,
+                    "control" | "ctrl" => 0x1000,
+                    _ => 0,
+                }
+            });
+            return self
+                .provider
+                .submit_app_flow(target, owner, self.run, event, &mut self.app_points, meta)
+                .await;
+        }
         self.provider
             .submit(self.boot, InputOwner::Flow(self.run), event)
             .await
@@ -195,7 +217,15 @@ impl<'a> FlowDevice<'a> {
             Event::Touch { x, y, down } => self.touch(1, Point { x, y }, down).await,
             Event::MappedTouch { id, x, y, down } => self.touch(id, Point { x, y }, down).await,
             Event::Key { key, down } => self.key(key, down).await,
-            Event::Text { text } | Event::Paste { text } => self.text(&text).await,
+            Event::Text { text } => self.text(&text).await,
+            Event::Paste { text } => {
+                self.input_attempted = true;
+                self.input(InputEvent::EditingShortcut {
+                    key: EditingShortcut::V,
+                    text: Some(text),
+                })
+                .await
+            }
             Event::ToolKey { key } => self.keypress(&key).await,
             Event::ScriptCall { .. } => Err(MikoError::unexpected("unresolved script call")),
         }

@@ -32,6 +32,10 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     @Published var recordingStateUnknown = false
     @Published var language = 1
     @Published var recordAudio = true
+    @Published var outputMuted = false
+    @Published var outputMuteBusy = false
+    var onRefreshOutputMute: (() -> Void)?
+    var onSetOutputMute: ((Bool) -> Void)?
     /// What the window shows when there is no live frame (booting/stopped/lost).
     @Published private(set) var linkState: PlayerLinkState = .connecting
     @Published private(set) var recordingStartedAt: Date?
@@ -57,6 +61,10 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     var onRefreshGamepadStatus: (() -> Void)?
     var gamepadStatusPending = false
     var gamepadPanelOpen = false
+    @Published var gamepadTestOnly = false {
+        didSet { if oldValue != gamepadTestOnly { onGamepadTestChanged?() } }
+    }
+    var onGamepadTestChanged: (() -> Void)?
     private var gamepadStatusTimer: Timer?
     var onSelectGamepad: ((Int) -> Void)?
     var onToggleGamepad: (() -> Void)?
@@ -227,6 +235,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     var onForegroundChanged: (() -> Void)?
     private(set) var lastFrame: CGImage?
     var onStatus: ((String) -> Void)?
+    var stopOtherRecording: (() -> Bool)?
     var onRecordingChange: ((RecordingState) -> Void)?
     var onFrameSize: ((Int, Int) -> Void)?
     /// Optional measurement hooks. Normal app launches leave these nil.
@@ -239,6 +248,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     var avoSession: AvoPlayerSession?
     var onReconnect: (() -> Void)?
     var onAdvanced: (() -> Void)?
+    var onOpenDeviceSettings: (() -> Void)?
     var onPixelPerfect: (() -> Void)?
     var onFitScreen: (() -> Void)?
     var onStartDevice: (() -> Void)?
@@ -249,8 +259,10 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     private var frames: Pipe?
     private var diagnostics: Pipe?
     private let inputQueue = DispatchQueue(label: "miko.prototype.input")
+    #if MIKO_TEST_PLAYER
     private let decoder = FrameDecoder()
     private let decoderLock = NSLock()
+    #endif
     private var pendingFrame: (CGImage, Int, PlayerFrameProbeSample?)?
     private var frameScheduled = false
     private let frameLock = NSLock()
@@ -350,6 +362,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
             }
             return
         }
+        #if MIKO_TEST_PLAYER
         guard let parameters = startParameters, process == nil else { return }
         stopping = false
         connectionEnded = false
@@ -391,6 +404,9 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         try child.run()
         linkState = .connecting
         onStatus?(t("正在连接设备…", "Connecting to the device…", language))
+        #else
+        throw CenterMessageError(message: t("无法连接引擎。", "Unable to connect to the engine.", language))
+        #endif
     }
 
     /// Starts pulling frames for a device the caller already reported running.
@@ -630,7 +646,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = t("miko 截图.png", "miko screenshot.png", language)
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
         send(["type": "screenshot", "path": url.path])
         onStatus?(t("正在保存截图…", "Saving the screenshot…", language))
     }
@@ -642,10 +658,11 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         }
         switch recording {
         case .idle:
+            if stopOtherRecording?() == true { return }
             let panel = NSSavePanel()
             panel.allowedContentTypes = [.mpeg4Movie]
             panel.nameFieldStringValue = t("miko 录屏.mp4", "miko recording.mp4", language)
-            guard panel.runModal() == .OK, let url = panel.url else { return }
+            guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
             guard !FileManager.default.fileExists(atPath: url.path) else {
                 onStatus?(t("录屏文件已存在，请选择新文件名。", "The recording file already exists. Choose a new name.", language))
                 return
@@ -669,7 +686,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if apkOnly { panel.allowedContentTypes = PlayerDrop.packageTypes }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
         sendFile(url)
     }
 
@@ -836,6 +853,11 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         onStatus?("")
     }
 
+    func avoFramePresented(width: Int, height: Int, rotation: Int) {
+        stats.recordFrame(width: width, height: height, rotation: rotation,
+                          at: ProcessInfo.processInfo.systemUptime)
+    }
+
     func avoFrameSize(_ size: NSSize) {
         frameWidth = Int(size.width)
         frameHeight = Int(size.height)
@@ -881,6 +903,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
 
     // MARK: Frame and diagnostic streams
 
+    #if MIKO_TEST_PLAYER
     private func consumeFrames(_ data: Data) {
         decoderLock.lock()
         defer { decoderLock.unlock() }
@@ -924,6 +947,8 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         }
         if !valid { stop() }
     }
+
+    #endif
 
     private func display(_ image: CGImage, width: Int, height: Int, rotation: Int, measurement: PlayerFrameProbeSample?) {
         lastFrame = image
@@ -978,8 +1003,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
                let package = result["package"] as? String {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == token else { return }
-                    if self.mapping.foregroundPackage != package { self.onForegroundChanged?() }
-                    self.mapping.updateForeground(package, isLauncher: result["is_launcher"] as? Bool) { self.onReleasePlayerInput?() }
+                    self.updateForegroundApp(package, isLauncher: result["is_launcher"] as? Bool)
                 }
             }
         } else if line.hasPrefix("MIKO_MAPPING_PATH:") {
@@ -1171,6 +1195,12 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         }
     }
 
+    func updateForegroundApp(_ package: String?, isLauncher: Bool?) {
+        let changed = mapping.foregroundPackage != package
+        mapping.updateForeground(package, isLauncher: isLauncher) { onReleasePlayerInput?() }
+        if changed && package != nil { onForegroundChanged?() }
+    }
+
     /// Applies one `MIKO_SCRIPT:` notification from the bridge on the main queue.
     func applyScriptNotification(_ value: [String: Any]) {
         let op = value["op"] as? String ?? ""
@@ -1286,8 +1316,8 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     }
 
     private func unsupportedBridgeMessage(_ detail: String?) -> String {
-        let base = t("桥接暂不支持该操作（等待 M1 桥接增量）。",
-                     "The bridge does not support this action yet (waiting for the M1 bridge increment).",
+        let base = t("当前设备暂不支持此操作。",
+                     "This action is not available for the current device.",
                      language)
         guard let detail, !detail.isEmpty else { return base }
         return base + " " + detail

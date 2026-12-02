@@ -1,5 +1,5 @@
 //! The command provider contract. Every action Miko can take is a command
-//! registered by a provider (the daemon core, `miko-widgets`, `miko-root`);
+//! registered by a provider (the daemon core or `miko-widgets`);
 //! the GUI, CLI and MCP all call the same commands.
 
 use std::path::PathBuf;

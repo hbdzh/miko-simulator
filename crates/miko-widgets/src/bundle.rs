@@ -27,11 +27,13 @@ struct Bundle {
     package: String,
     apks: Vec<PathBuf>,
     obbs: Vec<Obb>,
+    min_sdk: Option<u32>,
+    abis: std::collections::BTreeSet<String>,
 }
 
-struct Obb {
-    name: String,
-    local: PathBuf,
+pub(crate) struct Obb {
+    pub(crate) name: String,
+    pub(crate) local: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -51,30 +53,52 @@ pub(crate) async fn install(
     adb: &Adb,
     path: PathBuf,
     options: InstallOptions,
+    sdk: u32,
 ) -> MikoResult<String> {
     ctx.report(None, "Reading the app bundle");
     let cancel = ctx.cancel.clone();
     let bundle = tokio::task::spawn_blocking(move || Bundle::open(&path, &cancel))
         .await
         .map_err(|e| MikoError::unexpected(format!("reading app bundle: {e}")))??;
-    let fresh = if bundle.obbs.is_empty() {
+    crate::apk::check_compatibility(bundle.min_sdk, &bundle.abis, sdk)?;
+    install_with_obbs(
+        ctx,
+        adb,
+        &bundle.package,
+        &bundle.apks,
+        &bundle.obbs,
+        options,
+    )
+    .await?;
+    Ok(bundle.package)
+}
+
+pub(crate) async fn install_with_obbs(
+    ctx: &CallCtx,
+    adb: &Adb,
+    package: &str,
+    apks: &[PathBuf],
+    obbs: &[Obb],
+    options: InstallOptions,
+) -> MikoResult<()> {
+    let fresh = if obbs.is_empty() {
         false
     } else {
-        let command = format!("pm path {}", shell_quote(&bundle.package));
+        let command = format!("pm path {}", shell_quote(package));
         adb.shell_status(&command)
             .await
             .is_ok_and(|(code, output)| code == 1 && output.trim().is_empty())
     };
     ctx.cancel.check()?;
     ctx.report(None, "Installing the app bundle");
-    match bundle.apks.as_slice() {
+    match apks {
         [apk] => adb.install(apk, options).await?,
         apks => adb.install_multiple(apks, options).await?,
     }
-    if !bundle.obbs.is_empty() {
+    if !obbs.is_empty() {
         ctx.report(None, "Copying OBB data");
-        if let Err(error) = bundle.copy_obbs(adb, &ctx.cancel).await {
-            if fresh && let Err(cleanup) = adb.uninstall(&bundle.package).await {
+        if let Err(error) = copy_obbs(package, obbs, adb, &ctx.cancel).await {
+            if fresh && let Err(cleanup) = adb.uninstall(package).await {
                 return Err(MikoError::sdk(format!(
                     "copying OBB data: {error}; could not remove the newly installed app: {cleanup}"
                 )));
@@ -82,7 +106,7 @@ pub(crate) async fn install(
             return Err(error);
         }
     }
-    Ok(bundle.package)
+    Ok(())
 }
 
 impl Bundle {
@@ -117,11 +141,17 @@ impl Bundle {
         let scratch = tempfile::tempdir().map_err(bundle_error)?;
         let mut base = None;
         let mut splits = BTreeMap::new();
+        let mut abis = std::collections::BTreeSet::new();
+        let mut min_sdk = None;
         for (index, name) in candidates.into_iter().enumerate() {
             let local = scratch.path().join(format!("part-{index}.apk"));
             extract(&mut archive, name, &local, cancel)?;
             let manifest = read_manifest(&local)?;
+            abis.extend(crate::apk::native_abis(&local)?);
             if let Some(split) = manifest.split {
+                if let Some(abi) = split_abi(&split) {
+                    abis.insert(abi.into());
+                }
                 if unsupported_abi(&split) {
                     continue;
                 }
@@ -131,6 +161,7 @@ impl Bundle {
                     ));
                 }
             } else if base.is_none() {
+                min_sdk = manifest.min_sdk;
                 base = Some((manifest.package, local));
             }
         }
@@ -187,34 +218,36 @@ impl Bundle {
             package,
             apks,
             obbs,
+            min_sdk,
+            abis,
         })
     }
+}
 
-    async fn copy_obbs(&self, adb: &Adb, cancel: &Cancel) -> MikoResult<()> {
-        let folder = format!("/sdcard/Android/obb/{}", self.package);
-        let stage = format!("{folder}/.miko-install-{}", Uuid::new_v4());
-        let quoted_stage = shell_quote(&stage);
-        cancel.check()?;
-        adb.shell(&format!("mkdir -p -- {quoted_stage}")).await?;
-        let result = async {
-            for obb in &self.obbs {
-                adb.push_cancellable(&obb.local, &format!("{stage}/{}", obb.name), cancel)
-                    .await?;
-            }
-            cancel.check()?;
-            let mut publish = String::from("set -e\n");
-            for obb in &self.obbs {
-                let source = shell_quote(&format!("{stage}/{}", obb.name));
-                let destination = shell_quote(&format!("{folder}/{}", obb.name));
-                publish.push_str(&format!("mv -f -- {source} {destination}\n"));
-            }
-            adb.shell(&publish).await?;
-            Ok(())
+async fn copy_obbs(package: &str, obbs: &[Obb], adb: &Adb, cancel: &Cancel) -> MikoResult<()> {
+    let folder = format!("/sdcard/Android/obb/{package}");
+    let stage = format!("{folder}/.miko-install-{}", Uuid::new_v4());
+    let quoted_stage = shell_quote(&stage);
+    cancel.check()?;
+    adb.shell(&format!("mkdir -p -- {quoted_stage}")).await?;
+    let result = async {
+        for obb in obbs {
+            adb.push_cancellable(&obb.local, &format!("{stage}/{}", obb.name), cancel)
+                .await?;
         }
-        .await;
-        let _ = adb.shell(&format!("rm -rf -- {quoted_stage}")).await;
-        result
+        cancel.check()?;
+        let mut publish = String::from("set -e\n");
+        for obb in obbs {
+            let source = shell_quote(&format!("{stage}/{}", obb.name));
+            let destination = shell_quote(&format!("{folder}/{}", obb.name));
+            publish.push_str(&format!("mv -f -- {source} {destination}\n"));
+        }
+        adb.shell(&publish).await?;
+        Ok(())
     }
+    .await;
+    let _ = adb.shell(&format!("rm -rf -- {quoted_stage}")).await;
+    result
 }
 
 fn valid_package(package: &str) -> bool {
@@ -236,6 +269,23 @@ fn unsupported_abi(split: &str) -> bool {
         split.rsplit('.').next(),
         Some("armeabi_v7a" | "armeabi" | "x86" | "x86_64" | "riscv64" | "mips" | "mips64")
     )
+}
+
+fn split_abi(split: &str) -> Option<&'static str> {
+    if !split.starts_with("config.") && !split.contains(".config.") {
+        return None;
+    }
+    match split.rsplit('.').next()? {
+        "arm64_v8a" => Some("arm64-v8a"),
+        "armeabi_v7a" => Some("armeabi-v7a"),
+        "armeabi" => Some("armeabi"),
+        "x86" => Some("x86"),
+        "x86_64" => Some("x86_64"),
+        "riscv64" => Some("riscv64"),
+        "mips" => Some("mips"),
+        "mips64" => Some("mips64"),
+        _ => None,
+    }
 }
 
 fn extract(

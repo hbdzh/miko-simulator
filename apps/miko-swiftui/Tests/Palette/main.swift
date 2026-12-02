@@ -34,7 +34,7 @@ check(runningActions.contains(.rootTools("run")), "a running device opens the Ro
 check(runningActions.contains(.installAPK("run")), "a running device installs an APK")
 check(!runningActions.contains(.startDevice("run")), "a running device is not started")
 check(!runningActions.contains(.deleteDevice("run")), "a running device is not deleted")
-check(!runningActions.contains(.editDevice("run")), "a running device is not edited")
+check(runningActions.contains(.editDevice("run")), "running engine settings are accessible")
 let stoppedActions = actions(stopped)
 check(stoppedActions.contains(.startDevice("stop")), "a stopped device can start")
 check(stoppedActions.contains(.editDevice("stop")), "a stopped device can be edited")
@@ -55,7 +55,7 @@ check(!all.contains { $0.title.contains("Device details") }, "the palette has no
 check(all.contains { $0.action == .newDevice && $0.keyboard == "⌘N" }, "new device shows ⌘N")
 check(all.contains { $0.action == .settings && $0.keyboard == "⌘," }, "settings shows ⌘,")
 check(all.contains { $0.action == .tasks }, "the task list is always available")
-check(all.contains { $0.action == .toggleAppearance }, "appearance toggle is available")
+check(!all.contains { $0.action == .toggleAppearance }, "fixed white appearance has no toggle")
 check(PaletteCatalog.items(devices: [], sdkReady: false, text: english).contains { $0.action == .setupSDK }, "missing SDK offers setup")
 check(!PaletteCatalog.items(devices: [stopped], sdkReady: true, text: english).contains { $0.action == .setupSDK }, "an installed SDK hides setup")
 

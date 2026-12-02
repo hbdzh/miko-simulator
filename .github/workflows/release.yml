@@ -76,8 +76,8 @@ jobs:
           [ -n "$MCPB_SHA256" ] || { echo "::error::no MCP bundle checksum"; exit 1; }
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/miko-mcp-${VERSION}-darwin-arm64.mcpb"
           jq --arg v "$VERSION" --arg u "$url" --arg s "$MCPB_SHA256" \
-            '.version = $v | .packages[0].identifier = $u | .packages[0].fileSha256 = $s' \
-            server.json > dist/mcp-registry.json
+            '.version = $v | .packages = [{registryType: "mcpb", identifier: $u, fileSha256: $s, transport: {type: "stdio"}}]' \
+            packaging/mcp/registry-template.json > dist/mcp-registry.json
 
       - name: Upload to the GitHub Release
         env:

@@ -64,6 +64,13 @@ pub enum Cmd {
         remote: String,
         local: PathBuf,
     },
+    /// Record a running Android display to a silent MP4 without a player window.
+    Record {
+        device: String,
+        output: PathBuf,
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+        seconds: u32,
+    },
     /// Show, follow or clear the device log.
     Logcat {
         device: String,

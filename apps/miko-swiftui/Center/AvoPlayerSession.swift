@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import AppKit
+import CoreHaptics
 import GameController
 import MetalKit
 
@@ -13,6 +14,11 @@ struct AvoPlayerConnection: Decodable {
 }
 
 final class AvoPlayerSession {
+    private struct ForegroundApp: Decodable {
+        let package: String?
+        let is_launcher: Bool?
+    }
+
     private weak var model: CenterModel?
     private weak var transport: PlayerTransport?
     private let name: String
@@ -27,12 +33,18 @@ final class AvoPlayerSession {
     private var audioTap: AvoAudioTap?
     private var poll: Timer?
     private var refreshPending = false
+    private var foregroundPoll: Timer?
+    private var foregroundPending = false
     private var gamepadTimer: Timer?
     private var lastPad: [Int]?
     private var padButtons = Set<String>()
     private var padAxes: [String: Double] = [:]
     private var mappedPad = false
     private var selectedPad: GCController?
+    private var gamepadTuning = GamepadTuning()
+    private var rumbleEngine: CHHapticEngine?
+    private var rumblePlayer: (any CHHapticPatternPlayer)?
+    private var rumbleSources = Set<String>()
     private var automaticPad = true
     private var playbackID: String?
     private var playbackJob: String?
@@ -40,6 +52,9 @@ final class AvoPlayerSession {
     private var pending: [([String: Any], Int?)] = []
     private var sending = false
     private var held = Set<Int>()
+    private weak var gamepadWindow: NSWindow?
+    var isGamepadWindowActive: (() -> Bool)?
+    private var appWindowTarget: [String: Any]?
 
     init(model: CenterModel, transport: PlayerTransport, name: String, width: Int, height: Int) throws {
         guard let metal = MTLCreateSystemDefaultDevice() else { throw CocoaError(.featureUnsupported) }
@@ -50,19 +65,71 @@ final class AvoPlayerSession {
         video = try AvoPlayerView(renderingWith: metal)
         video.isHidden = true
         video.onFirstFrame = { [weak transport] in transport?.avoPresentedFrame() }
+        video.onFramePresented = { [weak transport] width, height, rotation in
+            transport?.avoFramePresented(width: width, height: height, rotation: rotation)
+        }
         video.onDisplaySize = { [weak self] size in
             guard let self else { return }
             self.size = size
             self.onGeometry?(size, Int(self.rotation))
             self.transport?.avoFrameSize(size)
         }
+        transport.onRefreshOutputMute = { [weak self] in self?.refreshOutputMute() }
+        transport.onSetOutputMute = { [weak self] muted in self?.setOutputMute(muted) }
+    }
+
+    private func refreshOutputMute() {
+        guard let model else { return }
+        model.call("audio.output.get", ["device": name]) { [weak transport, weak model] result in
+            guard let transport, !transport.outputMuteBusy else { return }
+            switch result {
+            case .success(let value):
+                if let muted = (value as? [String: Any])?["muted"] as? Bool { transport.outputMuted = muted }
+            case .failure(let error): model?.showError(error)
+            }
+        }
+    }
+
+    func sampleHostMemory(_ completion: @escaping (UInt64?) -> Void) {
+        guard let model else { completion(nil); return }
+        model.call("host.budget") { [weak model] result in
+            guard let model, case .success(let value) = result,
+                  let budget = try? model.decode(value, as: DeviceBudget.self) else {
+                completion(nil); return
+            }
+            completion(budget.devices.first { $0.id == self.name }?.measured_mb)
+        }
+    }
+
+    private func setOutputMute(_ muted: Bool) {
+        guard let model, let transport, !transport.outputMuteBusy else { return }
+        transport.outputMuteBusy = true
+        model.call("audio.output.set", ["device": name, "muted": muted]) { [weak transport, weak model] result in
+            guard let transport else { return }
+            transport.outputMuteBusy = false
+            switch result {
+            case .success: transport.outputMuted = muted
+            case .failure(let error): model?.showError(error)
+            }
+        }
     }
 
     var isActive: Bool { poll != nil }
 
+    func startGamepadForAppWindow(boot: String, window: NSWindow, target: [String: Any]) {
+        self.boot = boot
+        gamepadWindow = window
+        appWindowTarget = target
+        configureGamepadControls()
+        gamepadTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.sampleGamepad() }
+    }
+
     func start() {
         guard poll == nil else { return }
         poll = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.refresh() }
+        let foreground = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refreshForeground() }
+        RunLoop.main.add(foreground, forMode: .common)
+        foregroundPoll = foreground
         refresh()
         gamepadTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.sampleGamepad() }
     }
@@ -70,6 +137,9 @@ final class AvoPlayerSession {
     func stop() {
         poll?.invalidate()
         poll = nil
+        foregroundPoll?.invalidate()
+        foregroundPoll = nil
+        foregroundPending = false
         gamepadTimer?.invalidate()
         gamepadTimer = nil
         release()
@@ -78,27 +148,41 @@ final class AvoPlayerSession {
             pending.removeAll()
         }
         boot = nil
+        transport?.updateForegroundApp(nil, isLauncher: nil)
         audioTap = nil
         video.useFrame(named: nil, rotation: 0)
         video.isHidden = true
     }
 
-    deinit { poll?.invalidate(); gamepadTimer?.invalidate() }
+    deinit { poll?.invalidate(); foregroundPoll?.invalidate(); gamepadTimer?.invalidate() }
 
     private func refresh() {
         guard !refreshPending, let model else { return }
         refreshPending = true
-        model.call("avo.status", ["device": name]) { [weak self, weak model] result in
+        model.call("avo.status", ["device": name, "hold_active": true]) { [weak self, weak model] result in
             guard let self, let model else { return }
             self.refreshPending = false
             guard self.isActive, let value = try? result.get() else { return }
-            if value is NSNull { self.video.finishRecording(); return }
+            if value is NSNull {
+                self.video.finishRecording()
+                if self.boot != nil {
+                    self.boot = nil
+                    self.foregroundPending = false
+                    self.release()
+                    self.transport?.updateForegroundApp(nil, isLauncher: nil)
+                }
+                return
+            }
             guard let info = try? model.decode(value, as: AvoPlayerConnection.self) else { return }
             if self.boot != info.boot_id {
                 self.video.finishRecording()
                 self.boot = nil
                 self.release()
                 self.boot = info.boot_id
+                self.foregroundPending = false
+                self.transport?.updateForegroundApp(nil, isLauncher: nil)
+                self.reloadGamepadTuning()
+                self.refreshForeground()
                 if let transport = self.transport, transport.windowQuality != 1 {
                     self.setWindowQuality(transport.windowQuality, persist: false)
                 }
@@ -108,6 +192,20 @@ final class AvoPlayerSession {
             if rotation != self.rotation { self.release(); self.rotation = rotation }
             self.video.isHidden = info.frame == nil
             self.video.useFrame(named: info.frame?.shm_name, rotation: rotation)
+        }
+    }
+
+    private func refreshForeground() {
+        guard let model, let boot, !foregroundPending, video.window?.isVisible == true else { return }
+        foregroundPending = true
+        model.call("avo.foreground", ["boot_id": boot]) { [weak self, weak model] result in
+            guard let self, self.isActive, self.boot == boot else { return }
+            self.foregroundPending = false
+            guard let transport = self.transport, let model, case .success(let value) = result,
+                  let app = try? model.decode(value, as: ForegroundApp.self) else { return }
+            let changed = transport.mapping.foregroundPackage != app.package
+            transport.updateForegroundApp(app.package, isLauncher: app.is_launcher)
+            if changed { self.reloadGamepadTuning() }
         }
     }
 
@@ -190,12 +288,14 @@ final class AvoPlayerSession {
         case "install", "send_file", "push":
             if let path = message["path"] as? String {
                 let install = PlayerDrop.isPackage(URL(fileURLWithPath: path))
-                perform(install ? "file.install" : "file.push", [install ? "apk" : "local": path],
-                        success: install ? model.text("应用已安装", "App installed") : model.text("文件已发送", "File sent"))
+                if install { model.installAppPackages([URL(fileURLWithPath: path)], preferredDevice: name) }
+                else { perform("file.push", ["local": path], success: model.text("文件已发送", "File sent")) }
             }
         case "script_record_start":
             guard let boot, transport.frameWidth > 0, transport.frameHeight > 0 else { return }
-            model.call("avo.record_start", ["boot_id": boot, "width": transport.frameWidth, "height": transport.frameHeight]) { [weak self] result in
+            var params: [String: Any] = ["boot_id": boot, "width": transport.frameWidth, "height": transport.frameHeight]
+            params["app_window"] = appWindowTarget
+            model.call("avo.record_start", params) { [weak self] result in
                 self?.scriptResult(result, op: "record", state: "recording")
             }
         case "script_record_stop":
@@ -217,6 +317,7 @@ final class AvoPlayerSession {
             let id = UUID().uuidString.lowercased()
             var params: [String: Any] = ["boot_id": boot, "play_id": id, "id": script]
             params["options"] = message["options"]
+            params["app_window"] = appWindowTarget
             pending.removeAll()
             held.removeAll()
             playbackID = id
@@ -352,6 +453,7 @@ final class AvoPlayerSession {
     }
 
     func release() {
+        stopGamepadFeedback()
         pending.removeAll()
         held.removeAll()
         lastPad = nil
@@ -391,15 +493,15 @@ final class AvoPlayerSession {
     }
 
     func configureGamepadControls() {
+        transport?.onGamepadTestChanged = { [weak self] in self?.release() }
         transport?.onRefreshGamepads = { [weak self] in self?.refreshGamepads() }
         transport?.onRefreshGamepadStatus = { [weak self] in self?.refreshGamepads() }
         transport?.onSelectGamepad = { [weak self] index in
-            guard let self, let transport = self.transport, GCController.controllers().indices.contains(index) else { return }
+            let controllers = GCController.controllers()
+            guard let self, controllers.indices.contains(index), controllers[index].extendedGamepad != nil else { return }
             self.release()
             self.automaticPad = true
-            self.selectedPad = GCController.controllers()[index]
-            transport.gamepadState = .connected
-            self.refreshGamepads()
+            self.connectGamepad(controllers[index])
         }
         transport?.onToggleGamepad = { [weak self] in
             guard let self else { return }
@@ -413,23 +515,96 @@ final class AvoPlayerSession {
         guard let transport else { return }
         let controllers = GCController.controllers()
         if let selectedPad, !controllers.contains(where: { $0 === selectedPad }) { disconnectGamepad() }
-        transport.gamepads = controllers.enumerated().map { index, pad in
-            GamepadController(id: index, name: pad.vendorName ?? "Game Controller", vendor: nil, product: nil,
-                              boundDevice: pad === selectedPad ? name : nil, powerState: "unknown",
-                              powerPercent: nil, controls: [])
+        transport.gamepads = controllers.enumerated().compactMap { index, pad in gamepadInfo(pad, index: index) }
+    }
+
+    private func gamepadInfo(_ controller: GCController, index: Int) -> GamepadController? {
+        guard let pad = controller.extendedGamepad else { return nil }
+        let axes = [("LeftStickX", pad.leftThumbstick.xAxis.value), ("LeftStickY", -pad.leftThumbstick.yAxis.value),
+                    ("RightStickX", pad.rightThumbstick.xAxis.value), ("RightStickY", -pad.rightThumbstick.yAxis.value),
+                    ("LeftTrigger2", pad.leftTrigger.value), ("RightTrigger2", pad.rightTrigger.value)]
+        let buttons: [(String, GCControllerButtonInput?)] = [
+            ("A", pad.buttonA), ("B", pad.buttonB), ("X", pad.buttonX), ("Y", pad.buttonY),
+            ("L1", pad.leftShoulder), ("R1", pad.rightShoulder),
+            ("L3", pad.leftThumbstickButton), ("R3", pad.rightThumbstickButton),
+            ("Menu", pad.buttonMenu), ("Options", pad.buttonOptions), ("Home", pad.buttonHome),
+            ("↑", pad.dpad.up), ("↓", pad.dpad.down), ("←", pad.dpad.left), ("→", pad.dpad.right),
+        ]
+        let battery = controller.battery
+        let powerState: String
+        switch battery?.batteryState {
+        case .charging: powerState = "charging"
+        case .discharging: powerState = "discharging"
+        case .full: powerState = "charged"
+        default: powerState = "unknown"
         }
+        let percent = battery.flatMap { powerState == "unknown" ? nil : Int(($0.batteryLevel * 100).rounded()) }
+        let controls = axes.map { GamepadControl(name: $0.0, value: Double($0.1)) }
+            + buttons.compactMap { name, button in button.map { GamepadControl(name: name, value: $0.isPressed ? 1 : 0) } }
+        return GamepadController(id: index, name: controller.vendorName ?? "Game Controller", vendor: nil, product: nil,
+                                 boundDevice: controller === selectedPad ? name : nil, powerState: powerState,
+                                 powerPercent: percent, controls: controls)
+    }
+
+    private func connectGamepad(_ controller: GCController) {
+        selectedPad = controller
+        rumbleEngine = nil
+        reloadGamepadTuning()
+        transport?.gamepadState = .connected
+        refreshGamepads()
+    }
+
+    private func reloadGamepadTuning() {
+        guard let selectedPad, let index = GCController.controllers().firstIndex(where: { $0 === selectedPad }),
+              let controller = gamepadInfo(selectedPad, index: index) else { return }
+        gamepadTuning = GamepadTuningStore.load(controller: controller, package: transport?.mapping.foregroundPackage)
     }
 
     private func disconnectGamepad(disableAutomatic: Bool = false) {
         if disableAutomatic { automaticPad = false }
         selectedPad = nil
         release()
+        rumbleEngine = nil
         transport?.gamepadState = .disconnected
     }
 
+    func receiveGamepadFeedback(device: String, bootID: String, vibrating: Bool) {
+        if !vibrating {
+            if rumbleSources.remove(bootID) != nil, rumbleSources.isEmpty { stopGamepadFeedback() }
+            return
+        }
+        guard device != name || boot == bootID,
+              transport?.gamepadMode == .native, transport?.syncFollowerLocked == false,
+              (isGamepadWindowActive?() ?? ((gamepadWindow ?? video.window)?.isKeyWindow == true)), let selectedPad,
+              let engine = rumbleEngine ?? selectedPad.haptics?.createEngine(withLocality: .default) else { return }
+        let wasIdle = rumbleSources.isEmpty
+        rumbleSources.insert(bootID)
+        guard wasIdle else { return }
+        do {
+            rumbleEngine = engine
+            try engine.start()
+            let event = CHHapticEvent(eventType: .hapticContinuous,
+                                      parameters: [.init(parameterID: .hapticIntensity, value: 0.7)],
+                                      relativeTime: 0, duration: 10)
+            let pattern = try CHHapticPattern(events: [event], parameters: [])
+            let player = try engine.makePlayer(with: pattern)
+            try player.start(atTime: CHHapticTimeImmediate)
+            rumblePlayer = player
+        } catch {
+            stopGamepadFeedback()
+            rumbleEngine = nil
+        }
+    }
+
+    func stopGamepadFeedback() {
+        rumbleSources.removeAll()
+        try? rumblePlayer?.stop(atTime: CHHapticTimeImmediate)
+        rumblePlayer = nil
+    }
+
     private func sampleGamepad() {
-        guard boot != nil, let transport, !transport.syncFollowerLocked, !transport.scriptPlaybackActive,
-              video.window?.isKeyWindow == true else { return }
+        guard boot != nil, let transport, !transport.gamepadTestOnly, !transport.syncFollowerLocked, !transport.scriptPlaybackActive,
+              (isGamepadWindowActive?() ?? ((gamepadWindow ?? video.window)?.isKeyWindow == true)) else { return }
         let deadZone: Float = 0.08
         let controllers = GCController.controllers()
         if let selectedPad, !controllers.contains(where: { $0 === selectedPad }) {
@@ -442,9 +617,7 @@ final class AvoPlayerSession {
                    (profile.buttons.values.contains(where: { $0.value >= deadZone }) ||
                     profile.axes.values.contains(where: { abs($0.value) >= deadZone }))
            }) {
-            selectedPad = active
-            transport.gamepadState = .connected
-            refreshGamepads()
+            connectGamepad(active)
         }
         guard let pad = selectedPad?.extendedGamepad else { return }
         let buttons: [(GCControllerButtonInput?, Int, String)] = [
@@ -459,6 +632,17 @@ final class AvoPlayerSession {
             release()
             mappedPad = mapped
         }
+        func stable(_ value: Float) -> Float { abs(value) < deadZone ? 0 : value }
+        let left = gamepadTuning.left
+        let right = gamepadTuning.right
+        let axes: [(String, Double)] = [
+            ("LeftX", left.axis(stable(pad.leftThumbstick.xAxis.value), inverted: left.invertX)),
+            ("LeftY", left.axis(stable(-pad.leftThumbstick.yAxis.value), inverted: left.invertY)),
+            ("RightX", right.axis(stable(pad.rightThumbstick.xAxis.value), inverted: right.invertX)),
+            ("RightY", right.axis(stable(-pad.rightThumbstick.yAxis.value), inverted: right.invertY)),
+            ("LeftTrigger", gamepadTuning.trigger(stable(pad.leftTrigger.value))),
+            ("RightTrigger", gamepadTuning.trigger(stable(pad.rightTrigger.value))),
+        ]
         if mapped {
             var pressed = Set(buttons.compactMap { button, _, name in button?.isPressed == true ? name : nil })
             for (name, button) in [("Up", pad.dpad.up), ("Down", pad.dpad.down),
@@ -469,11 +653,7 @@ final class AvoPlayerSession {
                 transport.onGamepadEvent?(["kind": "button", "control": name, "down": pressed.contains(name)])
             }
             padButtons = pressed
-            let axes = ["LeftX": pad.leftThumbstick.xAxis.value, "LeftY": -pad.leftThumbstick.yAxis.value,
-                        "RightX": pad.rightThumbstick.xAxis.value, "RightY": -pad.rightThumbstick.yAxis.value,
-                        "LeftTrigger": pad.leftTrigger.value, "RightTrigger": pad.rightTrigger.value]
-            for (name, raw) in axes {
-                let value = abs(raw) < deadZone ? 0 : Double(raw)
+            for (name, value) in axes {
                 if value != (padAxes[name] ?? 0) {
                     transport.onGamepadEvent?(["kind": "axis", "control": name, "value": value])
                 }
@@ -482,18 +662,14 @@ final class AvoPlayerSession {
             return
         }
         let mask = buttons.reduce(0) { $1.0?.isPressed == true ? $0 | (1 << $1.1) : $0 }
-        func stick(_ v: Float) -> Int { abs(v) < deadZone ? 0 : Int((v * 32767).rounded()) }
-        func trigger(_ v: Float) -> Int { v < deadZone ? 0 : Int((v * 1023).rounded()) }
         func hat(_ v: Float) -> Int { v > 0.5 ? 1 : v < -0.5 ? -1 : 0 }
-        let axes = [stick(pad.leftThumbstick.xAxis.value), stick(-pad.leftThumbstick.yAxis.value),
-                    stick(pad.rightThumbstick.xAxis.value), stick(-pad.rightThumbstick.yAxis.value),
-                    trigger(pad.leftTrigger.value), trigger(pad.rightTrigger.value),
-                    hat(pad.dpad.xAxis.value), hat(-pad.dpad.yAxis.value)]
-        let report = [mask] + axes
+        let reportAxes = axes.enumerated().map { index, axis in Int((axis.1 * (index < 4 ? 32767 : 1023)).rounded()) }
+            + [hat(pad.dpad.xAxis.value), hat(-pad.dpad.yAxis.value)]
+        let report = [mask] + reportAxes
         guard report != lastPad else { return }
         let move = lastPad?.first == mask ? -1 : nil
         lastPad = report
-        enqueue(["type": "gamepad", "buttons": mask, "axes": axes], move: move)
+        enqueue(["type": "gamepad", "buttons": mask, "axes": reportAxes], move: move)
     }
 
 }

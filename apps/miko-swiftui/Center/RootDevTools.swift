@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The "Root" tab of the advanced-tools window: root status + Verify/Revert,
 // the opt-in auto-grant toggle (D22), Magisk modules, build props (Phase 9f)
-// writable /system and system CA certificates. Slint reference: crates/miko-ui/src/root/mod.rs,
-// ui/root/root.slint (RootDevTools), props/props.slint and cacerts/cacerts.slint.
+// writable /system and system CA certificates.
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// `root.status` (crates/miko-root/src/lib.rs:status).
+/// `root.status` response.
 struct RootStatus: Decodable {
     struct Root: Decodable {
         let mode: String
@@ -20,6 +19,7 @@ struct RootStatus: Decodable {
     let root: Root
     let adb_root_allowed: Bool?
     let play_integrity: String?
+    let system_overlay: Bool?
 }
 
 /// One `root.cacert.list` row (cacerts/mod.rs:rows_of).
@@ -31,6 +31,13 @@ struct CertRow: Decodable, Identifiable {
 }
 
 struct CertList: Decodable { let certs: [CertRow] }
+
+final class RootPropertyDraft: ObservableObject {
+    @Published var editing = false
+    @Published var fields: [String: String] = [:]
+    var original: [String: String] = [:]
+    var dirty: Bool { editing && fields != original }
+}
 
 struct RootDevToolsView: View {
     @ObservedObject var model: CenterModel
@@ -48,9 +55,11 @@ struct RootDevToolsView: View {
     @State private var autoGrantSaving = false
 
     @State private var props: [String: String] = [:]
+    @State private var capabilityError = ""
+    @State private var propsReadError = ""
+    @State private var propsReadAt: Date?
     @State private var propsLoaded = false
-    @State private var propsEditing = false
-    @State private var propsDraft: [String: String] = [:]
+    @ObservedObject var draft = RootPropertyDraft()
     @State private var propsSaving = false
     @State private var propsPendingRestart = false
     @State private var propsError = ""
@@ -124,7 +133,7 @@ struct RootDevToolsView: View {
             }
             if !fullRoot {
                 DeviceToolPageGroup(t("完整 Root 功能", "Full Root tools")) {
-                    Label(t("以下功能需要完整 Root（Magisk）：自动授权、Magisk 模块、设备标识（构建属性）和系统 CA 证书。请在上方选择并设置完整 Root。",
+                    Label(t("以下功能需要完整 Root（Magisk）：自动授权、Magisk 模块、引擎标识（构建属性）和系统 CA 证书。请在上方选择并设置完整 Root。",
                             "These tools require Full Root (Magisk): auto-grant, Magisk modules, build identity, and system CA certificates. Choose and set up Full Root above."),
                           systemImage: WbIcon.rootTab)
                         .font(.caption).foregroundStyle(.secondary)
@@ -139,7 +148,7 @@ struct RootDevToolsView: View {
                     DeviceToolPageGroup(t("Magisk 模块", "Magisk modules")) {
                         modulesBlock
                     }
-                    DeviceToolPageGroup(t("设备标识（构建属性）", "Build identity")) {
+                    DeviceToolPageGroup(t("引擎标识（构建属性）", "Build identity")) {
                         propsBlock
                     }
                     if canCerts {
@@ -204,7 +213,7 @@ struct RootDevToolsView: View {
                     Button(t("刷新", "Refresh")) { load() }
                         .disabled(working)
                 }
-                if fullRoot {
+                if fullRoot || status?.root.mode == "adb" {
                     Button(t("再次验证", "Verify again")) { verify() }
                         .disabled(!running || working)
                 }
@@ -230,7 +239,7 @@ struct RootDevToolsView: View {
     }
 
     private var verifiedLabel: String {
-        guard let raw = status?.root.verified_at, let date = Snapshots.created(raw) else {
+        guard let raw = status?.root.verified_at, let date = DeviceFormatting.created(raw) else {
             return t("尚未验证", "Not verified yet")
         }
         let formatter = DateFormatter()
@@ -241,15 +250,11 @@ struct RootDevToolsView: View {
 
     // MARK: writable system
 
-    private var writableSystem: Bool { status?.root.writable_system ?? false }
+    private var writableSystem: Bool { status?.system_overlay == true }
     private var canChangeSystem: Bool {
-        guard let device, status != nil, statusError.isEmpty else { return false }
-        return WritableSystemPolicy.canChange(enabled: writableSystem,
-            mode: status?.root.mode ?? device.root.mode, api: device.image.api,
-            adbAllowed: status?.adb_root_allowed ?? !playStore,
-            available: capabilities.contains("root.writable_system"),
-            idle: !working && !statusLoading && (device.stopped || running)
-                && !model.activeJobs.contains { $0.device == id && $0.kind != "audio.inject" })
+        status != nil && statusError.isEmpty && running && !working && !statusLoading
+            && capabilities.contains("root.system_write")
+            && !model.activeJobs.contains { $0.device == id && $0.kind != "audio.inject" }
     }
 
     private var writableSystemBlock: some View {
@@ -257,28 +262,27 @@ struct RootDevToolsView: View {
             LabeledContent(t("分区状态", "Status"),
                            value: status == nil || !statusError.isEmpty
                            ? t("状态未知", "Status unknown")
-                           : (writableSystem ? t("已启用写入", "Write access enabled") : t("只读", "Read-only")))
-            Text(t("Shell Root 设备可启用 /system 写入，需要 Android 12（API 31）及以上且镜像支持 adb root。Magisk 设备请通过模块修改系统文件。",
-                   "Enable /system writes on Shell Root devices with Android 12 (API 31) or later and an image that supports adb root. Use modules for system changes on Magisk devices."))
+                           : (!running ? t("启动引擎后查看", "Start the engine to check") :
+                              (writableSystem ? t("覆盖层可写", "Overlay writable") :
+                               (status?.system_overlay == false ? t("覆盖层只读", "Overlay read-only") : t("原始系统只读", "Original system read-only")))))
+            Text(t("需要运行中的可调试镜像支持 adb root。首次启用可能需要重启后再次点击；以后每次重启后，覆盖层默认只读，需再次启用写入。",
+                   "Requires a running debuggable image with adb root. The first setup may require a restart and another click. After later restarts, the overlay is read-only until writes are enabled again."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if capabilitiesLoaded && !capabilities.contains("root.writable_system") {
+            if capabilitiesLoaded && !capabilities.contains("root.system_write") {
                 Text(t("当前后台不支持系统分区写入，请更新后台。", "Update the daemon to manage system write access."))
                     .font(.caption).foregroundStyle(.secondary)
             }
             DeviceToolActions {
-                Button(writableSystem ? t("恢复只读…", "Restore read-only…") : t("启用系统写入…", "Enable system writes…")) {
-                    let enable = !writableSystem
-                    let effect = running
-                        ? t("设备将立即冷启动。请先保存应用和游戏进度。", "The device will cold boot now. Save app and game progress first.")
-                        : t("更改会在下次启动时生效，并使用冷启动。", "The change applies on the next start, using a cold boot.")
-                    pending = .init(kind: .writableSystem(enable),
-                        title: enable ? t("启用系统写入？", "Enable system writes?") : t("恢复系统分区只读？", "Restore read-only system?"),
-                        detail: (enable
-                            ? t("允许修改 /system 中的文件。", "Allow changes to files in /system.")
-                            : t("将移除系统写入覆盖层，恢复原始只读系统；覆盖层中的系统修改将丢弃。", "Remove the system overlay and restore the stock read-only system. System changes in the overlay will be discarded.")) + " " + effect)
+                Button(t("启用系统写入…", "Enable system writes…")) {
+                    pending = .init(kind: .writableSystem(true), title: t("启用系统写入？", "Enable system writes?"),
+                        detail: t("允许修改系统分区。首次启用可能需要重启引擎并再次点击。", "Allow changes to system partitions. The first setup may require a restart and another click."))
                 }
-                .disabled(!canChangeSystem)
+                .disabled(!canChangeSystem || writableSystem)
                 .accessibilityIdentifier("root-writable-system")
+                Button(t("恢复原始系统…", "Restore original system…"), role: .destructive) {
+                    pending = .init(kind: .writableSystem(false), title: t("恢复原始系统？", "Restore original system?"),
+                        detail: t("重启后移除系统覆盖层，覆盖层中的所有系统修改将丢失。", "Restarting removes the system overlay and discards all changes in it."))
+                }.disabled(!canChangeSystem || status?.system_overlay == nil)
             }
         }
     }
@@ -299,9 +303,9 @@ struct RootDevToolsView: View {
     private var autoGrantHint: String {
         if !canAutoGrant { return t("需要更新 miko 后台才支持自动授权。", "Needs a newer miko daemon.") }
         if autoGrant {
-            return t("开启：所有请求 Root 的应用都会直接获得权限，不再弹出询问。", "On: every app that asks gets root without a prompt.")
+            return t("开启：新的 Root 请求会自动获准；已有授权记录保持不变。", "On: new Root requests are automatically allowed; existing decisions stay in effect.")
         }
-        return t("关闭：应用请求 Root 时会弹出询问。adb shell 始终已授权。", "Off: apps ask and you tap Grant. adb shell is always granted.")
+        return t("关闭：新的 Root 请求由 Magisk 处理；已有授权记录保持不变。", "Off: Magisk handles new Root requests; existing decisions stay in effect.")
     }
 
     private func setAutoGrant(_ value: Bool) {
@@ -326,7 +330,7 @@ struct RootDevToolsView: View {
 
     private var modulesBlock: some View {
         VStack(alignment: .leading, spacing: WbSpace.sm) {
-            Text(t("卸载模块请在 Magisk 应用中操作，然后重启设备。", "Remove modules in the Magisk app, then restart the device."))
+            Text(t("卸载模块请在 Magisk 应用中操作，然后重启引擎。", "Remove modules in the Magisk app, then restart the engine."))
                 .font(.caption).foregroundStyle(.secondary)
             DeviceToolActions {
                 Button(t("在 Magisk 中管理模块", "Manage modules in Magisk")) {
@@ -338,8 +342,8 @@ struct RootDevToolsView: View {
                     model.openGame(id)
                 }
                 .disabled(!running || working)
-                Button(t("安装模块…", "Install module…")) { choose(["zip"]) { pending = .init(kind: .installModule($0), title: t("安装模块？", "Install module?"), detail: t("将安装 \($0.lastPathComponent) 并重启设备。请先保存游戏进度。", "Install \($0.lastPathComponent) and reboot the device. Save your game first.")) } }
-                    .disabled(!running || working)
+                Button(t("安装模块…", "Install module…")) { choose(["zip"]) { pending = .init(kind: .installModule($0), title: t("安装模块？", "Install module?"), detail: t("将安装 \($0.lastPathComponent) 并重启引擎。请先保存游戏进度。", "Install \($0.lastPathComponent) and reboot the engine. Save your game first.")) } }
+                    .disabled(!running || working || !capabilities.contains("root.module.install"))
             }
         }
     }
@@ -348,14 +352,19 @@ struct RootDevToolsView: View {
 
     private var propsBlock: some View {
         VStack(alignment: .leading, spacing: WbSpace.sm) {
-            if !capabilitiesLoaded {
+            if !capabilityError.isEmpty || !propsReadError.isEmpty {
+                Text([capabilityError, propsReadError].filter { !$0.isEmpty }.joined(separator: "\n"))
+                    .foregroundStyle(WbColor.negative).textSelection(.enabled)
+                if let propsReadAt { Text(propsSummary + " · " + propsReadAt.formatted()).font(.caption) }
+                Button(t("重新读取", "Retry"), action: load)
+            } else if !capabilitiesLoaded {
                 HStack { ProgressView().controlSize(.small); Text(t("正在检查后台能力…", "Checking daemon capabilities…")).font(.caption).foregroundStyle(.secondary) }
             } else if !canProps {
                 Text(t("需要更新 miko 后台才支持修改构建属性。", "Needs a newer miko daemon to edit build props."))
                     .font(.caption).foregroundStyle(.secondary)
             } else if !propsLoaded && props.isEmpty {
                 HStack { ProgressView().controlSize(.small); Text(t("正在读取属性…", "Loading properties…")).font(.caption).foregroundStyle(.secondary) }
-            } else if !propsEditing {
+            } else if !draft.editing {
                 Text(propsSummary).wbFont(WbType.body).lineLimit(2).textSelection(.enabled)
                 if propsPendingRestart {
                     HStack(spacing: WbSpace.sm) {
@@ -369,8 +378,9 @@ struct RootDevToolsView: View {
                 }
                 DeviceToolActions {
                     Button(t("编辑…", "Edit…")) {
-                        propsDraft = props
-                        propsEditing = true
+                        draft.original = props
+                        draft.fields = props
+                        draft.editing = true
                         propsError = ""
                     }
                     .disabled(working)
@@ -380,8 +390,8 @@ struct RootDevToolsView: View {
                     DeviceToolForm {
                         ForEach(Self.propFields, id: \.self) { field in
                             TextField(propLabel(field), text: Binding(
-                                get: { propsDraft[field] ?? "" },
-                                set: { propsDraft[field] = $0 }), prompt: Text(propPlaceholder(field)))
+                                get: { draft.fields[field] ?? "" },
+                                set: { draft.fields[field] = $0 }), prompt: Text(propPlaceholder(field)))
                                 .textFieldStyle(.roundedBorder)
                                 .accessibilityLabel(propLabel(field))
                                 .disabled(propsSaving)
@@ -396,13 +406,13 @@ struct RootDevToolsView: View {
                     }
                     HStack(spacing: WbSpace.sm) {
                         Button(propsSaving ? t("正在保存…", "Saving…") : t("保存", "Save")) {
-                            pending = .init(kind: .saveProps(trimmedProps(propsDraft), reset: false),
-                                            title: t("保存设备标识？", "Save build identity?"),
+                            pending = .init(kind: .saveProps(trimmedProps(draft.fields), reset: false),
+                                            title: t("保存引擎标识？", "Save build identity?"),
                                             detail: t("之后的下一次启动会执行冷启动。请先保存游戏进度。",
                                                       "The next start will be a cold boot. Save your game first."))
                         }
                         .buttonStyle(.borderedProminent).tint(WbColor.accent).disabled(propsSaving)
-                        Button(t("取消", "Cancel")) { propsEditing = false; propsError = "" }
+                        Button(t("取消", "Cancel")) { draft.editing = false; propsError = "" }
                             .buttonStyle(WbPillButtonStyle())
                             .disabled(propsSaving)
                         Spacer()
@@ -436,7 +446,7 @@ struct RootDevToolsView: View {
         case "model": return t("型号", "Model")
         case "brand": return t("品牌", "Brand")
         case "manufacturer": return t("制造商", "Manufacturer")
-        case "device": return t("设备代号", "Device")
+        case "device": return t("Android 代号", "Android codename")
         case "fingerprint": return t("指纹", "Fingerprint")
         default: return t("安全补丁", "Security patch")
         }
@@ -472,8 +482,8 @@ struct RootDevToolsView: View {
                         Button(t("移除", "Remove")) {
                             pending = .init(kind: .removeCert(cert.file),
                                             title: t("移除证书？", "Remove certificate?"),
-                                            detail: t("将移除 \(cert.file) 并重启设备。请先保存游戏进度。",
-                                                      "Remove \(cert.file) and reboot the device. Save your game first."))
+                                            detail: t("将移除 \(cert.file) 并重启引擎。请先保存游戏进度。",
+                                                      "Remove \(cert.file) and reboot the engine. Save your game first."))
                         }
                         .buttonStyle(WbPillButtonStyle())
                         .controlSize(.small)
@@ -498,8 +508,8 @@ struct RootDevToolsView: View {
                 Button(t("添加…", "Add…")) { choose(["pem", "crt", "cer", "der"]) { url in
                     pending = .init(kind: .installCert(url),
                                     title: t("信任此证书？", "Trust this certificate?"),
-                                    detail: t("将信任 \(url.lastPathComponent) 并重启设备。请先保存游戏进度。",
-                                              "Trust \(url.lastPathComponent) and reboot the device. Save your game first."))
+                                    detail: t("将信任 \(url.lastPathComponent) 并重启引擎。请先保存游戏进度。",
+                                              "Trust \(url.lastPathComponent) and reboot the engine. Save your game first."))
                 } }
                 .disabled(!running || working || certsBusy)
             }
@@ -512,13 +522,13 @@ struct RootDevToolsView: View {
     }
 
     private var certsHint: String {
-        if !running { return t("启动设备后才能添加或移除 CA 证书。", "Start the device to add or remove CA certificates.") }
+        if !running { return t("启动引擎后才能添加或移除 CA 证书。", "Start the engine to add or remove CA certificates.") }
         if certs.isEmpty {
-            return t("把 Burp 或 mitmproxy 的 CA 证书信任为系统证书。添加或移除会重启设备。",
-                     "Trust Burp's or mitmproxy's CA as a system certificate. Adding or removing one restarts the device.")
+            return t("把 Burp 或 mitmproxy 的 CA 证书信任为系统证书。添加或移除会重启引擎。",
+                     "Trust Burp's or mitmproxy's CA as a system certificate. Adding or removing one restarts the engine.")
         }
-        return t("应用会把这些证书当作系统证书信任。添加或移除会重启设备。",
-                 "Apps trust these as system certificates. Adding or removing one restarts the device.")
+        return t("应用会把这些证书当作系统证书信任。添加或移除会重启引擎。",
+                 "Apps trust these as system certificates. Adding or removing one restarts the engine.")
     }
 
     // MARK: actions
@@ -544,21 +554,25 @@ struct RootDevToolsView: View {
         model.call("commands.list") { result in
             capabilitiesLoaded = true
             if case .success(let value) = result {
+                capabilityError = ""
                 capabilities = Self.commandIDs(value)
+                if canProps { loadProperties() } else { propsReadError = "" }
                 if canCerts, running, fullRoot { loadCerts() }
-            }
+            } else if case .failure(let error) = result { capabilityError = model.readable(error); capabilitiesLoaded = false }
         }
+    }
+
+    private func loadProperties() {
         model.call("device.props.get", ["device": id]) { result in
             switch result {
             case .success(let value):
-                if let object = value as? [String: Any], let raw = object["props"] as? [String: Any] {
-                    props = raw.reduce(into: [:]) { out, item in
-                        if let text = item.value as? String { out[item.key] = text }
-                    }
-                }
+                guard let object = value as? [String: Any], let raw = object["props"] as? [String: Any] else { propsReadError = t("属性格式无效。", "Invalid property response."); return }
+                props = raw.compactMapValues { $0 as? String }
+                propsPendingRestart = (value as? [String: Any])?["restart_required"] as? Bool ?? false
                 propsLoaded = true
-            case .failure:
-                propsLoaded = true
+                propsReadError = ""; propsReadAt = Date()
+            case .failure(let error):
+                propsReadError = model.readable(error)
             }
         }
     }
@@ -636,14 +650,13 @@ struct RootDevToolsView: View {
         switch action.kind {
         case .writableSystem(let enabled):
             guard canChangeSystem else { return }
-            let restart = running
-            run("root.writable_system", ["enabled": enabled], restart: restart)
+            setSystemWrite(enabled)
         case .installModule(let url):
-            run("root.module.install", ["device": id, "path": url.path], restart: true)
+            run("root.module.install", ["device": id, "path": url.path]) { model.restart(id) }
         case .installCert(let url):
-            run("root.cacert.install", ["device": id, "path": url.path], restart: true) { loadCerts() }
+            run("root.cacert.install", ["device": id, "path": url.path]) { model.restart(id) }
         case .removeCert(let file):
-            run("root.cacert.remove", ["device": id, "cert": file], restart: true) { loadCerts() }
+            run("root.cacert.remove", ["device": id, "cert": file]) { model.restart(id) }
         case .saveProps(let values, let reset):
             propsSaving = true
             propsError = ""
@@ -652,17 +665,37 @@ struct RootDevToolsView: View {
                 switch result {
                 case .success:
                     props = values
-                    propsEditing = false
+                    draft.editing = false
                     propsPendingRestart = running
                     statusText = reset
                         ? t("已恢复镜像默认值。", "Restored the stock values.")
-                        : t("设备标识已保存。", "Build identity saved.")
+                        : t("引擎标识已保存。", "Build identity saved.")
                     if propsPendingRestart {
                         statusText += t("重启后生效。", " Restart to apply it.")
                     }
                 case .failure(let error):
                     propsError = OperationMessages.error(error.localizedDescription, language: model.language)
                 }
+            }
+        }
+    }
+
+    private func setSystemWrite(_ enabled: Bool) {
+        working = true
+        statusText = t("正在处理…", "Working…")
+        errorText = ""
+        model.call("root.system_write", ["device": id, "enabled": enabled]) { result in
+            working = false
+            switch result {
+            case .success(let value):
+                let restart = (value as? [String: Any])?["restart_required"] as? Bool == true
+                statusText = restart
+                    ? (enabled ? t("请重启引擎，然后再次点击启用系统写入。", "Restart the engine, then enable system writes again.") : t("请重启引擎以恢复原始系统。", "Restart the engine to restore the original system."))
+                    : t("系统写入已启用。", "System writes enabled.")
+                load()
+            case .failure(let error):
+                statusText = ""
+                errorText = OperationMessages.error(error.localizedDescription, language: model.language)
             }
         }
     }
@@ -681,11 +714,12 @@ struct RootDevToolsView: View {
         }) { result in
             working = false
             switch result {
-            case .success:
+            case .success(let value):
                 statusText = t("操作完成。", "Completed.")
                 model.refresh()
                 load()
-                then?()
+                let needsRestart = (value as? [String: Any])?["restart_required"] as? Bool ?? true
+                if needsRestart { then?() }
                 if restart { model.reconnectAfterRestart(id) }
             case .failure(let error):
                 statusText = ""
@@ -700,7 +734,7 @@ struct RootDevToolsView: View {
     private func choose(_ types: [String], done: @escaping (URL) -> Void) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = types.compactMap { UTType(filenameExtension: $0) }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
         done(url)
     }
 }

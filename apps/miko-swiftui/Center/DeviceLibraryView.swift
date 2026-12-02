@@ -3,61 +3,10 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// System sidebar material and selection follow the user's macOS appearance.
-struct DeviceLibrarySidebar: View {
-    @ObservedObject var model: CenterModel
-
-    var body: some View {
-        VStack(spacing: 12) {
-            LibrarySearchField(model: model)
-                .frame(height: 30).padding(.horizontal, 12).padding(.top, 12)
-            NativeDeviceLibraryList(model: model)
-            .padding(.horizontal, 12)
-            .overlay {
-                if !model.deviceListLoaded {
-                    ProgressView().controlSize(.small)
-                } else if !model.deviceQuery.isEmpty && model.filteredDevices.isEmpty {
-                    VStack(spacing: 10) {
-                        Text(model.text("没有匹配的设备", "No matching devices")).font(.callout).foregroundStyle(.secondary)
-                        Button(model.text("清除搜索", "Clear search")) { model.deviceQuery = "" }
-                    }
-                }
-            }
-            HStack {
-                Button { model.present(.settings) } label: {
-                    Label(model.text("设置", "Settings"), systemImage: "gearshape")
-                }.buttonStyle(.borderless)
-                Spacer()
-                Text("⌘,").foregroundStyle(.tertiary)
-            }
-            .font(.system(size: 13))
-            .padding(.horizontal, 18).padding(.bottom, 18)
-        }
-        .frame(maxHeight: .infinity)
-    }
-}
-
-/// The device search keeps its existing focus/overlay policy on the shared control.
-struct LibrarySearchField: View {
-    @ObservedObject var model: CenterModel
-    private var enabled: Bool { model.sidebarVisible && !model.isEmptyDeviceLibrary }
-    private var canFocus: Bool {
-        enabled && !model.paletteOpen && model.sheet == nil && !model.tasksOpen
-    }
-    var body: some View {
-        NativeSearchField(text: $model.deviceQuery,
-                          placeholder: model.text("搜索设备", "Search devices"),
-                          identifier: "device-search",
-                          focusRequest: model.searchFocusRequest,
-                          canFocus: { canFocus })
-            .disabled(!enabled)
-    }
-}
-
 struct DeviceOverviewView: View {
     @ObservedObject var model: CenterModel
     let device: Device
-    var showApps: () -> Void
+    @State private var showAllApps = false
     @State private var advancedExpanded = false
     @State private var appQuery = ""
     @State private var apkTargeted = false
@@ -91,7 +40,7 @@ struct DeviceOverviewView: View {
                         }
                     }
                     if model.detailsLoading && details == nil {
-                        ProgressView(t("正在读取设备详情…", "Loading device details…")).controlSize(.small)
+                        ProgressView(t("正在读取引擎详情…", "Loading engine details…")).controlSize(.small)
                     }
                     if geometry.size.width >= 920 {
                         HStack(alignment: .top, spacing: 20) {
@@ -99,8 +48,8 @@ struct DeviceOverviewView: View {
                             mainColumn.frame(maxWidth: .infinity)
                         }
                     } else {
-                        informationColumn
                         mainColumn
+                        informationColumn
                     }
                 }
                 .padding(geometry.size.width >= 860 ? 32 : 24)
@@ -112,10 +61,10 @@ struct DeviceOverviewView: View {
 
     private var header: some View {
         HStack(alignment: .top, spacing: 20) {
-            DevicePreview(model: model, device: device, width: 64, height: 110)
+            DevicePreview(model: model, device: device, width: 64, height: 64)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 10) {
-                Text(device.name).font(.system(size: 30, weight: .bold)).lineLimit(2).textSelection(.enabled).help(device.name)
+                Text(model.engineDisplayName(device)).font(.windowHeading).lineLimit(2).textSelection(.enabled).help(model.engineDisplayName(device))
                 ActionFlowLayout(spacing: 8) {
                     overviewBadge(device.statusText(language: model.language),
                                   symbol: "circle.fill", color: statusTone.color)
@@ -126,26 +75,22 @@ struct DeviceOverviewView: View {
                         overviewBadge(rootBadgeText, symbol: "checkmark.seal", color: .purple)
                     }
                 }
-                Text(device.profileLabel)
-                    .font(.system(size: 13)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
                 ActionFlowLayout(spacing: 8) {
                     primaryAction
-                    Button(t("设备配置", "Device settings"), systemImage: "slider.horizontal.3") {
-                        model.presentDeviceSheet(.edit, device: device.id)
-                    }.buttonStyle(WbPillButtonStyle()).controlSize(.large)
+                    Button(t("引擎配置", "Engine settings"), systemImage: "slider.horizontal.3") {
+                        let manager = model.engineManagementWindow?.window
+                        model.presentDeviceSettings(device.id, relativeTo: manager?.attachedSheet ?? manager)
+                    }.buttonStyle(WbPillButtonStyle()).controlSize(.regular)
                         .disabled(details == nil || model.busy.contains(device.id))
-                    Button(t("共享文件夹", "Shared folder"), systemImage: "folder") {
-                        if model.selected != device.id { model.select(device.id) }
-                        model.present(.folderSync)
-                    }.buttonStyle(WbPillButtonStyle()).controlSize(.large)
+                    Button(t("打开引擎窗口", "Open engine window"), systemImage: "macwindow") {
+                        model.focusOrOpenDeviceWindow(device.id)
+                    }.buttonStyle(WbPillButtonStyle()).controlSize(.regular)
                     Button(t("工具箱", "Toolbox"), systemImage: "wrench.and.screwdriver") {
                         model.openAdvanced(device.id, name: device.name)
-                    }.buttonStyle(WbPillButtonStyle()).controlSize(.large)
-                    DeviceMoreButton(model: model, device: device)
+                    }.buttonStyle(WbPillButtonStyle()).controlSize(.regular)
+                    EngineActionsButton(model: model, device: device)
                         .frame(width: 34, height: 32)
                 }.padding(.top, 4)
-                if device.running || model.recording.contains(device.id) { mediaActions }
             }.frame(maxWidth: .infinity, alignment: .leading)
 
         }
@@ -169,18 +114,18 @@ struct DeviceOverviewView: View {
             .background(color.opacity(0.1), in: Capsule())
     }
     @ViewBuilder private var primaryAction: some View {
-        switch DeviceOverviewPrimaryAction(state: device.status.state) {
+        switch model.isStartingDevice(device.id) ? .cancelStart : DeviceOverviewPrimaryAction(state: device.status.state) {
         case .stop:
             Button(t("停止", "Stop"), systemImage: "stop") { model.stop(device.id) }
-                .buttonStyle(.borderedProminent).controlSize(.large).tint(WbColor.accent)
+                .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
                 .disabled(model.busy.contains(device.id))
         case .start:
             Button(t("启动", "Start"), systemImage: "play") { model.start(device.id) }
-                .buttonStyle(.borderedProminent).controlSize(.large).tint(WbColor.accent)
+                .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
                 .disabled(model.busy.contains(device.id))
         case .cancelStart:
             Button(t("取消启动", "Cancel start")) { model.stop(device.id) }
-                .buttonStyle(WbPillButtonStyle()).controlSize(.large).disabled(model.busy.contains(device.id))
+                .buttonStyle(WbPillButtonStyle()).controlSize(.regular).disabled(!model.canCancelStart(device.id))
         case .progress:
             ProgressView().controlSize(.small)
         }
@@ -188,6 +133,16 @@ struct DeviceOverviewView: View {
 
     private var mainColumn: some View {
         VStack(spacing: 20) {
+            OverviewInfoCard(title: t("文件与媒体", "Files & media"), compact: true) {
+                HStack {
+                    Button(t("共享文件夹", "Shared folder"), systemImage: "folder") {
+                        let manager = model.engineManagementWindow?.window
+                        model.openSharedFolder(device.id, relativeTo: manager?.attachedSheet ?? manager)
+                    }
+                    Spacer()
+                }
+                if device.running || model.recording.contains(device.id) { mediaActions }
+            }
             installedAppsCard
         }
     }
@@ -208,8 +163,8 @@ struct DeviceOverviewView: View {
                     appSearch
                 }
             }
-            if !device.running {
-                emptyState("square.grid.2x2", t("启动设备后查看已安装应用。", "Start the device to see installed apps."))
+            if !device.running && model.apps.isEmpty {
+                emptyState("square.grid.2x2", t("启动引擎后查看已安装应用。", "Start the engine to see installed apps."))
             } else if model.appsLoading {
                 ProgressView(t("正在读取应用…", "Loading apps…")).frame(maxWidth: .infinity, minHeight: 110)
             } else if let error = model.appsError {
@@ -223,23 +178,27 @@ struct DeviceOverviewView: View {
             } else {
                 appsGrid
                 if filteredApps.count > 6 {
-                    Text(t("显示前 6 个应用，可在管理应用中查看全部。", "Showing the first 6 apps. Open Manage apps to see all."))
-                        .font(.caption).foregroundStyle(.secondary)
+                    Button(showAllApps ? t("收起应用列表", "Show fewer apps") : t("查看全部 \(filteredApps.count) 个应用", "Show all \(filteredApps.count) apps")) {
+                        showAllApps.toggle()
+                    }.buttonStyle(.link)
                 }
             }
             if device.running, let note = model.appsNote {
                 Text(note).font(.caption).foregroundStyle(.secondary)
             }
-            if device.running {
+            if device.running || !model.apps.isEmpty {
                 HStack(alignment: .center, spacing: 12) {
-                    Label(t("拖入安装包即可安装", "Drop an app package to install"), systemImage: "shippingbox")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .help("APK · XAPK · APKM · APKS")
+                    if device.running {
+                        Label(t("拖入安装包即可安装", "Drop an app package to install"), systemImage: "shippingbox")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help("APK · XAPK · APKM · APKS")
+                    }
                     Spacer(minLength: 0)
-                    Button(t("管理应用", "Manage apps"), action: showApps)
-                        .buttonStyle(.borderless)
-                        .accessibilityIdentifier("overview-manage-apps")
+                    if device.running {
+                        Button(t("刷新应用", "Refresh apps"), systemImage: WbIcon.refresh) { model.load(device.id) }
+                            .buttonStyle(.borderless).disabled(model.appsLoading)
+                    }
                 }
             }
         }
@@ -249,7 +208,7 @@ struct DeviceOverviewView: View {
     }
     private var appsGrid: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 20)], spacing: 0) {
-            ForEach(Array(filteredApps.prefix(6))) { app in
+            ForEach(showAllApps ? filteredApps : Array(filteredApps.prefix(6))) { app in
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         WbAppIcon(symbol: WbIcon.appEmpty, imagePath: app.icon, size: 36)
@@ -257,10 +216,16 @@ struct DeviceOverviewView: View {
                             Text(app.name).font(.system(size: 13, weight: .semibold)).lineLimit(1).help(app.name)
                             Text(app.package).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).help(app.package)
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                        Button { model.launch(app, device: device.id) } label: { Image(systemName: "play") }
-                            .buttonStyle(WbPillButtonStyle()).disabled(!canOperate)
+                        Button { model.openSeparateAppWindow(app, device: device.id) } label: { Image(systemName: "play") }
+                            .buttonStyle(WbPillButtonStyle()).disabled(model.busy.contains(device.id))
                             .help(t("启动", "Launch") + " " + app.name)
                             .accessibilityLabel(t("启动", "Launch") + " " + app.name)
+                        Menu {
+                            Button(t("键位设置…", "Key Mapping…")) { model.avoAppWindows.openMapping(app, device: device.id) }
+                            Button(t("卸载…", "Uninstall…"), role: .destructive) { model.uninstallLibraryApp(app, device: device) }
+                        } label: {
+                            Label(t("管理 \(app.name)", "Manage \(app.name)"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(model.busy.contains(device.id))
                     }.padding(.vertical, 10)
                     Divider()
                 }
@@ -270,38 +235,23 @@ struct DeviceOverviewView: View {
     private var appsHeading: some View {
         HStack(spacing: 8) {
             Text(t("已安装应用", "Installed apps")).font(.system(size: 13, weight: .semibold))
-            if device.running && !model.appsLoading && model.appsError == nil {
+            if (device.running || !model.apps.isEmpty) && !model.appsLoading && model.appsError == nil {
                 Text("\(model.apps.count)").font(.system(size: 12)).foregroundStyle(.secondary)
             }
         }.fixedSize()
     }
     private var appSearch: some View {
         NativeSearchField(text: $appQuery, placeholder: t("搜索应用", "Search apps"), identifier: "overview-app-search")
-            .frame(height: 30).disabled(!device.running || model.appsLoading)
+            .frame(height: 30).disabled((!device.running && model.apps.isEmpty) || model.appsLoading)
     }
     private var installButton: some View {
         Button(t("安装 APK", "Install APK"), systemImage: "square.and.arrow.down") {
             model.chooseFile(device: device.id, apk: true)
-        }.buttonStyle(WbPillButtonStyle()).controlSize(.large).disabled(!canOperate)
+        }.buttonStyle(WbPillButtonStyle()).controlSize(.large).disabled(model.busy.contains(device.id))
             .accessibilityIdentifier("overview-install-apk")
     }
     private func receiveAPK(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first else { return false }
-        guard canOperate else {
-            model.showError(t("请先启动设备，并等待当前操作完成。", "Start the device and wait for its current operation to finish."))
-            return true
-        }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
-            DispatchQueue.main.async {
-                guard let url, url.isFileURL, PlayerDrop.isPackage(url) else {
-                    model.showError(t("请选择 APK、XAPK、APKM 或 APKS 安装包。", "Choose an APK, XAPK, APKM or APKS file.")); return
-                }
-                guard canOperate, model.selected == device.id else { return }
-                model.operation("file.install", id: device.id, params: ["apk": url.path, "replace": true])
-            }
-        }
-        return true
+        model.receiveAppPackages(providers, preferredDevice: device.id)
     }
     private var mediaActions: some View {
         ActionFlowLayout(spacing: 16) {
@@ -317,7 +267,7 @@ struct DeviceOverviewView: View {
         .accessibilityIdentifier("overview-media-actions")
     }
     private var deviceInformationCard: some View {
-        OverviewInfoCard(title: t("设备信息", "Device information"), compact: true) {
+        OverviewInfoCard(title: t("引擎信息", "Engine information"), compact: true) {
             infoRow("Android", device.androidVersion)
             Divider()
             infoRow("CPU", t("\(hardware.cores) 核", "\(hardware.cores) cores"))
@@ -361,7 +311,7 @@ struct DeviceOverviewView: View {
             }
             infoRow(t("上次启动", "Last started"), model.sessionStarted(device) ?? "—")
             infoRow(t("控制状态", "Control"), model.busyHolder(for: device.id)
-                    ?? (model.players[device.id] != nil ? t("设备窗口已打开", "Device window open") : t("设备中心", "Device Center")))
+                    ?? (model.players[device.id] != nil ? t("引擎窗口已打开", "Device window open") : t("应用中心", "App Center")))
         }.padding(.top, 14)
     }
 }
@@ -375,254 +325,7 @@ private struct OverviewInfoCard<Content: View>: View {
             if !title.isEmpty { Text(title).font(.system(size: 13, weight: .semibold)).padding(.bottom, 4) }
             content()
         }
-        .padding(compact ? 12 : 16)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .modifier(WbCardMaterial())
-    }
-}
-
-/// AppKit owns selection emphasis, arrow keys, type-to-select and accessibility.
-struct NativeDeviceLibraryList: NSViewRepresentable {
-    @ObservedObject var model: CenterModel
-    func makeCoordinator() -> Coordinator { Coordinator(model: model) }
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
-        scroll.identifier = .init("miko-device-list")
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        let table = NSTableView()
-        let column = NSTableColumn(identifier: .init("device"))
-        table.addTableColumn(column)
-        table.headerView = nil
-        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        table.style = .sourceList
-        table.backgroundColor = .clear
-        table.rowHeight = 54
-        table.intercellSpacing = .zero
-        table.allowsEmptySelection = true
-        table.allowsMultipleSelection = false
-        table.delegate = context.coordinator
-        table.dataSource = context.coordinator
-        table.target = context.coordinator
-        table.doubleAction = #selector(Coordinator.openDevice(_:))
-        table.setAccessibilityLabel(model.text("设备", "Devices"))
-        table.setAccessibilityIdentifier("library-devices")
-        scroll.documentView = table
-        context.coordinator.update(table)
-        return scroll
-    }
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        if let table = scroll.documentView as? NSTableView { context.coordinator.update(table) }
-    }
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? 232, height: proposal.height ?? 0)
-    }
-    final class Coordinator: NSObject, NSTableViewDelegate, NSTableViewDataSource {
-        let model: CenterModel
-        private var devices: [Device] = []
-        private var updating = false
-        private var language = -1
-        private var thumbnailIDs: [String: ObjectIdentifier] = [:]
-        init(model: CenterModel) { self.model = model }
-        func update(_ table: NSTableView) {
-            updating = true
-            defer { updating = false }
-            let currentThumbnailIDs = model.deviceThumbnails.mapValues { ObjectIdentifier($0) }
-            if devices != model.filteredDevices || language != model.language || thumbnailIDs != currentThumbnailIDs {
-                devices = model.filteredDevices; language = model.language
-                thumbnailIDs = currentThumbnailIDs
-                table.reloadData()
-            }
-            let selected = model.showingAllDevices ? 0 : devices.firstIndex { $0.id == model.selected }.map { $0 + 2 }
-            if let selected, table.selectedRow != selected {
-                table.selectRowIndexes(IndexSet(integer: selected), byExtendingSelection: false)
-                if table.visibleRect.height > 0 { table.scrollRowToVisible(selected) }
-            } else if selected == nil { table.deselectAll(nil) }
-            table.setAccessibilityLabel(model.text("设备", "Devices"))
-        }
-        func numberOfRows(in tableView: NSTableView) -> Int { devices.count + 2 }
-        func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
-            if row == 0 { return model.text("全部设备", "All devices") }
-            return row == 1 ? nil : devices[row - 2].name
-        }
-        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-            if row == 0 {
-                let cell = (tableView.makeView(withIdentifier: .init("library-all"), owner: nil) as? LibraryAllDevicesCell) ?? LibraryAllDevicesCell()
-                cell.configure(title: model.text("全部设备", "All devices"))
-                return cell
-            }
-            if row == 1 {
-                let cell = (tableView.makeView(withIdentifier: .init("library-heading"), owner: nil) as? LibraryDeviceHeadingCell) ?? LibraryDeviceHeadingCell()
-                cell.configure(title: model.text("设备", "Devices"), addTitle: model.text("新建设备", "New device"), target: self)
-                return cell
-            }
-            let cell = (tableView.makeView(withIdentifier: .init("library-device"), owner: nil) as? LibraryDeviceCell) ?? LibraryDeviceCell()
-            cell.configure(devices[row - 2], language: language, thumbnail: model.deviceThumbnails[devices[row - 2].id])
-            return cell
-        }
-        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-            LibraryRowView(model: model)
-        }
-        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { row == 0 ? 36 : row == 1 ? 48 : 54 }
-        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { row != 1 }
-        func tableViewSelectionDidChange(_ notification: Notification) {
-            guard !updating, let table = notification.object as? NSTableView else { return }
-            if table.selectedRow == 0 {
-                model.showAllDevices()
-                return
-            }
-            let index = table.selectedRow - 2
-            guard devices.indices.contains(index) else {
-                model.setDeviceSelection(nil)
-                return
-            }
-            let id = devices[index].id
-            if id != model.selected { model.select(id) }
-        }
-        @objc func openDevice(_ table: NSTableView) {
-            let index = table.clickedRow - 2
-            guard devices.indices.contains(index) else { return }
-            model.focusOrOpenDeviceWindow(devices[index].id)
-        }
-        @objc func addDevice() { model.present(.newDevice) }
-    }
-}
-
-/// A Miko panel is still part of the library's active context even while it
-/// owns keyboard focus. Keep the native source-list selection emphasized in
-/// that case; losing application activation retains normal system behavior.
-private final class LibraryRowView: NSTableRowView {
-    private weak var model: CenterModel?
-    init(model: CenterModel) { self.model = model; super.init(frame: .zero) }
-    required init?(coder: NSCoder) { nil }
-    override var isEmphasized: Bool {
-        get {
-            let panelOpen = model.map { $0.paletteOpen || $0.tasksOpen || $0.sheet == .newDevice ||
-                                       $0.sheet == .folderSync || $0.sheet == .edit || $0.sheet == .imageManagement } ?? false
-            return super.isEmphasized || (NSApp.isActive && panelOpen)
-        }
-        set { super.isEmphasized = newValue }
-    }
-}
-
-private final class LibraryDeviceHeadingCell: NSTableCellView {
-    private let heading = NSTextField(labelWithString: "")
-    private let add = NSButton()
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        identifier = .init("library-heading")
-        let divider = NSBox()
-        divider.boxType = .separator
-        heading.font = .systemFont(ofSize: 12, weight: .semibold)
-        heading.textColor = .secondaryLabelColor
-        add.isBordered = false
-        add.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
-        add.action = #selector(NativeDeviceLibraryList.Coordinator.addDevice)
-        for view in [divider, heading, add] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            divider.leadingAnchor.constraint(equalTo: leadingAnchor),
-            divider.trailingAnchor.constraint(equalTo: trailingAnchor),
-            divider.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            heading.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            heading.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
-            add.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            add.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
-            add.widthAnchor.constraint(equalToConstant: 24),
-            add.heightAnchor.constraint(equalToConstant: 24)
-        ])
-    }
-    required init?(coder: NSCoder) { nil }
-    func configure(title: String, addTitle: String, target: AnyObject) {
-        heading.stringValue = title
-        add.target = target
-        add.toolTip = addTitle
-        add.setAccessibilityLabel(addTitle)
-    }
-}
-
-private final class LibraryAllDevicesCell: NSTableCellView {
-    private let icon = NSImageView()
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        identifier = .init("library-all")
-        let label = NSTextField(labelWithString: "")
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        icon.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(icon); addSubview(label); textField = label
-        NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 16), icon.heightAnchor.constraint(equalToConstant: 16),
-            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
-        setAccessibilityIdentifier("library-all-devices")
-    }
-    required init?(coder: NSCoder) { nil }
-    override var backgroundStyle: NSView.BackgroundStyle { didSet { updateColors() } }
-    func configure(title: String) { textField?.stringValue = title; updateColors() }
-    private func updateColors() {
-        let color: NSColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : .labelColor
-        textField?.textColor = color
-        icon.contentTintColor = color
-    }
-}
-
-private final class LibraryDeviceCell: NSTableCellView {
-    private let subtitle = NSTextField(labelWithString: "")
-    private let icon = NSHostingView(rootView: DeviceArtwork(state: .stopped, frame: nil, width: 17, height: 30))
-    private let badge = NSImageView()
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        identifier = .init("library-device")
-        let name = NSTextField(labelWithString: "")
-        name.font = .systemFont(ofSize: 13, weight: .semibold)
-        name.lineBreakMode = .byTruncatingTail
-        subtitle.font = .systemFont(ofSize: 11)
-        subtitle.lineBreakMode = .byTruncatingTail
-        for view in [name, subtitle, icon, badge] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
-        }
-        textField = name
-        NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 28), icon.heightAnchor.constraint(equalToConstant: 32),
-            name.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10),
-            name.trailingAnchor.constraint(lessThanOrEqualTo: badge.leadingAnchor, constant: -6),
-            name.bottomAnchor.constraint(equalTo: centerYAnchor, constant: -1),
-            subtitle.leadingAnchor.constraint(equalTo: name.leadingAnchor),
-            subtitle.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -10),
-            subtitle.topAnchor.constraint(equalTo: centerYAnchor, constant: 3),
-            badge.widthAnchor.constraint(equalToConstant: 14), badge.heightAnchor.constraint(equalToConstant: 14),
-            badge.centerYAnchor.constraint(equalTo: centerYAnchor),
-            badge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10)
-        ])
-    }
-    required init?(coder: NSCoder) { nil }
-    override var backgroundStyle: NSView.BackgroundStyle { didSet { applyColors() } }
-    func configure(_ device: Device, language: Int, thumbnail: CGImage?) {
-        textField?.stringValue = device.name
-        subtitle.stringValue = device.statusText(language: language)
-        icon.rootView = DeviceArtwork(state: DeviceArtworkState(deviceState: device.status.state),
-                                      frame: device.running ? thumbnail : nil, width: 17, height: 30)
-        badge.image = device.root.mode == "none" ? nil : NSImage(systemSymbolName: device.root.mode == "magisk" ? "checkmark.seal" : "terminal", accessibilityDescription: nil)
-        toolTip = device.name + " · " + subtitle.stringValue
-        setAccessibilityIdentifier("library-device:\(device.id)")
-        applyColors()
-    }
-    private func applyColors() {
-        let emphasized = backgroundStyle == .emphasized
-        textField?.textColor = emphasized ? .alternateSelectedControlTextColor : .labelColor
-        subtitle.textColor = emphasized ? .alternateSelectedControlTextColor : .secondaryLabelColor
-        badge.contentTintColor = emphasized ? .alternateSelectedControlTextColor : .secondaryLabelColor
     }
 }
 
@@ -635,16 +338,16 @@ struct DeviceAdvancedInformation: View {
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 14) {
-                row(model.text("Root 模式", "Root mode"), Snapshots.modeName(device.root.mode, language: model.language))
+                row(model.text("Root 模式", "Root mode"), DeviceFormatting.modeName(device.root.mode, language: model.language))
                 row(model.text("镜像", "Image"), device.imageLabel)
                 row(model.text("序列号", "Serial"), device.runtime?.adb_serial ?? "—")
                 row("Magisk", device.root.magisk_version ?? "—")
                 row(model.text("验证", "Verified"), verificationText)
-                row(model.text("设备 ID", "Device ID"), device.id, canCopy: true)
-                row(model.text("SDK 路径", "SDK path"), device.sdk_root, canCopy: true)
-                row(model.text("控制台端口", "Console port"), device.runtime?.console_port.map(String.init) ?? "—")
-                row(model.text("gRPC 端口", "gRPC port"), device.runtime?.grpc_port.map(String.init) ?? "—")
-                row(model.text("进程 ID", "Process ID"), device.runtime?.pid.map(String.init) ?? "—")
+                row(model.text("引擎 ID", "Engine ID"), device.id, canCopy: true)
+                if model.usesCenterFixture {
+                    row(model.text("SDK 路径", "SDK path"), device.sdk_root, canCopy: true)
+                    row(model.text("进程 ID", "Process ID"), device.runtime?.pid.map(String.init) ?? "—")
+                }
             }
             .padding(.top, 16)
             .padding(.bottom, 4)
@@ -659,7 +362,7 @@ struct DeviceAdvancedInformation: View {
     private var verificationText: String {
         switch device.root.health {
         case "ok":
-            let date = Snapshots.when(device.root.verified_at, language: model.language)
+            let date = DeviceFormatting.when(device.root.verified_at, language: model.language)
             return date.isEmpty ? model.text("已验证", "Verified") : model.text("已验证 · \(date)", "Verified · \(date)")
         case "failed": return model.text("验证失败", "Verification failed")
         default: return model.text("尚未验证", "Not verified")

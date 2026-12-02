@@ -24,3 +24,7 @@ cargo xtask release --rehearsal
 正式发行工作流通过 `cargo xtask release --preflight` 检查内置运行时的再发行审核状态。现阶段验证本地演练包。历史运行时的审核材料见[运行时溯源记录](../../docs/runtime-provenance-local.md)和[源码记录](../runtime-source/README.md)。
 
 `sign.sh` 先签图形库和辅助程序，再签整个应用。`avo-vmm` 由 miko 签入 Hypervisor entitlement。Developer ID 签名、公证和装订仍需单独验证。
+
+### 0.14.0 的 Avo 输入
+
+使用 Avo 提交 `23fbb0d22dec815c84d704d91c76b6a4406d7bbc` 并在其根目录应用 [输出静音补丁](../avo/output-mute.patch)。将 `MIKO_AVO_SOURCE` 指向该源码树。图形库与 ADB 的归档和校验值见 [CI 输入步骤](../../.github/actions/prepare-avo-runtime/action.yml)。本次内置运行时发行已获维护者确认。

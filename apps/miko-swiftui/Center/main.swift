@@ -2,6 +2,7 @@
 import AppKit
 import SwiftUI
 import Foundation
+import Combine
 import UniformTypeIdentifiers
 
 final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -17,6 +18,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var singleInstance: CenterSingleInstance?
     /// Distributed-notification handler for "another launch wants this window".
     private var activationObserver: NSObjectProtocol?
+    private var appOpenObserver: NSObjectProtocol?
+    private var appOpenSubscriptions = Set<AnyCancellable>()
+    private var appearanceSubscription: AnyCancellable?
+    private var pendingApps: [(device: String, package: String)] = []
+    private var pendingPackages: [URL] = []
+    private var installingPackages = false
     /// Native menu bar + Dock menu.
     private var menuController: CenterMenuController?
     /// The Rust helpers shipped in a packaged app: this executable's `Contents/Helpers`.
@@ -43,6 +50,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
+        let shortcut = args.count == 4 && args[1] == "--miko-open-app" ? (device: args[2], package: args[3]) : nil
         let usage = "usage: MIKO_HOME=<isolated-home> Center CENTER_BRIDGE\n       or launch the packaged app (its Contents/Helpers are found automatically)\n"
         // A packaged production app is launched without
         // arguments: leave MIKO_HOME unset so the bridge and daemon use the same
@@ -52,7 +60,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // writes real data.
         let environmentHome = ProcessInfo.processInfo.environment["MIKO_HOME"]
             .flatMap { $0.isEmpty ? nil : $0 }
-        if args.count != 1, environmentHome == nil {
+        if args.count != 1, shortcut == nil, environmentHome == nil {
             fputs(usage,stderr); NSApp.terminate(nil); return
         }
         let homeKey = environmentHome ?? Self.standardDataDirectory()
@@ -60,7 +68,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // spawns a bridge (or a daemon). A second launch only asks the running
         // center to show itself and exits, so it opens no window of its own.
         guard let instance = CenterSingleInstance.acquire(home: homeKey) else {
-            CenterSingleInstance.requestActivation(home: homeKey)
+            if let shortcut {
+                CenterSingleInstance.requestApp(home: homeKey, device: shortcut.device, package: shortcut.package)
+            } else {
+                CenterSingleInstance.requestActivation(home: homeKey)
+            }
             fputs("miko center: already running for \(homeKey); activating it\n", stderr)
             Thread.sleep(forTimeInterval: 0.4)
             exit(0)
@@ -71,29 +83,73 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let paths: (center: String, bridge: String)?
         if args.count == 2 { paths = (args[1], "") }
         else if args.count == 3, ProcessInfo.processInfo.environment["MIKO_CENTER_FIXTURE"] != nil { paths = (args[1], args[2]) }
-        else if args.count == 1, let helper = Self.helpersInBundle() { paths = (helper, "") }
+        else if (args.count == 1 || shortcut != nil), let helper = Self.helpersInBundle() { paths = (helper, "") }
         else { paths = nil }
         guard let paths else { fputs(usage,stderr); NSApp.terminate(nil); return }
         do {
             let model = try CenterModel(center:paths.center,bridge:paths.bridge); self.model = model
-            let window = NSWindow(contentRect:NSRect(x:0,y:0,width:1280,height:800),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+            appearanceSubscription = model.$appearance.removeDuplicates().sink { mode in
+                NSApp.appearance = CenterModel.appearanceOverride(for: mode)
+            }
+            let window = NSWindow(contentRect:NSRect(x:0,y:0,width:1024,height:650),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
             // Keep the native resize limit consistent with CenterView's minimum layout.
             window.contentMinSize = NSSize(width:800,height:550)
-            window.title = model.text("miko 模拟器 · 设备中心", "miko simulator · Device Center")
+            window.title = model.text("miko 模拟器 · 应用中心", "miko simulator · App Center")
             window.titlebarAppearsTransparent = true; window.titlebarSeparatorStyle = .none; window.backgroundColor = NSColor(WbColor.surface); window.delegate = self
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView:CenterView(model:model)); self.window = window
             menuController = CenterMenuController(model:model, presenter:self)
             menuController?.install()
+            menuController?.installStatusItem()
+            model.avoMacBridge.install()
             activationObserver = CenterSingleInstance.observeActivation(home: homeKey) { [weak self] in
                 self?.showCenterWindow()
             }
-            window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
+            appOpenObserver = DistributedNotificationCenter.default().addObserver(forName: .centerAppOpenRequested, object: nil, queue: .main) { [weak self] note in
+                guard note.userInfo?[CenterSingleInstance.homeKey] as? String == homeKey,
+                      let device = note.userInfo?["device"] as? String,
+                      let package = note.userInfo?["package"] as? String else { return }
+                self?.queueApp(device: device, package: package)
+            }
+            model.$deviceListLoaded.combineLatest(model.$dataDirectory).sink { [weak self] _, _ in
+                DispatchQueue.main.async { self?.openPendingApps(); self?.installPendingPackages() }
+            }.store(in: &appOpenSubscriptions)
+            window.center()
+            if let shortcut {
+                NSApp.setActivationPolicy(.accessory)
+                queueApp(device: shortcut.device, package: shortcut.package)
+            } else {
+                window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
+            }
             shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching:[.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
                 // Only the center window's plain keys (", Esc, palette arrows).
                 // Command shortcuts belong to the menu key equivalents, and
                 // player/tool windows keep their own shortcuts.
-                guard let self, let model = self.model, event.window === self.window || event.window == nil else { return event }
+                guard let self, let model = self.model else { return event }
+                if event.type == .leftMouseDown, let window = event.window {
+                    let point = window.convertPoint(toScreen: event.locationInWindow)
+                    var parent = window
+                    if !window.frame.contains(point), let owner = window.sheetParent { parent = owner }
+                    if parent.frame.contains(point), var sheet = parent.attachedSheet {
+                        while let child = sheet.attachedSheet { sheet = child }
+                        if !sheet.frame.contains(point), !(sheet is NSSavePanel),
+                           let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                        timestamp: event.timestamp, windowNumber: sheet.windowNumber,
+                                                        context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                                        isARepeat: false, keyCode: 53) {
+                            _ = sheet.performKeyEquivalent(with: escape)
+                            return nil
+                        }
+                    }
+                }
+                if let engineWindow = model.engineManagementWindow?.window, event.window === engineWindow {
+                    guard event.type == .keyDown, engineWindow.attachedSheet == nil, model.showingAllDevices, model.enginePage == nil,
+                          event.charactersIgnoringModifiers == "/", event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                          !(engineWindow.firstResponder is NSTextView) else { return event }
+                    model.engineSearchFocusRequest += 1
+                    return nil
+                }
+                guard event.window === self.window || event.window == nil else { return event }
                 if event.type != .keyDown { model.keyboardDevice = nil; return event }
                 if event.modifierFlags.contains(.command) { return event }
                 return model.handleShortcutEvent(event) ? nil : event
@@ -101,33 +157,76 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } catch { fputs("\(error)\n",stderr); NSApp.terminate(nil) }
     }
     private var shuttingDown = false
-    /// Closing the center window does not quit: hide it so the Dock icon and
-    /// the menu bar can bring it back (macOS single-window app convention).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let packages = urls.filter { $0.isFileURL && PlayerDrop.isPackage($0) }
+        guard !packages.isEmpty else { return }
+        pendingPackages.append(contentsOf: packages)
+        installPendingPackages()
+    }
+
+    private func installPendingPackages() {
+        guard let model, model.deviceListLoaded, model.dataDirectory != nil, !installingPackages, !pendingPackages.isEmpty else { return }
+        let packages = pendingPackages
+        pendingPackages.removeAll()
+        showCenterWindow()
+        installingPackages = true
+        model.installAppPackages(packages) { [weak self] in
+            self?.installingPackages = false
+            self?.installPendingPackages()
+        }
+    }
+    private func queueApp(device: String, package: String) {
+        pendingApps.append((device, package))
+        openPendingApps()
+    }
+
+    private func openPendingApps() {
+        guard let model, model.deviceListLoaded, model.dataDirectory != nil else { return }
+        let requests = pendingApps
+        pendingApps.removeAll()
+        for request in requests {
+            guard model.devices.contains(where: { $0.id == request.device }) else {
+                showCenterWindow()
+                model.showError(model.text("找不到快捷方式对应的引擎。", "The engine for this shortcut could not be found."))
+                continue
+            }
+            if let app = model.lastInstalledApps[request.device]?.first(where: { $0.package == request.package }) {
+                model.openSeparateAppWindow(app, device: request.device)
+                continue
+            }
+            // A shortcut can be the first request after a catalog reset or a cold boot.
+            model.start(request.device, batchCompletion: { result in
+                if case .failure(let error) = result { model.showError(error); return }
+                model.call("app.list", ["device": request.device]) { result in
+                    do {
+                        let list = try model.decode(result.get(), as: AppList.self)
+                        model.rememberApps(list.apps, device: request.device)
+                        guard let app = list.apps.first(where: { $0.package == request.package }) else {
+                            model.showError(model.text("此引擎中找不到快捷方式对应的应用。", "The app for this shortcut was not found on this engine."))
+                            return
+                        }
+                        model.openSeparateAppWindow(app, device: request.device)
+                    } catch { model.showError(error) }
+                }
+            })
+        }
+    }
+    /// Keep the process in the menu bar after closing the center.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }
-        if model?.onboardingInstallForegroundRequired == true {
-            model?.showOnboardingInstallBlocker()
-            return false
-        }
         sender.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
         return false
     }
 
-    /// Restore the center and bring open player windows forward on a Dock click.
-    /// Windows explicitly minimized by the user remain minimized.
+    /// The main Dock icon opens the center. Each game has its own Dock icon.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        let players = model?.players.values.compactMap(\.window) ?? []
-        let orderedPlayers = DockWindowActivation.visiblePlayers(players, orderedWindows: sender.orderedWindows)
-        if !flag || window?.isVisible != true {
-            showCenterWindow()
-        } else {
-            sender.activate(ignoringOtherApps: true)
-        }
-        // AppKit orders windows front-to-back; raise back-to-front to retain
-        // the relative ordering when more than one emulator is open.
-        for player in orderedPlayers.reversed() { player.orderFront(nil) }
-        orderedPlayers.first?.makeKeyAndOrderFront(nil)
-        return true
+        showCenterWindow()
+        return false
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if let active = notification.object as? NSWindow, active === window { model?.refreshRunningAppCatalogs() }
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
@@ -137,6 +236,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// second launch; deminiaturizes it when needed.
     func showCenterWindow() {
         guard let window else { return }
+        NSApp.setActivationPolicy(.regular)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -144,18 +244,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
-        if model.onboardingInstallForegroundRequired {
-            showCenterWindow()
-            model.showOnboardingInstallBlocker()
-            return .terminateCancel
-        }
         guard !shuttingDown else { return .terminateLater }
-        if model.canQuitWhileStopping {
-            // The daemon has acknowledged every stop and owns it independently
-            // of this client. Let the UI close while those stops finish.
-            model.beginSafeQuit()
-            return .terminateNow
-        }
         if let reason = model.quitWorkBlockReason {
             showCenterWindow()
             model.presentQuitBlocker()
@@ -172,15 +261,34 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.showError(reason)
             return .terminateCancel
         }
+        if model.hasDeviceStopOperations {
+            shuttingDown = true
+            model.notice = model.text("正在停止引擎并退出…", "Stopping engines and quitting…")
+            let watchdog = DispatchWorkItem { [weak self, weak model] in
+                guard let self, let model, self.shuttingDown else { return }
+                self.shuttingDown = false
+                model.showError(model.text("等待引擎停止超时，请检查引擎状态。", "Timed out waiting for engines to stop. Check their status."))
+                NSApp.reply(toApplicationShouldTerminate: false)
+            }
+            quitWatchdog = watchdog
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30.0 + 160.0 * Double(model.devices.filter(\.running).count), execute: watchdog)
+            waitForDeviceStops(model)
+            return .terminateLater
+        }
         // Nothing to stop safely when the daemon is already unreachable.
         if !model.connection.isOnline {
+            if model.devices.contains(where: \.running) {
+                showCenterWindow()
+                model.showError(model.text("后台未连接，无法确认运行中的引擎已停止。请先恢复连接。", "The background service is disconnected, so running engines cannot be stopped. Reconnect first."))
+                return .terminateCancel
+            }
             model.beginSafeQuit()
             DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate:true) }
             return .terminateLater
         }
         shuttingDown = true
         model.beginSafeQuit()
-        model.notice = model.text("正在安全停止设备并退出…", "Stopping devices safely and quitting…")
+        model.notice = model.text("正在安全停止引擎并退出…", "Stopping engines safely and quitting…")
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self, self.shuttingDown else { return }
             self.shuttingDown = false
@@ -207,12 +315,28 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         return .terminateLater
     }
+
+    private func waitForDeviceStops(_ model: CenterModel) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak model] in
+            guard let self, let model, self.shuttingDown else { return }
+            if model.hasDeviceStopOperations {
+                self.waitForDeviceStops(model)
+            } else {
+                self.quitWatchdog?.cancel(); self.quitWatchdog = nil
+                self.shuttingDown = false
+                NSApp.reply(toApplicationShouldTerminate: false)
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+        }
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool { false }
     func applicationWillTerminate(_ notification:Notification) {
         quitWatchdog?.cancel(); quitWatchdog = nil
         if let monitor = shortcutMonitor { NSEvent.removeMonitor(monitor); shortcutMonitor = nil }
         if let activationObserver { DistributedNotificationCenter.default().removeObserver(activationObserver) }
+        if let appOpenObserver { DistributedNotificationCenter.default().removeObserver(appOpenObserver) }
         activationObserver = nil
+        menuController?.removeStatusItem()
         model?.close()
         singleInstance?.release()
         singleInstance = nil
@@ -231,6 +355,16 @@ if CommandLine.arguments.dropFirst().first == "--avo-camera-feed" {
         exit(1)
     }
 }
+if CommandLine.arguments.dropFirst().first == "--avo-record-screen" {
+    do {
+        try AvoHeadlessRecording.run(Array(CommandLine.arguments.dropFirst(2)))
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("Avo screen recording: \(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
+}
+AvoDockShim.runIfNeeded()
 let app = NSApplication.shared
 let delegate = Delegate()
 app.delegate = delegate

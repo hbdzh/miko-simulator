@@ -8,12 +8,10 @@ source "$root/apps/miko-swiftui/swift-target.sh"
 out="$root/target/swiftui-tests"
 mkdir -p "$out/module-cache"
 center_sources=()
-for file in "$root"/apps/miko-swiftui/Center/*.swift; do
-  [[ "$(basename "$file")" == main.swift ]] && continue
-  center_sources+=("$file")
-done
-swiftc -target "$miko_swift_target" -module-cache-path "$out/module-cache" \
-  apps/miko-swiftui/Sources/*.swift \
+while IFS= read -r file; do
+  [[ "$file" == Center/main.swift ]] || center_sources+=("$root/apps/miko-swiftui/$file")
+done < "$root/apps/miko-swiftui/production-sources.txt"
+swiftc -D MIKO_TEST_PLAYER -target "$miko_swift_target" -module-cache-path "$out/module-cache" \
   "${center_sources[@]}" \
   apps/miko-swiftui/Tests/Window/main.swift -o "$out/window-lifecycle-tests"
 "$out/window-lifecycle-tests"

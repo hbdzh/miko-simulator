@@ -80,9 +80,11 @@ pub fn run(args: &[String]) -> Result<()> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             bail!("Miko's packaged client requires Apple Silicon macOS");
         }
-        bail!(
-            "bundled Avo and adb redistribution review is pending; use --rehearsal for local verification"
-        );
+        let version = workspace_version()?;
+        if version != "0.14.0" {
+            bail!("bundled runtime distribution has not been approved for {version}");
+        }
+        return Ok(());
     }
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         bail!("release builds the macOS app and DMG; run it on macOS (D15)");
@@ -337,7 +339,7 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn assemble_avo_runtime(root: &Path, target: &Path, app: &Path) -> Result<()> {
+pub(crate) fn assemble_avo_runtime(root: &Path, target: &Path, app: &Path) -> Result<()> {
     let avo = std::env::var_os("MIKO_AVO_SOURCE")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.with_file_name("avo"));
@@ -444,50 +446,17 @@ fn assemble_swiftui_app(
         copy(&bin.join(helper), &contents.join("Helpers").join(helper))?;
     }
     let resources = contents.join("Resources");
+    tool(
+        "bash",
+        &[
+            &path_str(&root.join("crates/miko-backend/guest/build-identity.sh"))?,
+            &path_str(&resources.join("miko-identity-guest"))?,
+        ],
+    )?;
     copy(
         &root.join("apps/miko-swiftui/Resources/Miko.icns"),
         &resources.join("Miko.icns"),
     )?;
-    for (from, name) in [
-        (
-            "apps/miko-swiftui/Resources/device-list-generated.png",
-            "device-list.png",
-        ),
-        (
-            "apps/miko-swiftui/Resources/device-detail-generated.png",
-            "device-detail.png",
-        ),
-        (
-            "apps/miko-swiftui/Resources/device-stopped.png",
-            "device-stopped.png",
-        ),
-    ] {
-        copy(&root.join(from), &resources.join(name))?;
-    }
-    let fonts = root.join("apps/miko-swiftui/Resources/fonts");
-    let mut font_count = 0;
-    for entry in std::fs::read_dir(&fonts)
-        .with_context(|| format!("reading the Workbench fonts in {}", fonts.display()))?
-    {
-        let entry = entry?;
-        let name = entry.file_name();
-        let lower = name.to_string_lossy().to_lowercase();
-        let wanted =
-            lower.ends_with(".ttf") || (lower.starts_with("ofl-") && lower.ends_with(".txt"));
-        if !wanted {
-            continue;
-        }
-        copy(&entry.path(), &resources.join("fonts").join(&name))?;
-        if lower.ends_with(".ttf") {
-            font_count += 1;
-        }
-    }
-    if font_count != 8 {
-        bail!(
-            "expected 8 Workbench TTF fonts in {}, found {font_count}",
-            fonts.display()
-        );
-    }
     for lproj in ["en", "zh-Hans"] {
         copy(
             &root.join(format!(
@@ -904,43 +873,9 @@ fn check_swiftui_bundle(app: &Path, version: &str, evidence: &mut Evidence) -> R
     if !icon_bytes.starts_with(b"icns") {
         bail!("Miko.icns has no `icns` magic");
     }
-    for name in ["device-list.png", "device-detail.png", "device-stopped.png"] {
-        let path = resources.join(name);
-        require_file(&path, "the center device art")?;
-        if std::fs::metadata(&path)?.len() == 0 {
-            bail!("{} is empty", path.display());
-        }
-    }
     evidence.line(
         "Bundle structure (mounted DMG)",
-        "- PASS `Resources/Miko.icns` (icns magic), `device-list.png`, `device-detail.png`, `device-stopped.png`",
-    );
-    let fonts = resources.join("fonts");
-    let mut ttf = 0;
-    let mut ofl = 0;
-    for entry in
-        std::fs::read_dir(&fonts).with_context(|| format!("reading {}", fonts.display()))?
-    {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name.ends_with(".ttf") {
-            ttf += 1;
-        } else if name.starts_with("ofl-") && name.ends_with(".txt") {
-            ofl += 1;
-        }
-    }
-    if ttf != 8 {
-        bail!("expected 8 bundled TTF fonts in Resources/fonts, found {ttf}");
-    }
-    if ofl == 0 {
-        bail!("Resources/fonts has no OFL licence text for the bundled fonts");
-    }
-    evidence.line(
-        "Bundle structure (mounted DMG)",
-        format!(
-            "- PASS `Resources/fonts/` has 8 TTF files and {ofl} OFL licence text(s) \
-             (`ATSApplicationFontsPath=fonts`)"
-        ),
+        "- PASS `Resources/Miko.icns` (icns magic)",
     );
     for (lproj, language) in [("en", "English"), ("zh-Hans", "Simplified Chinese")] {
         let table = resources.join(format!("{lproj}.lproj/Localizable.strings"));
@@ -985,7 +920,6 @@ fn check_swiftui_bundle(app: &Path, version: &str, evidence: &mut Evidence) -> R
         ("CFBundleShortVersionString", version),
         ("CFBundleVersion", version),
         ("LSMinimumSystemVersion", "15.0"),
-        ("ATSApplicationFontsPath", "fonts"),
     ];
     for (key, want) in expected {
         let got = text_field(key);
@@ -1014,7 +948,7 @@ fn check_swiftui_bundle(app: &Path, version: &str, evidence: &mut Evidence) -> R
         "Bundle structure (mounted DMG)",
         format!(
             "- PASS `Info.plist`: `ly.miko.Miko` {version}, LSMinimumSystemVersion 15.0, \
-             NSHighResolutionCapable, ATSApplicationFontsPath=fonts, CFBundleIconFile=Miko, \
+             NSHighResolutionCapable, CFBundleIconFile=Miko, \
              en + zh-Hans localisations"
         ),
     );
@@ -1726,9 +1660,16 @@ fn scan_tree(root: &Path) -> Result<Vec<Finding>> {
                 stack.push(path);
             } else if kind.is_file()
                 && let Some(reason) = reason.or_else(|| {
-                    read_head(&path)
-                        .ok()
-                        .and_then(|head| classify_content(&head))
+                    read_head(&path).ok().and_then(|head| {
+                        if path
+                            .ends_with("miko simulator.app/Contents/Resources/miko-identity-guest")
+                            && head.starts_with(b"\x7fELF")
+                        {
+                            None
+                        } else {
+                            classify_content(&head)
+                        }
+                    })
                 })
             {
                 findings.push(Finding { path, reason });
@@ -1792,8 +1733,8 @@ fn classify_name(name: &str) -> Option<&'static str> {
     None
 }
 
-/// Forbidden by content: formats that only Android payloads use. Miko's own
-/// binaries are Mach-O, so any ELF in a macOS bundle is foreign.
+/// Forbidden Android payload formats; the bundled identity guest is handled
+/// separately by `scan_tree`.
 fn classify_content(head: &[u8]) -> Option<&'static str> {
     let starts = |magic: &[u8]| head.starts_with(magic);
     if starts(b"\x7fELF") {
@@ -2086,8 +2027,6 @@ mod tests {
         let rendered = render_version(template, "0.3.1", "Miko-Info.plist.in").unwrap();
         for needle in [
             "ly.miko.Miko",
-            "ATSApplicationFontsPath",
-            "<string>fonts</string>",
             "LSMinimumSystemVersion",
             "NSHighResolutionCapable",
             "CFBundleIconFile",
@@ -2102,9 +2041,6 @@ mod tests {
         let root = workspace_root();
         let mut required = vec![
             "apps/miko-swiftui/Resources/Miko.icns".to_owned(),
-            "apps/miko-swiftui/Resources/device-list-generated.png".to_owned(),
-            "apps/miko-swiftui/Resources/device-detail-generated.png".to_owned(),
-            "apps/miko-swiftui/Resources/device-stopped.png".to_owned(),
             "apps/miko-swiftui/Resources/en.lproj/Localizable.strings".to_owned(),
             "apps/miko-swiftui/Resources/zh-Hans.lproj/Localizable.strings".to_owned(),
             "apps/miko-swiftui/build-release.sh".to_owned(),
@@ -2119,24 +2055,11 @@ mod tests {
                 "missing release resource {path}"
             );
         }
-        let fonts = root.join("apps/miko-swiftui/Resources/fonts");
-        let mut ttf = 0;
-        let mut ofl = 0;
-        for entry in std::fs::read_dir(&fonts).unwrap() {
-            let name = entry.unwrap().file_name().to_string_lossy().to_lowercase();
-            if name.ends_with(".ttf") {
-                ttf += 1;
-            } else if name.starts_with("ofl-") && name.ends_with(".txt") {
-                ofl += 1;
-            }
-        }
-        assert_eq!(ttf, 8, "the Workbench fonts must stay bundled");
-        assert!(ofl >= 1, "the OFL licence text must stay bundled");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn swiftui_release_bundles_stopped_device_art() {
+    fn swiftui_release_bundles_the_app_icon() {
         let root = workspace_root();
         let temp = std::env::temp_dir().join(format!(
             "miko-release-art-test-{}-{}",
@@ -2154,8 +2077,8 @@ mod tests {
         let app = temp.join("miko simulator.app");
         assemble_swiftui_app(&root, &bin, &bin.join("center"), &app, "0.3.1").unwrap();
         assert_eq!(
-            std::fs::read(app.join("Contents/Resources/device-stopped.png")).unwrap(),
-            std::fs::read(root.join("apps/miko-swiftui/Resources/device-stopped.png")).unwrap()
+            std::fs::read(app.join("Contents/Resources/Miko.icns")).unwrap(),
+            std::fs::read(root.join("apps/miko-swiftui/Resources/Miko.icns")).unwrap()
         );
         std::fs::remove_dir_all(temp).unwrap();
     }

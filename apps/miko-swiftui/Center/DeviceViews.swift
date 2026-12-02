@@ -1,36 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import AppKit
+import Combine
 import SwiftUI
 import Foundation
 import UniformTypeIdentifiers
 
 // MARK: - Device center
 
-/// Quiet centred state used by the device/detail/app cards (loading, empty,
-/// disconnected) instead of ad-hoc ProgressViews.
-private struct CenterQuietState: View {
-    var icon: String
-    var text: String
-    var height: CGFloat = 120
-    var showsProgress = false
+struct EngineActionsButton: View {
+    @ObservedObject var model: CenterModel
+    let device: Device
 
     var body: some View {
-        VStack(spacing: WbSpace.sm) {
-            if showsProgress { ProgressView().controlSize(.small) }
-            else {
-                Image(systemName: icon)
-                    .font(.system(size: 22, weight: .light))
-                    .foregroundStyle(WbColor.textTertiary)
-            }
-            Text(text)
-                .wbFont(WbType.body)
-                .foregroundStyle(WbColor.textSecondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: height)
-        .padding(.horizontal, WbSpace.lg)
+        DeviceMoreButton(model: model, device: device, showRoot: { _ in model.openRootStatus(device) })
     }
 }
 
@@ -39,12 +21,15 @@ struct DeviceMoreButton: NSViewRepresentable {
     @ObservedObject var model: CenterModel
     let device: Device
 
+    var showRoot: ((RootPresentation) -> Void)?
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSButton {
         let button = NSButton(frame: .zero)
         button.isBordered = false
         button.imagePosition = .imageOnly
         button.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)
+        context.coordinator.button = button
         button.target = context.coordinator
         button.action = #selector(Coordinator.showMenu(_:))
         return button
@@ -52,11 +37,12 @@ struct DeviceMoreButton: NSViewRepresentable {
     func updateNSView(_ button: NSButton, context: Context) {
         context.coordinator.parent = self
         button.identifier = NSUserInterfaceItemIdentifier("miko-device-more:\(device.id)")
-        button.toolTip = model.text("更多设备操作", "More device actions")
-        button.setAccessibilityLabel(model.text("更多设备操作：\(device.name)", "More actions for \(device.name)"))
+        button.toolTip = model.text("更多引擎操作", "More engine actions")
+        button.setAccessibilityLabel(model.text("更多引擎操作：\(model.engineDisplayName(device))", "More actions for \(model.engineDisplayName(device))"))
     }
 
     final class Coordinator: NSObject {
+        weak var button: NSButton?
         var parent: DeviceMoreButton
         init(_ parent: DeviceMoreButton) { self.parent = parent }
         @objc func showMenu(_ button: NSButton) {
@@ -69,7 +55,7 @@ struct DeviceMoreButton: NSViewRepresentable {
             func add(_ zh: String, _ en: String, _ tag: Int, enabled: Bool = true, destructive: Bool = false) {
                 let item = NSMenuItem(title: model.text(zh, en), action: #selector(performAction(_:)), keyEquivalent: "")
                 item.target = self; item.tag = tag; item.isEnabled = enabled
-                let symbols = [6: "shield", 12: "arrow.clockwise", 13: "trash", 14: "moon.zzz", 15: "doc.on.doc"]
+                let symbols = [18: "wrench.and.screwdriver", 19: "stop", 17: "waveform.path.ecg", 6: "shield", 12: "arrow.clockwise", 13: "trash", 14: "moon.zzz", 15: "doc.on.doc", 16: "arrow.counterclockwise"]
                 if let symbol = symbols[tag], let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
                     if destructive && enabled,
                        let redImage = image.withSymbolConfiguration(.init(paletteColors: [.systemRed])) {
@@ -90,100 +76,49 @@ struct DeviceMoreButton: NSViewRepresentable {
                 }
                 menu.addItem(item)
             }
+            add("工具箱…", "Toolbox…", 18)
+            if device.running { add("停止", "Stop", 19, enabled: !model.busy.contains(device.id)) }
             if !device.stopped && model.fullRoot[device.id] != nil { add("查看 Root 配置", "View root setup", 6) }
             if !device.stopped {
                 add("重启", "Restart", 12, enabled: device.running && !model.busy.contains(device.id))
             }
+            if device.running { add("系统状态…", "System Status…", 17) }
             if !menu.items.isEmpty { menu.addItem(.separator()) }
-            add("克隆设备", "Clone device", 15, enabled: device.stopped && !model.busy.contains(device.id) && !model.batchOperations.running)
-            add("删除设备", "Delete device", 13, enabled: device.stopped && !model.busy.contains(device.id), destructive: true)
+            add("克隆引擎", "Clone engine", 15, enabled: device.stopped && !model.busy.contains(device.id) && !model.batchOperations.running)
+            add("恢复出厂设置…", "Factory reset…", 16, enabled: device.stopped && !model.busy.contains(device.id), destructive: true)
+            add("删除引擎", "Delete engine", 13, enabled: device.stopped && !model.busy.contains(device.id), destructive: true)
             return menu
         }
         @objc func performAction(_ item: NSMenuItem) {
             let model = parent.model, device = parent.device
             switch item.tag {
-            case 6: model.rootPresentation = RootPresentation(id: device.id, name: device.name)
+            case 18: model.openAdvanced(device.id, name: device.name, relativeTo: button?.window)
+            case 19: model.stop(device.id)
+            case 6: parent.showRoot?(RootPresentation(id: device.id, name: device.name))
             case 12: model.restart(device.id)
-            case 13: model.requestDeletion(device.id)
+            case 13: model.requestDeletion(device.id, relativeTo: button?.window)
             case 15: model.beginBatch(.clone, ids: [device.id])
+            case 16: model.requestReset(device.id, relativeTo: button?.window)
+            case 17: model.openSystemStatus(device: device.id)
             default: break
             }
         }
     }
 }
 
-private struct CenterStatusDot: View {
-    let tone: WbStatusTone
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var glowing = false
-    var body: some View {
-        Circle().fill(tone.color).frame(width: 7, height: 7)
-            .shadow(color: tone == .running ? tone.color.opacity(glowing ? 0.5 : 0.15) : .clear,
-                    radius: glowing ? 4 : 1)
-            .onAppear {
-                if tone == .running && !reduceMotion {
-                    withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) { glowing = true }
-                }
-            }
-    }
-}
-
 private struct CenterAPKDrop: ViewModifier {
     @ObservedObject var model: CenterModel
-    @State private var droppedAPK: URL?
-    @State private var choosingDevice = false
-
     func body(content: Content) -> some View {
-        content
-            .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil, perform: receive)
-            .confirmationDialog(model.text("选择要安装应用的设备", "Choose a device to install the app"),
-                                isPresented: $choosingDevice) {
-                ForEach(model.devices.filter(\.running)) { device in
-                    Button(device.name) { install(device.id) }.disabled(model.busy.contains(device.id))
-                }
-                Button(model.text("取消", "Cancel"), role: .cancel) { droppedAPK = nil }
-            } message: { Text(droppedAPK?.lastPathComponent ?? "") }
-    }
-
-    private func install(_ id: String) {
-        if let url = droppedAPK { model.operation("file.install", id: id, params: ["apk": url.path, "replace": true]) }
-        droppedAPK = nil
-    }
-
-    private func receive(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first else { return false }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
-            DispatchQueue.main.async {
-                guard let url, url.isFileURL, PlayerDrop.isPackage(url) else {
-                    model.showError(model.text("请选择 APK、XAPK、APKM 或 APKS 安装包。", "Choose an APK, XAPK, APKM or APKS file.")); return
-                }
-                guard model.devices.contains(where: \.running) else {
-                    model.showError(model.text("请先启动设备，再安装应用。", "Start a device before installing an app.")); return
-                }
-                let running = model.devices.filter(\.running)
-                droppedAPK = url
-                if running.count == 1, let device = running.first {
-                    if model.busy.contains(device.id) {
-                        droppedAPK = nil
-                        model.showError(model.text("设备正忙，请稍后安装应用。", "The device is busy. Try installing the app again shortly."))
-                    } else { install(device.id) }
-                } else { choosingDevice = true }
-            }
+        content.onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
+            model.receiveAppPackages(providers)
         }
-        return true
     }
 }
 
 struct CenterView: View {
     @ObservedObject var model: CenterModel
-    @State private var appsPresented = false
-    private var centerSurface: Color { Color(nsColor: .underPageBackgroundColor) }
-
-    var selectedDevice: Device? { model.devices.first(where: {$0.id == model.selected}) }
-    private var filteredDevices: [Device] {
-        model.filteredDevices
-    }
+    @State private var librarySection: AppLibrarySection = .all
+    @State private var appQuery = ""
 
     // MARK: Body
 
@@ -203,12 +138,23 @@ struct CenterView: View {
                     }
                     layout
                         .overlay(alignment: .bottom) {
-                            if model.isEmptyDeviceLibrary, let toast = model.toast {
+                            if !model.toastInEngineWindow, model.isEmptyDeviceLibrary, let toast = model.toast {
                                 ToastOverlay(toast: toast) { model.dismissToast() }
                                     .frame(maxWidth: 440)
                                     .padding(.horizontal, WbSpace.lg)
                             }
                         }
+                    let fullDevices = model.devices.filter { $0.running && $0.disk_full == true }
+                    if !fullDevices.isEmpty {
+                        Label(model.text("存储空间不足，\(fullDevices.map(\.name).joined(separator: "、")) 的写入正在等待。请释放设备存储所在磁盘的空间。",
+                                         "Storage is full. Writes for \(fullDevices.map(\.name).joined(separator: ", ")) are waiting. Free space on the disk containing the devices."), systemImage: WbIcon.warning)
+                            .wbFont(WbType.caption)
+                            .foregroundStyle(WbColor.warning)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, WbSpace.lg)
+                            .padding(.bottom, WbSpace.sm)
+                            .accessibilityIdentifier("device-disk-full-warning")
+                    }
                     if !model.notice.isEmpty {
                         HStack(alignment: .top, spacing: WbSpace.sm) {
                             Label(model.displayNotice, systemImage: WbIcon.info)
@@ -226,42 +172,23 @@ struct CenterView: View {
             }
         }
         .frame(minWidth:800,minHeight:550)
+        .tint(WbColor.accent)
         .background(CenterWindowChrome(model: model).frame(width: 0, height: 0))
         .environment(\.locale, Locale(identifier:model.language == 0 ? "en" : "zh-Hans"))
         .preferredColorScheme(model.colorScheme)
         return base
-        .accessibilityHidden(model.sheet == .newDevice || model.sheet == .folderSync || model.sheet == .edit || model.sheet == .imageManagement)
+        .accessibilityHidden(model.formBlocks(model.centerWindow))
         .onChange(of: model.isEmptyDeviceLibrary) { empty in
             if empty { model.deviceQuery = "" }
+        }
+        .onChange(of: model.appLibrarySection) { section in
+            if let section { librarySection = section == .home ? .all : section }
         }
         .modifier(CenterAPKDrop(model: model))
         .sheet(item: Binding(get: { model.sheet == .setupSDK ? model.sheet : nil },
                              set: { if $0 == nil { model.dismissSDKSheet() } }), onDismiss: model.sdkSheetDidDismiss) { _ in
             NewDeviceView(model: model, standaloneSDKSetup: true)
                 .environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
-        }
-        .sheet(isPresented: $appsPresented) {
-            VStack(spacing: 0) {
-                appsCard
-                WbDivider()
-                HStack {
-                    Spacer()
-                    Button(model.text("完成", "Done")) { appsPresented = false }
-                        .buttonStyle(WbPillButtonStyle())
-                        .keyboardShortcut(.cancelAction)
-                }.padding(WbSpace.lg)
-            }
-            .frame(width: 560, height: 480)
-        }
-        .sheet(item:$model.rootPresentation) { target in
-            FullRootView(model:model,target:target).environment(\.locale, Locale(identifier:model.language == 0 ? "en" : "zh-Hans"))
-        }
-        .alert(model.text("删除“\(model.deleteTarget?.name ?? "")”及全部数据？", "Delete “\(model.deleteTarget?.name ?? "")” and all its data?"),
-               isPresented: $model.deleteRequested, presenting: model.deleteTarget) { target in
-            Button(model.text("取消", "Cancel"), role: .cancel) { }
-            Button(model.text("删除", "Delete"), role: .destructive) { model.confirmDeletion(target) }
-        } message: { target in
-            Text(model.text("“\(target.name)”中的应用及游戏数据将被删除，无法撤销。", "Apps and game data on “\(target.name)” will be permanently deleted."))
         }
         .alert(model.text("重新安装应用？", "Reinstall the app?"),
                isPresented: Binding(get: { model.reinstallPrompt != nil },
@@ -284,10 +211,7 @@ struct CenterView: View {
             NewDeviceView(model: model, inline: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background {
-                    ZStack {
-                        CenterOnboardingGlass()
-                        Color(nsColor: .windowBackgroundColor).opacity(0.75)
-                    }
+                    WbColor.surface
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -297,142 +221,165 @@ struct CenterView: View {
         }
     }
 
-    private var navigationLayout: some View { nativeNavigationLayout }
-
-    private var nativeNavigationLayout: some View {
-        NavigationSplitView(columnVisibility: Binding(
-            get: { model.sidebarVisible ? .all : .detailOnly },
-            set: { model.sidebarVisible = $0 != .detailOnly }
-        )) {
-            DeviceLibrarySidebar(model: model)
-                .navigationSplitViewColumnWidth(min: 250, ideal: 270, max: 300)
-        } detail: {
-            libraryDetail
-                .background(centerSurface, ignoresSafeAreaEdges: [.top, .bottom, .trailing])
-                .overlay(alignment: .bottom) { libraryToast }
+    private var navigationLayout: some View {
+        VStack(spacing: 0) {
+            AppLibraryView(model: model, section: $librarySection, query: $appQuery, openEngines: openEngines)
+            CenterFooter(model: model)
         }
+        .background(WbColor.surface)
+        .ignoresSafeArea(.container, edges: .top)
+        .overlay(alignment: .bottom) { libraryToast }
     }
 
-    private var libraryDetail: some View {
-        Group {
-            if model.showingAllDevices {
-                AllDevicesView(model: model)
-            } else if let device = selectedDevice {
-                DeviceOverviewView(model: model, device: device) { appsPresented = true }
-                    .id(device.id)
-            } else {
-                CenterQuietState(icon: WbIcon.deviceEmpty,
-                                 text: model.text("选择一台设备查看详情", "Select a device to see its details"), height: 196)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
+    private func openEngines() {
+        model.showAllDevices()
     }
 
     @ViewBuilder private var libraryToast: some View {
-        if !model.isEmptyDeviceLibrary, let toast = model.toast {
+        if !model.toastInEngineWindow, !model.isEmptyDeviceLibrary, let toast = model.toast {
             ToastOverlay(toast: toast) { model.dismissToast() }
                 .frame(maxWidth: 440)
                 .padding(.horizontal, WbSpace.lg)
         }
     }
 
-    // MARK: Apps card
+ }
 
-    private var appsCard: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: WbSpace.sm) {
-                Text(model.text("已安装的游戏和应用", "Installed games and apps"))
-                    .wbFont(WbType.title)
-                    .foregroundStyle(WbColor.textPrimary)
-                Spacer(minLength: WbSpace.sm)
-                Button {
-                    if let device = selectedDevice { model.load(device.id) }
-                } label: {
-                    Image(systemName: WbIcon.refresh)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(WbColor.textSecondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+private struct EngineManagementView: View {
+    @ObservedObject var model: CenterModel
+    private var selectedDevice: Device? { model.devices.first { $0.id == model.selected } }
+
+    var body: some View {
+        ZStack {
+            let listVisible = (model.enginePage == nil || configuring) && (model.showingAllDevices || selectedDevice == nil)
+            AllDevicesView(model: model, showsTitlebar: listVisible)
+                .opacity(listVisible ? 1 : 0)
+                .disabled(!listVisible)
+                .accessibilityHidden(!listVisible)
+                .allowsHitTesting(listVisible)
+            switch model.enginePage {
+            case .sharing(let device):
+                VStack(spacing: 0) {
+                    pageHeader(device, model.text("共享文件夹", "Shared folder"), back: model.finishEnginePage)
+                    FolderSyncView(model: model, device: device).id(device.id)
+                }.ignoresSafeArea(.container, edges: .top)
+            case .root(let device):
+                VStack(spacing: 0) {
+                    pageHeader(device, "Root", back: model.finishEnginePage)
+                    FullRootView(model: model, target: RootPresentation(id: device.id, name: device.name), onClose: model.finishEnginePage).id(device.id)
+                }.ignoresSafeArea(.container, edges: .top)
+            case .configuration, nil:
+                if !model.showingAllDevices, let device = selectedDevice {
+                    VStack(spacing: 0) {
+                        pageHeader(device, model.text("概览", "Overview"), back: model.showAllDevices)
+                        DeviceOverviewView(model: model, device: device).id(device.id)
+                    }.ignoresSafeArea(.container, edges: .top)
                 }
-                .buttonStyle(.borderless)
-                .disabled(selectedDevice?.running != true)
-                .help(model.text("刷新应用列表", "Refresh apps"))
-                .accessibilityLabel(model.text("刷新应用列表", "Refresh apps"))
-                Button(model.text("安装 APK", "Install APK"), systemImage: WbIcon.installAPK) {
-                    if let device = selectedDevice { model.chooseFile(device: device.id, apk: true) }
-                }
-                .buttonStyle(WbPillButtonStyle()).controlSize(.regular)
-                .disabled(selectedDevice?.running != true)
             }
-            .padding(.horizontal, WbSpace.lg)
-            .padding(.top, WbSpace.md)
-            .padding(.bottom, WbSpace.sm)
-
-            if let device = selectedDevice, device.running {
-                if model.appsLoading {
-                    CenterQuietState(icon: WbIcon.appEmpty,
-                                     text: model.text("正在读取已安装的游戏和应用…", "Loading installed games and apps…"),
-                                     height: 96, showsProgress: true)
-                } else if let error = model.appsError {
-                    CenterQuietState(icon: WbIcon.warning, text: error, height: 96)
-                } else if model.apps.isEmpty {
-                    CenterQuietState(icon: WbIcon.appEmpty,
-                                     text: model.text("尚未安装可启动的游戏或应用。", "No launchable apps installed yet."),
-                                     height: 120)
-                } else {
-                    List {
-                        ForEach(model.apps) { app in
-                            HStack(spacing: WbSpace.sm + 2) {
-                                WbAppIcon(symbol: WbIcon.appEmpty, imagePath: app.icon, size: 30)
-                                Text(app.name)
-                                    .wbFont(WbType.body)
-                                    .foregroundStyle(WbColor.textPrimary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: WbSpace.sm)
-                                Button(model.text("启动", "Launch")) { model.launch(app, device: device.id) }
-                                    .buttonStyle(WbPillButtonStyle()).controlSize(.regular)
-                            }
-                            .padding(.vertical, 3)
-                            .listRowInsets(EdgeInsets(top: 3, leading: WbSpace.lg, bottom: 3, trailing: WbSpace.lg))
-                        }
+        }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .bottom) {
+                if model.toastInEngineWindow, let toast = model.toast {
+                    ToastOverlay(toast: toast) { model.dismissToast() }
+                        .frame(maxWidth: 440).padding(WbSpace.lg)
+                }
+            }
+            .sheet(isPresented: Binding(get: { configuring }, set: { presented in
+                if !presented && configuring { model.finishEnginePage() }
+            })) {
+                if case .configuration(let details) = model.enginePage {
+                    EditDeviceView(model: model, details: details) { completion in
+                        model.finishEnginePage()
+                        completion()
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                    .frame(maxHeight: .infinity)
+                    .frame(width: 720, height: 540)
+                    .interactiveDismissDisabled()
                 }
-                if let note = model.appsNote {
-                    Text(note)
-                        .wbFont(WbType.caption)
-                        .foregroundStyle(WbColor.textTertiary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, WbSpace.lg)
-                        .padding(.bottom, WbSpace.sm)
-                }
-            } else {
-                CenterQuietState(icon: WbIcon.appEmpty,
-                                 text: selectedDevice == nil
-                                    ? model.text("选择一台设备查看应用。", "Select a device to see its apps.")
-                                    : model.text("启动设备后查看已安装的游戏和应用。", "Start the device to see installed games and apps."),
-                                 height: 150)
+            }
+            .environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
+            .preferredColorScheme(model.colorScheme)
+    }
+
+    private var configuring: Bool {
+        if case .configuration = model.enginePage { return true }
+        return false
+    }
+
+    private func pageHeader(_ device: Device, _ section: String, back: @escaping () -> Void) -> some View {
+        WorkspaceTitlebar {
+            WbWindowHeader(title: section, detail: "· " + model.engineDisplayName(device)) {
+                Button(action: back) { Label(model.text("返回", "Back"), systemImage: "chevron.backward") }
+                    .buttonStyle(WbPillButtonStyle())
+            }
+        }.frame(height: 0)
+    }
+
+}
+
+final class EngineManagementWindowController: NSWindowController, NSWindowDelegate {
+    private weak var model: CenterModel?
+    private var languageUpdate: AnyCancellable?
+    private var appearanceUpdate: AnyCancellable?
+
+    init(model: CenterModel) {
+        self.model = model
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        languageUpdate = model.$language.sink { [weak window] language in
+            window?.title = t("引擎管理", "Engine Management", language)
+        }
+        window.isReleasedWhenClosed = false
+        window.configureWorkspaceHeader(identifier: "miko.engines")
+        appearanceUpdate = model.$appearance.removeDuplicates().sink { [weak window] mode in
+            window?.appearance = CenterModel.appearanceOverride(for: mode)
+        }
+        window.contentView = NSHostingView(rootView: EngineManagementView(model: model)
+            .frame(minWidth: 800, minHeight: 500))
+        super.init(window: window)
+        window.delegate = self
+        _ = window.setFrameUsingName("miko.engine-management")
+        window.setFrameAutosaveName("miko.engine-management")
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func windowWillClose(_ notification: Notification) {
+        let keepAlive = self
+        model?.engineManagerClosed()
+        DispatchQueue.main.async { _ = keepAlive }
+    }
+}
+
+private struct CenterFooter: View {
+    @ObservedObject var model: CenterModel
+    @ObservedObject private var syncHub: SyncHub
+    init(model: CenterModel) { self.model = model; self.syncHub = model.syncHub }
+    var body: some View {
+        HStack(spacing: 9) {
+            Circle().fill(model.devices.contains(where: \.running) ? Color.green : Color.secondary.opacity(0.5)).frame(width: 7, height: 7)
+            Text(model.devices.isEmpty && !model.isEmptyDeviceLibrary
+                 ? model.text("引擎状态未取得", "Engine status unavailable") : model.runningEngineSummary)
+            let starting = model.devices.filter { $0.status.state == "starting" || model.isStartingDevice($0.id) }.count
+            let tasks = TaskCatalog.activeCount(model.jobs)
+            Button { model.openTasks() } label: {
+                Label(tasks > 0 ? model.text("后台任务 · \(tasks)", "Tasks · \(tasks)") : model.text("后台任务", "Tasks"), systemImage: WbIcon.tasks)
+            }
+            .background(TaskButtonAnchor(model: model).allowsHitTesting(false))
+            if starting > 0 { Text(model.text("\(starting) 个正在启动", "\(starting) starting")) }
+            Spacer()
+            Button { model.showAllDevices() } label: {
+                Label(model.text("引擎管理", "Engines"), systemImage: "square.3.layers.3d")
+            }
+            Button { model.openSyncPanel() } label: {
+                Label(syncHub.session == nil ? model.text("同步器", "Synchronizer") : model.text("同步进行中", "Syncing"),
+                      systemImage: "rectangle.on.rectangle")
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    // MARK: Helpers
-
-    private func statusTone(_ device: Device) -> WbStatusTone {
-        switch device.status.state {
-        case "running": return .running
-        case "starting", "booting", "stopping": return .starting
-        case "crashed": return .error
-        default: return .stopped
-        }
-    }
-
-    private func deviceMeta(_ device: Device) -> String {
-        [device.androidVersion, device.imageLabel].joined(separator: " · ")
+        .buttonStyle(.plain)
+        .font(.system(size: 13)).foregroundStyle(WbColor.textSecondary)
+        .padding(.horizontal, 24).frame(height: 46)
+        .overlay(alignment: .top) { WbDivider() }
+        .background(WbColor.surface)
     }
 }

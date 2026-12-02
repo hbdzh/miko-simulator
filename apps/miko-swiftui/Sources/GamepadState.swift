@@ -45,6 +45,13 @@ struct GamepadStickTuning: Codable, Equatable {
     var invertX = false
     var invertY = false
 
+    func axis(_ value: Float, inverted: Bool) -> Double {
+        let value = Double(value)
+        let magnitude = min(1, max(0, (abs(value) - deadzone) / (1 - deadzone)) * sensitivity)
+        let reverse = (value < 0) != inverted
+        return reverse ? -magnitude : magnitude
+    }
+
     var parameters: [String: Any] {
         ["deadzone": deadzone, "sensitivity": sensitivity, "invert_x": invertX, "invert_y": invertY]
     }
@@ -54,6 +61,10 @@ struct GamepadTuning: Codable, Equatable {
     var left = GamepadStickTuning()
     var right = GamepadStickTuning()
     var triggerThreshold = 0.0
+
+    func trigger(_ value: Float) -> Double {
+        min(1, max(0, (Double(value) - triggerThreshold) / (1 - triggerThreshold)))
+    }
 
     var parameters: [String: Any] {
         ["left": left.parameters, "right": right.parameters, "trigger_threshold": triggerThreshold]

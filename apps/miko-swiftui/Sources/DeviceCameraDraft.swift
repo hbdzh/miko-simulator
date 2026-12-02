@@ -6,16 +6,20 @@ struct DeviceCameraDraft: Equatable {
     var front: String
     var backFile: String = ""
     var frontFile: String = ""
+    var backDevice: String = ""
+    var frontDevice: String = ""
 
     static func decode(back: String, front: String) -> DeviceCameraDraft {
-        func source(_ value: String) -> (String, String) {
+        func source(_ value: String) -> (kind: String, file: String, device: String) {
+            if value.hasPrefix("mac:") { return ("mac", "", String(value.dropFirst(4))) }
             for (prefix, kind) in [("imagefile:", "image"), ("videofile:", "video")] {
-                if value.hasPrefix(prefix) { return (kind, String(value.dropFirst(prefix.count))) }
+                if value.hasPrefix(prefix) { return (kind, String(value.dropFirst(prefix.count)), "") }
             }
-            return (value, "")
+            return (value, "", "")
         }
         let b = source(back), f = source(front)
-        return DeviceCameraDraft(back: b.0, front: f.0, backFile: b.1, frontFile: f.1)
+        return DeviceCameraDraft(back: b.kind, front: f.kind, backFile: b.file, frontFile: f.file,
+                                 backDevice: b.device, frontDevice: f.device)
     }
 }
 

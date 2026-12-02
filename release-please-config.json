@@ -16,7 +16,7 @@
       "extra-files": [
         { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version" },
         { "type": "toml", "path": "Cargo.lock", "jsonpath": "$.package[?(!@.source)].version" },
-        { "type": "json", "path": "server.json", "jsonpath": "$.version" }
+        { "type": "json", "path": "packaging/mcp/registry-template.json", "jsonpath": "$.version" }
       ]
     }
   }

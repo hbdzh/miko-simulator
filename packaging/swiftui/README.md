@@ -29,8 +29,6 @@ miko simulator.app/Contents/
   Helpers/miko-center-bridge     设备中心 JSON-RPC 桥（Apache）
   Resources/Miko.icns
   Resources/en.lproj, zh-Hans.lproj
-  Resources/device-list.png, device-detail.png, device-stopped.png
-  Resources/fonts/               TTF 与 OFL 声明
   Resources/licenses/            LICENSE-APACHE、LICENSE-GPL、NOTICE
 ```
 

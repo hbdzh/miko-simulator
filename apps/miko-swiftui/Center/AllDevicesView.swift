@@ -4,103 +4,21 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The same device silhouette is used in the sidebar, cards and overview.
-enum DeviceArtworkState {
-    case stopped, starting, running
-
-    init(deviceState: String) {
-        switch deviceState {
-        case "running": self = .running
-        case "starting", "booting": self = .starting
-        default: self = .stopped
-        }
-    }
-}
-
-struct DeviceArtwork: View {
-    let state: DeviceArtworkState
-    let frame: CGImage?
-    let width: CGFloat
-    let height: CGFloat
-
-    private var bodyRadius: CGFloat { width * 0.19 }
-    private var inset: CGFloat { max(1.5, width * 0.065) }
-    private var screenRadius: CGFloat { width * 0.135 }
-    private var statusColor: Color {
-        switch state {
-        case .running: return Color(nsColor: .systemGreen)
-        case .starting: return Color(nsColor: .systemOrange)
-        case .stopped: return Color(nsColor: .systemGray)
-        }
-    }
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: bodyRadius, style: .continuous)
-                .fill(LinearGradient(colors: [Color(white: 0.38), Color(white: 0.13), Color(white: 0.26)],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-            RoundedRectangle(cornerRadius: bodyRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: max(0.5, width * 0.015))
-            screen
-                .frame(width: width - inset * 2, height: height - inset * 2)
-                .clipShape(RoundedRectangle(cornerRadius: screenRadius, style: .continuous))
-            Circle()
-                .fill(Color.black.opacity(0.72))
-                .frame(width: max(1.5, width * 0.065), height: max(1.5, width * 0.065))
-                .frame(maxHeight: .infinity, alignment: .top)
-                .padding(.top, inset + width * 0.08)
-        }
-        .frame(width: width, height: height)
-        .overlay(alignment: .bottomTrailing) {
-            Circle().fill(statusColor)
-                .frame(width: max(5, width * 0.14), height: max(5, width * 0.14))
-                .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: max(1, width * 0.025)))
-                .padding(.trailing, max(0.5, width * 0.015))
-                .padding(.bottom, max(0.5, width * 0.015))
-        }
-        .accessibilityHidden(true)
-    }
-
-    @ViewBuilder private var screen: some View {
-        if state == .running, let frame {
-            Image(decorative: frame, scale: 1).resizable().scaledToFill()
-        } else {
-            ZStack {
-                LinearGradient(colors: state == .running
-                               ? [Color(red: 0.25, green: 0.32, blue: 0.40), Color(red: 0.12, green: 0.16, blue: 0.22)]
-                               : [Color(white: 0.17), Color(white: 0.075)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                if state == .stopped {
-                    LinearGradient(colors: [.white.opacity(0.09), .clear, .clear],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                } else if state == .starting {
-                    ProgressView().controlSize(.mini).tint(.white.opacity(0.8))
-                        .scaleEffect(min(1, width / 40))
-                }
-            }
-        }
-    }
-}
-
-/// Compact previews use the existing player frame when one is available.
+/// Engine management uses a neutral engine icon rather than a phone preview.
 struct DevicePreview: View {
     @ObservedObject var model: CenterModel
     let device: Device
     let width: CGFloat
     let height: CGFloat
 
-    @ViewBuilder var body: some View {
-        if device.running {
-            TimelineView(.periodic(from: .now, by: 2)) { _ in preview }
-        } else {
-            preview
-        }
-    }
-
-    private var preview: some View {
-        DeviceArtwork(state: DeviceArtworkState(deviceState: device.status.state),
-                      frame: device.running ? (model.players[device.id]?.transport.lastFrame ?? model.deviceThumbnails[device.id]) : nil,
-                      width: width, height: height)
+    var body: some View {
+        Image(systemName: "cpu")
+            .font(.system(size: min(width, height) * 0.44, weight: .medium))
+            .foregroundStyle(device.running ? WbColor.accentText : Color.secondary)
+            .frame(width: width, height: height)
+            .background(device.running ? WbColor.accentContainer : Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: min(width, height) * 0.24, style: .continuous))
+            .accessibilityHidden(true)
     }
 }
 
@@ -108,7 +26,7 @@ struct DevicePreview: View {
 /// the existing overview without starting it or opening its player.
 struct AllDevicesView: View {
     @ObservedObject var model: CenterModel
-    @ObservedObject private var groups: DeviceGroups
+    @ObservedObject private var appWindows: AvoAppWindows
     @State private var budget: DeviceBudget?
     @State private var budgetError = false
     @State private var budgetLoading = false
@@ -116,63 +34,73 @@ struct AllDevicesView: View {
     @State private var budgetGeneration = 0
     @AppStorage(BackgroundFrameMode.defaultsKey) private var backgroundFrameMode = BackgroundFrameMode.saveResources.rawValue
     @State private var selectedDevices = Set<String>()
-    @State private var startInterval = 2
-    @State private var selectedGroup: String?
-    @State private var showFlowEditor = false
+    @AppStorage("miko.batchStartInterval") private var startInterval = 2
+    @State private var engineQuery = ""
+    @State private var showingResources = false
+    @State private var selecting = false
+    @State private var selectionAnchor: String?
+    @ObservedObject private var batch: BatchDeviceOperations
     @State private var showBudgetInfo = false
     @State private var showDeviceUsage = false
-    init(model: CenterModel) {
+    @State private var showAndroidWidgets = false
+    let showsTitlebar: Bool
+
+    init(model: CenterModel, showsTitlebar: Bool) {
+        self.showsTitlebar = showsTitlebar
         self.model = model
-        self.groups = model.deviceGroups
+        self.appWindows = model.avoAppWindows
+        self.batch = model.batchOperations
     }
     private var visibleDevices: [Device] {
-        guard let id = selectedGroup, let group = groups.groups.first(where: { $0.id == id }) else { return model.filteredDevices }
-        return model.filteredDevices.filter { group.devices.contains($0.id) }
+        model.devices.filter { engineQuery.isEmpty || model.engineDisplayName($0).localizedCaseInsensitiveContains(engineQuery) }
+    }
+
+    private var deviceSummary: String {
+        let total = model.devices.count
+        let running = model.devices.filter(\.running).count
+        if !engineQuery.isEmpty {
+            let visible = visibleDevices.count
+            return t("匹配 \(visible) / 共 \(total) 台", "\(visible) of \(total) engines match")
+        }
+        return t("\(total) 台引擎 · \(running) 台运行中",
+                 total == 1 ? "1 engine · \(running) running" : "\(total) engines · \(running) running")
     }
     private let budgetTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     private func t(_ zh: String, _ en: String) -> String { model.text(zh, en) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                Text(t("全部设备", "All devices") + " (\(visibleDevices.count))")
-                    .font(.title3.weight(.semibold)).lineLimit(1)
-                Spacer(minLength: 8)
-                Button(t("排列窗口", "Arrange windows")) { model.arrangePlayerWindows() }
-                    .buttonStyle(WbPillButtonStyle())
-                    .disabled(!model.hasPlayers)
-                viewPicker
-                newDeviceButton
-                    .buttonStyle(.borderedProminent)
-            }
-            budgetSummary
-            groupControls
-            if visibleDevices.isEmpty {
-                VStack(spacing: 8) {
-                    Text(t("没有匹配的设备", "No matching devices")).foregroundStyle(.secondary)
-                    Button(t("显示全部设备", "Show all devices")) { model.deviceQuery = ""; selectedGroup = nil }
-                        .buttonStyle(WbPillButtonStyle())
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    if model.gridView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 14)], spacing: 14) {
-                            ForEach(visibleDevices) { device in deviceCard(device) }
-                        }
-                    } else {
-                        LazyVStack(spacing: 8) {
-                            ForEach(visibleDevices) { device in deviceRow(device) }
-                        }
+        VStack(spacing: 0) {
+            if showsTitlebar {
+                WorkspaceTitlebar {
+                    WbWindowHeader(title: t("引擎管理", "Engines")) {
+                        NativeSearchField(text: $engineQuery, placeholder: t("搜索引擎", "Search engines"),
+                                          identifier: "engine-library-search", focusRequest: model.engineSearchFocusRequest)
+                            .frame(width: 180, height: 30)
+                        newDeviceButton.buttonStyle(.borderedProminent)
                     }
-                }
+                }.frame(height: 0)
             }
+            engineContent
+            Divider()
+            footer
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(WbColor.surface)
+        .ignoresSafeArea(.container, edges: .top)
+        .onChange(of: model.engineMultiSelectionRequest) { _, _ in selecting = true }
+        .sheet(isPresented: $showingResources) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(t("资源", "Resources")).font(.windowHeading)
+                budgetSummary
+                HStack {
+                    Spacer()
+                    Button(t("完成", "Done")) { showingResources = false }.keyboardShortcut(.cancelAction)
+                }
+            }.padding(24).frame(width: 680)
+        }
+        .tint(WbColor.accent)
         .accessibilityIdentifier("all-devices-view")
-        .sheet(isPresented: $showFlowEditor) {
-            FlowEditorView(model: model, initialDevices: selectedDevices)
-        }
+        .sheet(isPresented: $showAndroidWidgets) { AndroidWidgetLibrary(model: model) }
+        .onChange(of: model.devices.map(\.id)) { ids in selectedDevices.formIntersection(ids) }
         .onAppear { refreshBudget() }
         .onDisappear { budgetGeneration += 1; budgetLoading = false; budgetRefreshPending = false }
         .onReceive(budgetTimer) { _ in refreshBudget() }
@@ -181,6 +109,106 @@ struct AllDevicesView: View {
             let mode = BackgroundFrameMode(rawValue: value) ?? .saveResources
             for player in model.players.values { player.transport.setBackgroundFrameMode(mode) }
         }
+    }
+
+    private var engineContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if visibleDevices.isEmpty {
+                VStack(spacing: 8) {
+                    if model.isEmptyDeviceLibrary {
+                        Text(t("还没有引擎", "No engines yet")).foregroundStyle(.secondary)
+                    } else if model.devices.isEmpty {
+                        if !model.deviceListLoading, model.deviceListError != nil || model.connectionNeedsRetry {
+                            Text(t("无法读取引擎列表", "Could Not Load Engines")).foregroundStyle(.secondary)
+                            Button(t("重新读取引擎", "Retry Loading Engines"), action: model.retryDeviceList)
+                                .buttonStyle(WbPillButtonStyle())
+                        } else {
+                            ProgressView(t("正在读取引擎…", "Loading engines…")).controlSize(.small)
+                        }
+                    } else {
+                        Text(t("没有匹配的引擎", "No matching engines")).foregroundStyle(.secondary)
+                        Button(t("清除搜索", "Clear Search")) { engineQuery = "" }
+                            .buttonStyle(WbPillButtonStyle())
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                if !model.gridView {
+                    HStack(spacing: 12) {
+                        Text(t("名称", "Name")).frame(maxWidth: .infinity, alignment: .leading)
+                        Text(t("状态", "Status")).frame(width: 116, alignment: .leading)
+                        Text(t("操作", "Actions")).frame(width: 210, alignment: .leading)
+                    }.font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.horizontal, 12)
+                }
+                ScrollView {
+                    if model.gridView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 315, maximum: 460), spacing: 14, alignment: .top)], spacing: 14) {
+                            ForEach(visibleDevices) { device in deviceCard(device) }
+                        }
+                    } else {
+                        LazyVStack(spacing: 0) {
+                            ForEach(visibleDevices) { device in deviceRow(device) }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(WbColor.surface)
+    }
+
+    private var budgetWarning: String? {
+        if let rejected = model.refusedStartBudget,
+           model.devices.contains(where: { $0.id == rejected.deviceID && !$0.running }) {
+            let limit = budget?.budget_mb ?? rejected.refusal.budget_mb
+            let used = budget?.used_mb ?? rejected.refusal.used_mb
+            let free = limit > used ? limit - used : 0
+            if budget?.budget_percent != 0 && free < rejected.refusal.needed_mb {
+                let needed = DeviceBudget.gigabytes(rejected.refusal.needed_mb)
+                let available = DeviceBudget.gigabytes(free)
+                return t("启动需要 \(needed)，预算剩余 \(available)", "Start needs \(needed), \(available) available")
+            }
+        }
+        if let budget, budget.budget_percent > 0, budget.used_mb >= budget.budget_mb {
+            return t("内存预算已用尽", "Memory budget exhausted")
+        }
+        return nil
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if selecting || !selectedDevices.isEmpty || batch.running {
+                HStack {
+                    batchControls
+                    Button(t("完成", "Done")) {
+                        selecting = false
+                        selectedDevices.removeAll()
+                        selectionAnchor = nil
+                    }.disabled(batch.running)
+                }
+            }
+            HStack {
+                Text(deviceSummary).foregroundStyle(.secondary)
+                if let budgetWarning {
+                    Label(budgetWarning, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(WbColor.warning)
+                    Button(t("调整预算", "Edit Budget")) { model.settingsCategory = 2; model.present(.settings) }
+                }
+                Spacer()
+                Menu(t("资源与工具", "Resources & Tools")) {
+                    Section(t("资源", "Resources")) {
+                        Button(t("内存预算与后台画面…", "Memory Budget & Background Display…")) { showingResources = true }
+                    }
+                    Section(t("工具", "Tools")) {
+                        Button(t("自动化流程…", "Automation Workflows…")) { model.openFlowEditor(initialDevices: selectedDevices) }
+                        Button(t("小组件", "Widgets")) { showAndroidWidgets = true }
+                        Button(t("排列窗口", "Arrange windows")) { model.arrangePlayerWindows() }
+                            .disabled(!model.hasPlayers && !appWindows.hasWindows)
+                        Button(t("系统状态…", "System Status…")) { model.openSystemStatus() }
+                    }
+                }.fixedSize()
+            }.font(.callout)
+        }.padding(.horizontal, 24).padding(.vertical, 8)
     }
 
     private func refreshBudget() {
@@ -203,14 +231,20 @@ struct AllDevicesView: View {
     private var budgetSummary: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Label(t("设备内存预算", "Device memory budget"), systemImage: "memorychip")
+                Label(t("引擎内存预算", "Engine memory budget"), systemImage: "memorychip")
                     .font(.subheadline.weight(.semibold)).fixedSize()
                 if let budget {
-                    ProgressView(value: budget.fraction)
-                        .tint(budget.used_mb > budget.budget_mb ? .orange : .accentColor)
-                        .frame(minWidth: 50, maxWidth: .infinity)
-                    Text("\(DeviceBudget.gigabytes(budget.used_mb)) / \(DeviceBudget.gigabytes(budget.budget_mb))")
-                        .font(.caption.monospacedDigit()).fixedSize()
+                    if budget.budget_percent == 0 {
+                        Spacer()
+                        Text(t("未限制 · 已配置 ", "Unlimited · configured ") + DeviceBudget.gigabytes(budget.used_mb))
+                            .font(.caption.monospacedDigit()).fixedSize()
+                    } else {
+                        ProgressView(value: budget.fraction)
+                            .tint(budget.used_mb > budget.budget_mb ? .orange : .accentColor)
+                            .frame(minWidth: 50, maxWidth: .infinity)
+                        Text("\(DeviceBudget.gigabytes(budget.used_mb)) / \(DeviceBudget.gigabytes(budget.budget_mb))")
+                            .font(.caption.monospacedDigit()).fixedSize()
+                    }
                 } else if budgetLoading {
                     Spacer(); ProgressView().controlSize(.small)
                 } else {
@@ -218,17 +252,21 @@ struct AllDevicesView: View {
                     Button(t("重试", "Retry")) { refreshBudget() }
                         .buttonStyle(WbPillButtonStyle()).disabled(!budgetError)
                 }
+                Button(t("调整预算", "Edit Budget")) { model.settingsCategory = 2; model.present(.settings) }
                 Button { showBudgetInfo.toggle() } label: { Image(systemName: "info.circle") }
                     .buttonStyle(.plain)
                     .accessibilityLabel(t("预算说明", "Budget information"))
-                    .popover(isPresented: $showBudgetInfo, arrowEdge: .bottom) {
+                    .sheet(isPresented: $showBudgetInfo) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(t("设备内存预算", "Device memory budget")).font(.headline)
+                            Text(t("引擎内存预算", "Engine memory budget")).font(.headline)
                             if let budget {
-                                Text(t("预算为 Mac 内存的 \(budget.budget_percent)%；预算占用取预估值与最近测量值的较大者。CPU 和内存约每 30 秒采样，CPU 100% 相当于一个逻辑核心。", "Budget is \(budget.budget_percent)% of Mac memory; usage is the greater of estimated and last measured values. CPU and memory are sampled about every 30 seconds; 100% CPU is one logical core."))
+                                Text(budget.budget_percent == 0 ? t("当前未限制设备内存。", "Device memory is currently unlimited.") : t("预算为 Mac 内存的 \(budget.budget_percent)%。", "The budget is \(budget.budget_percent)% of Mac memory."))
+                                Text(t("预算按运行中设备的配置内存计算。CPU 和常驻内存为各设备 VMM 进程的采样值，约每 30 秒更新；CPU 100% 相当于一个逻辑核心。", "The budget uses configured memory for running devices. CPU and resident memory are sampled from each device's VMM process about every 30 seconds; 100% CPU is one logical core."))
                             }
                             Text(t("节省资源时，后台可见窗口最高显示 5 帧/秒，隐藏窗口暂停显示；仅减少播放器画面开销。", "In resource-saving mode, visible background windows display up to 5 fps and hidden windows pause display; only player display overhead is reduced."))
-                            Text(t("多开建议：新建设备可选择 agent-lean（720 × 1280、2 核、2 GB 内存、关闭音频和摄像头）；不会自动修改已有配置。", "For multiple devices, consider the agent-lean profile (720 × 1280, 2 cores, 2 GB RAM, audio and cameras off). Existing settings are not changed."))
+                            Text(t("多开时可在新建引擎的高级配置中调整 CPU 和内存。", "For multiple devices, adjust CPU and memory in the new device's advanced settings."))
+                            Button(t("完成", "Done")) { showBudgetInfo = false }
+                                .keyboardShortcut(.cancelAction).frame(maxWidth: .infinity, alignment: .trailing)
                         }.font(.caption).frame(width: 320, alignment: .leading).padding(16)
                     }
             }
@@ -241,13 +279,13 @@ struct AllDevicesView: View {
                     VStack(spacing: 6) {
                         ForEach(model.devices) { device in
                             HStack {
-                                Text(device.name).lineLimit(1)
+                                Text(model.engineDisplayName(device)).lineLimit(1)
                                 Text(device.statusText(language: model.language)).foregroundStyle(.secondary)
                                 Spacer()
                                 if let usage = budget.devices.first(where: { $0.id == device.id }) {
                                     Text(usage.cpu_percent.map { "CPU \($0)%" } ?? t("CPU 等待采样", "CPU awaiting sample"))
                                     Text(usage.measured_mb.map { t("实测 ", "Measured ") + DeviceBudget.gigabytes($0) } ?? t("等待采样", "Awaiting sample"))
-                                    Text(t("预算 ", "Budget ") + DeviceBudget.gigabytes(usage.countedMB)).foregroundStyle(.secondary)
+                                    Text(t("配置 ", "Configured ") + DeviceBudget.gigabytes(usage.expected_mb)).foregroundStyle(.secondary)
                                 }
                                 if device.running {
                                     Button(t("停止", "Stop")) { model.stop(device.id) }
@@ -259,8 +297,8 @@ struct AllDevicesView: View {
                 }.frame(maxHeight: 130)
             }
         }
-        .padding(12)
-        .modifier(WbCardMaterial(radius: 10))
+        .padding(.vertical, 8)
+        .wbDivider()
         .accessibilityIdentifier("device-memory-budget")
     }
 
@@ -284,170 +322,98 @@ struct AllDevicesView: View {
         Button {
             withAnimation(.easeInOut(duration: 0.18)) { showDeviceUsage.toggle() }
         } label: {
-            Label(t("查看各设备占用", "Device usage"), systemImage: showDeviceUsage ? "chevron.down" : "chevron.right")
+            Label(t("查看各引擎占用", "Engine usage"), systemImage: showDeviceUsage ? "chevron.down" : "chevron.right")
                 .labelStyle(.titleAndIcon)
         }
         .buttonStyle(.link).font(.system(size: 13))
         .disabled(budget == nil || model.devices.isEmpty)
     }
 
-    private var viewPicker: some View {
-        WbSegmentedControl(
-            label: t("设备显示方式", "Device view"),
-            selectedLabel: t("已选择", "Selected"),
-            selection: $model.gridView,
-            options: [
-                .init(value: false, title: t("列表", "List"), symbol: "list.bullet"),
-                .init(value: true, title: t("网格", "Grid"), symbol: "square.grid.2x2")
-            ],
-            iconOnly: true
-        ).frame(width: 76)
-    }
-
     private var newDeviceButton: some View {
-        Button(t("新建设备", "New device"), systemImage: "plus") { model.present(.newDevice) }
-    }
-
-    private var groupControls: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                groupPicker
-                Spacer(minLength: 8)
-                batchControls
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                groupPicker
-                batchControls
-            }
-        }
+        Button(t("新建引擎", "New engine"), systemImage: "plus") {
+            if model.isEmptyDeviceLibrary { model.openFirstEngineSetup() }
+            else { model.present(.newDevice, relativeTo: model.engineManagementWindow?.window) }
+        }.disabled(model.devices.isEmpty && !model.isEmptyDeviceLibrary)
     }
 
     private var batchControls: some View {
         BatchControls(model: model, batch: model.batchOperations, selected: $selectedDevices,
-                      startInterval: $startInterval, visibleDevices: visibleDevices,
-                      showFlowEditor: { showFlowEditor = true })
+                      startInterval: $startInterval, visibleDevices: visibleDevices)
     }
 
-    private var groupPicker: some View {
-        HStack(spacing: 6) {
-            Text(t("分组：", "Group:"))
-            Picker(t("设备分组", "Device group"), selection: $selectedGroup) {
-                Text(t("全部设备", "All devices")).tag(String?.none)
-                ForEach(groups.groups) { group in Text(group.name).tag(Optional(group.id)) }
-            }.labelsHidden().wbDropdownStyle().frame(maxWidth: 160)
-            Button(t("新建分组", "New group"), systemImage: "plus") {
-                if let name = groupName(title: t("新建设备分组", "New device group"), current: "") {
-                    do { try groups.create(name: name, devices: selectedDevices) } catch { model.showError(groupError(error.localizedDescription)) }
-                }
-            }.buttonStyle(.borderless)
-            if let id = selectedGroup, let group = groups.groups.first(where: { $0.id == id }) {
-                Menu {
-                    Button(t("添加所选设备", "Add selected devices")) { changeGroup(id, add: true) }.disabled(selectedDevices.isEmpty)
-                    Button(t("移除所选设备", "Remove selected devices")) { changeGroup(id, add: false) }.disabled(selectedDevices.isEmpty)
-                    Button(t("重命名…", "Rename…")) {
-                        if let name = groupName(title: t("重命名分组", "Rename group"), current: group.name) {
-                            do { try groups.rename(id: id, name: name) } catch { model.showError(groupError(error.localizedDescription)) }
-                        }
-                    }
-                    Button(t("删除分组", "Delete group"), role: .destructive) {
-                        do { try groups.delete(id: id); selectedGroup = nil } catch { model.showError(groupError(error.localizedDescription)) }
-                    }
-                } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help(t("编辑分组", "Edit group"))
+    private func activate(_ device: Device) {
+        let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+        if flags.contains(.shift) {
+            selecting = true
+            let ids = visibleDevices.map(\.id)
+            if let end = ids.firstIndex(of: device.id) {
+                let start = selectionAnchor.flatMap { ids.firstIndex(of: $0) } ?? end
+                if !flags.contains(.command) { selectedDevices.subtract(ids) }
+                selectedDevices.formUnion(ids[min(start, end)...max(start, end)])
+                selectionAnchor = ids[start]
             }
-            if let error = groups.error { Text(groupError(error)).font(.caption).foregroundStyle(.red) }
+        } else if selecting || flags.contains(.command) {
+            selecting = true
+            if !selectedDevices.insert(device.id).inserted { selectedDevices.remove(device.id) }
+            selectionAnchor = device.id
+        } else {
+            selectionAnchor = device.id
+            model.select(device.id)
         }
-        .font(.system(size: 12))
-        .frame(minHeight: 36)
-    }
-
-    private func changeGroup(_ id: String, add: Bool) {
-        do { try groups.update(id: id, devices: selectedDevices, add: add) } catch { model.showError(groupError(error.localizedDescription)) }
-    }
-
-    private func groupError(_ message: String) -> String {
-        switch message {
-        case "Unsupported device group version": return t("设备分组版本过高，请升级 miko。", message)
-        case "Invalid device groups": return t("设备分组文件无效，原文件未修改。", message)
-        case "Group not found": return t("找不到设备分组。", message)
-        case "Group name must contain 1–80 characters": return t("分组名称须为 1–80 个字符。", message)
-        case "A group with this name already exists": return t("已存在同名分组。", message)
-        case "Existing device groups could not be read; they were not overwritten": return t("无法读取已有分组，原文件未覆盖。", message)
-        case "Device data directory is not available": return t("设备数据目录尚不可用。", message)
-        default: return t("设备分组操作失败：", "Device group operation failed: ") + message
-        }
-    }
-
-    private func groupName(title: String, current: String) -> String? {
-        let alert = NSAlert(); alert.messageText = title
-        alert.addButton(withTitle: t("保存", "Save")); alert.addButton(withTitle: t("取消", "Cancel"))
-        let field = NSTextField(string: current); field.sizeToFit(); field.frame.size.width = 260; alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
     }
 
     private func selectionControl(_ device: Device) -> some View {
-        Toggle(t("选择设备", "Select device") + " " + device.name, isOn: Binding(
+        Toggle(model.engineDisplayName(device), isOn: Binding(
             get: { selectedDevices.contains(device.id) },
-            set: { if $0 { selectedDevices.insert(device.id) } else { selectedDevices.remove(device.id) } }
+            set: { if $0 { selectedDevices.insert(device.id) } else { selectedDevices.remove(device.id) }; selectionAnchor = device.id }
         ))
         .toggleStyle(.checkbox).labelsHidden()
-        .accessibilityLabel(t("选择设备：", "Select device: ") + device.name)
     }
 
     private func deviceRow(_ device: Device) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
-                selectionControl(device)
-                deviceLink(device, thumbnailWidth: 32, thumbnailHeight: 56)
-                Spacer(minLength: 8)
-                deviceSettings(device)
-                deviceAction(device)
-                DeviceMoreButton(model: model, device: device).frame(width: 30, height: 28)
+                if selecting { selectionControl(device) }
+                deviceLink(device, thumbnailWidth: 32, thumbnailHeight: 36)
+                status(device).frame(width: 116, alignment: .leading)
+                deviceAction(device).fixedSize(horizontal: true, vertical: false).frame(width: 130, alignment: .leading)
+                deviceSettings(device).frame(width: 26)
+                EngineActionsButton(model: model, device: device).frame(width: 30, height: 28)
             }
             BatchResultLine(batch: model.batchOperations, id: device.id, language: model.language)
         }
-        .padding(.horizontal, 14).padding(.vertical, 14)
-        .modifier(WbCardMaterial(radius: 10))
-        .onAppear { model.loadCardHardware(device.id) }
+        .padding(.horizontal, 12).padding(.vertical, 14)
+        .background(selectedDevices.contains(device.id) ? WbColor.accent.opacity(0.10) : Color.clear)
+        .wbDivider()
     }
 
     private func deviceCard(_ device: Device) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
-                selectionControl(device)
-                deviceLink(device, thumbnailWidth: 42, thumbnailHeight: 72)
+                if selecting { selectionControl(device) }
+                deviceLink(device, thumbnailWidth: 52, thumbnailHeight: 52)
             }
             HStack {
+                status(device)
+                Spacer(minLength: 0)
+                deviceAction(device).fixedSize()
                 deviceSettings(device)
-                deviceAction(device)
-                Spacer()
-                DeviceMoreButton(model: model, device: device).frame(width: 30, height: 28)
+                EngineActionsButton(model: model, device: device).frame(width: 30, height: 28)
             }
             BatchResultLine(batch: model.batchOperations, id: device.id, language: model.language)
         }
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
         .modifier(WbCardMaterial(radius: 10))
-        .onAppear { model.loadCardHardware(device.id) }
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(selectedDevices.contains(device.id) ? WbColor.accent : Color.clear).allowsHitTesting(false))
     }
 
     private func deviceLink(_ device: Device, thumbnailWidth: CGFloat, thumbnailHeight: CGFloat) -> some View {
-        Button { model.select(device.id) } label: {
+        Button { activate(device) } label: {
             HStack(spacing: 12) {
                 DevicePreview(model: model, device: device, width: thumbnailWidth, height: thumbnailHeight)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(device.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                    HStack(spacing: 5) {
-                        Circle().fill(device.running ? Color.green : (device.stopped ? Color.secondary : Color.orange))
-                            .frame(width: 6, height: 6).accessibilityHidden(true)
-                        Text(device.statusText(language: model.language) + " · " + device.androidVersionShort)
-                            .lineLimit(1)
-                    }
-                    .font(.system(size: 13)).foregroundStyle(.secondary)
-                    if let hardware = model.cardHardware[device.id] {
-                        Text(hardware.summary(language: model.language)).font(.caption).lineSpacing(2).foregroundStyle(.secondary).lineLimit(2)
-                    }
+                    Text(model.engineDisplayName(device)).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    Text(device.androidVersionShort).font(.caption).foregroundStyle(.secondary)
                     if let app = model.appSearchMatches[device.id] {
                         Text(t("匹配应用：\(app)", "Matching app: \(app)"))
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -456,30 +422,47 @@ struct AllDevicesView: View {
             }.contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(t("查看设备：\(device.name)", "View device: \(device.name)"))
+        .help(model.engineDisplayName(device))
+        .accessibilityLabel(t("查看引擎：\(model.engineDisplayName(device))", "View engine: \(model.engineDisplayName(device))"))
+        .accessibilityValue(device.statusText(language: model.language) + " · " + device.androidVersionShort)
+    }
+
+    private func status(_ device: Device) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(device.status.state == "crashed" ? WbColor.negative :
+                          device.paused == true ? WbColor.warning :
+                          device.running ? WbColor.positive :
+                          device.stopped ? WbColor.textTertiary : WbColor.accent)
+                .frame(width: 6, height: 6).accessibilityHidden(true)
+            Text(device.statusText(language: model.language))
+                .lineLimit(1)
+        }
+        .font(.system(size: 13)).foregroundStyle(.secondary)
     }
 
     private func deviceSettings(_ device: Device) -> some View {
-        Button { model.presentDeviceSettingsFromList(device.id) } label: {
+        Button {
+            model.presentDeviceSettings(device.id, relativeTo: model.engineManagementWindow?.window)
+        } label: {
             Image(systemName: "gearshape")
         }
         .buttonStyle(.borderless)
-        .help(t("设备配置", "Device settings"))
-        .accessibilityLabel(t("设备配置：", "Device settings: ") + device.name)
+        .help(t("引擎配置", "Engine settings"))
+        .accessibilityLabel(t("引擎配置：", "Engine settings: ") + model.engineDisplayName(device))
         .disabled(model.busy.contains(device.id) || model.directEditLoadingID != nil)
     }
 
     @ViewBuilder private func deviceAction(_ device: Device) -> some View {
-        switch DeviceOverviewPrimaryAction(state: device.status.state) {
+        switch model.isStartingDevice(device.id) ? .cancelStart : DeviceOverviewPrimaryAction(state: device.status.state) {
         case .start:
             Button(t("启动", "Start"), systemImage: "play") { model.start(device.id) }
                 .buttonStyle(.borderedProminent).disabled(model.busy.contains(device.id))
         case .stop:
-            Button(t("停止", "Stop"), systemImage: "stop") { model.stop(device.id) }
-                .buttonStyle(WbPillButtonStyle()).disabled(model.busy.contains(device.id))
+            Button(t("打开窗口", "Open Window"), systemImage: "macwindow") { model.focusOrOpenDeviceWindow(device.id) }
+                .buttonStyle(WbPillButtonStyle())
         case .cancelStart:
             Button(t("取消启动", "Cancel start")) { model.stop(device.id) }
-                .buttonStyle(WbPillButtonStyle()).disabled(model.busy.contains(device.id))
+                .buttonStyle(WbPillButtonStyle()).disabled(!model.canCancelStart(device.id))
         case .progress:
             ProgressView().controlSize(.small)
         }
@@ -491,85 +474,121 @@ private struct BatchControls: View {
     @ObservedObject var batch: BatchDeviceOperations
     @Binding var selected: Set<String>
     @Binding var startInterval: Int
-    @State private var pendingDeletion: Set<String> = []
-    @State private var confirmingDeletion = false
     let visibleDevices: [Device]
-    let showFlowEditor: () -> Void
     private func t(_ zh: String, _ en: String) -> String { model.text(zh, en) }
     private var visibleIDs: Set<String> { Set(visibleDevices.map(\.id)) }
-    private var selectedCount: Int { model.devices.filter { selected.contains($0.id) }.count }
-    private var deletable: Set<String> {
-        Set(model.devices.filter { selected.contains($0.id) && $0.stopped && !model.busy.contains($0.id) }.map(\.id))
+    private var selectedIDs: Set<String> { selected }
+    private var selectedCount: Int { selectedIDs.count }
+    private var available: [Device] {
+        model.devices.filter { selectedIDs.contains($0.id) && !model.busy.contains($0.id) }
     }
+    private var stopped: [Device] { available.filter(\.stopped) }
+    private var runningIDs: Set<String> { Set(available.filter(\.running).map(\.id)) }
+    private var stoppedIDs: Set<String> { Set(stopped.map(\.id)) }
+    private var stoppableIDs: Set<String> { Set(available.filter { !$0.stopped }.map(\.id)) }
     private var allVisibleSelected: Bool { !visibleIDs.isEmpty && visibleIDs.isSubset(of: selected) }
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                selectionSummary
+                Spacer(minLength: 8)
+                selectionActions
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                selectionSummary
+                selectionActions
+            }
+        }
+        .font(.system(size: 12))
+        .frame(minHeight: 36)
+        .animation(.easeInOut(duration: 0.18), value: selectedCount > 0)
+    }
+
+    private var selectionSummary: some View {
         HStack(spacing: 8) {
             Toggle(t("全选", "Select all"), isOn: Binding(
                 get: { allVisibleSelected },
                 set: { if $0 { selected.formUnion(visibleIDs) } else { selected.subtract(visibleIDs) } }
             )).toggleStyle(.checkbox).disabled(visibleIDs.isEmpty)
+                .help(t("选择当前列表的 \(visibleIDs.count) 台引擎", "Select the \(visibleIDs.count) engines in the current list"))
             if selectedCount > 0 {
-                Text("\(selectedCount)").font(.caption).foregroundStyle(.secondary)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        Button(t("批量启动", "Start")) { model.beginBatch(.start(interval: TimeInterval(startInterval)), ids: selected) }
-                        Button(t("批量停止", "Stop")) { model.beginBatch(.stop, ids: selected) }
-                        Button(t("安装 APK", "Install APK")) { chooseAPK() }
-                    }.disabled(batch.running).buttonStyle(.borderless)
-                    Menu(t("批量操作", "Batch actions")) {
-                        Button(t("批量启动", "Start selected")) { model.beginBatch(.start(interval: TimeInterval(startInterval)), ids: selected) }
-                        Button(t("批量停止", "Stop selected")) { model.beginBatch(.stop, ids: selected) }
-                        Button(t("安装 APK…", "Install APK…")) { chooseAPK() }
-                    }.disabled(batch.running)
-                }
+                Menu {
+                    ForEach(model.devices.filter { selected.contains($0.id) }) { device in Text(model.engineDisplayName(device)) }
+                } label: {
+                    let hidden = selected.subtracting(visibleIDs).count
+                    Text(t("已选 \(selectedCount) 台", "\(selectedCount) selected") + (hidden == 0 ? "" : t(" · 筛选外 \(hidden)", " · \(hidden) hidden")))
+                }.fixedSize()
             }
-            if batch.running {
-                Button(batch.cancelling ? t("正在取消…", "Cancelling…") : t("取消任务", "Cancel task")) { batch.cancel() }
-                    .buttonStyle(WbPillButtonStyle()).disabled(batch.cancelling)
-            }
-            Menu {
-                if selectedCount > 0 {
-                    Button(t("批量克隆", "Clone selected")) { model.beginBatch(.clone, ids: selected) }.disabled(batch.running)
-                    Button(t("批量删除…", "Delete selected…"), role: .destructive) {
-                        pendingDeletion = deletable
-                        confirmingDeletion = true
-                    }
-                        .disabled(batch.running || deletable.count != selectedCount)
-                    Menu(t("启动间隔", "Start interval")) {
-                        ForEach(0...30, id: \.self) { seconds in
-                            Button { startInterval = seconds } label: {
-                                if startInterval == seconds { Label("\(seconds) s", systemImage: "checkmark") }
-                                else { Text("\(seconds) s") }
-                            }
-                        }
-                    }.disabled(batch.running)
-                    Button(t("清除全部选择", "Clear all selections")) { selected.removeAll() }
-                    Divider()
-                }
-                Button(t("界面流程…", "UI workflows…"), action: showFlowEditor)
-            } label: { Image(systemName: "ellipsis.circle") }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help(t("更多操作", "More actions"))
-        }
-        .font(.system(size: 12))
-        .frame(minHeight: 36)
-        .animation(.easeInOut(duration: 0.18), value: selectedCount > 0)
-        .alert(t("删除 \(pendingDeletion.count) 台设备？", "Delete \(pendingDeletion.count) devices?"),
-               isPresented: $confirmingDeletion, presenting: pendingDeletion) { ids in
-            Button(t("取消", "Cancel"), role: .cancel) {}
-            Button(t("删除", "Delete"), role: .destructive) { model.beginBatch(.delete, ids: ids) }
-        } message: { _ in
-            Text(t("所选设备及其中的应用和数据将被永久删除。", "The selected devices, their apps and their data will be permanently deleted."))
         }
     }
 
-    private func chooseAPK() {
+    private var selectionActions: some View {
+        HStack(spacing: 10) {
+            if selectedCount > 0 {
+                if !stoppedIDs.isEmpty {
+                    Stepper(value: $startInterval, in: 0...30) {
+                        Text(t("启动间隔 \(startInterval) 秒", "Start interval \(startInterval) s")).monospacedDigit()
+                    }.fixedSize().disabled(batch.running)
+                    Button(t("批量启动", "Start selected")) {
+                        model.beginBatch(.start(interval: TimeInterval(startInterval)), ids: stoppedIDs)
+                    }
+                    .disabled(batch.running)
+                    .help(actionTitle(t("批量启动", "Start selected"), eligible: stoppedIDs, empty: ""))
+                }
+                Menu(t("批量操作", "Batch actions")) {
+                    Button(actionTitle(t("批量停止", "Stop selected"), eligible: stoppableIDs,
+                                       empty: t("没有可停止的引擎", "No engines can be stopped"))) {
+                        model.beginBatch(.stop, ids: stoppableIDs)
+                    }.disabled(batch.running || stoppableIDs.isEmpty)
+                    Button(actionTitle(t("安装 APK…", "Install APK…"), eligible: runningIDs,
+                                       empty: t("需要运行且空闲", "Requires running, idle engines"))) {
+                        chooseAPK(for: runningIDs)
+                    }.disabled(batch.running || runningIDs.isEmpty)
+                    Button(actionTitle(t("批量克隆", "Clone selected"), eligible: stoppedIDs,
+                                       empty: t("需要停止且空闲", "Requires stopped, idle engines"))) {
+                        model.beginBatch(.clone, ids: stoppedIDs)
+                    }.disabled(batch.running || stoppedIDs.isEmpty)
+                    Divider()
+                    Button(t("批量删除…", "Delete selected…") + (stopped.count == selectedCount ? "" :
+                           t(" · 所选引擎须全部停止且空闲", " · All selected engines must be stopped and idle")), role: .destructive) {
+                        guard let owner = model.engineManagementWindow?.window else { return }
+                        let engines = stopped
+                        let names = engines.map(model.engineDisplayName).joined(separator: "\n")
+                        model.confirmEngineAction(on: owner, title: t("删除 \(engines.count) 台引擎？", "Delete \(engines.count) engines?"),
+                                                  message: t("以下引擎及其中的应用和数据将被永久删除。", "These engines, their apps and their data will be permanently deleted.") + "\n\n" + names,
+                                                  action: t("删除", "Delete")) {
+                            model.beginBatch(.delete, ids: Set(engines.map(\.id)))
+                        }
+                    }.disabled(batch.running || stopped.count != selectedCount)
+                    Divider()
+                    Button(t("清除全部选择", "Clear selection")) { selected.removeAll() }
+                }.fixedSize()
+            }
+            if batch.running {
+                Button(batch.cancelling ? t("正在取消…", "Cancelling…") : t("取消任务", "Cancel task")) { batch.cancel() }
+                    .disabled(batch.cancelling)
+            }
+        }
+    }
+
+    private func actionTitle(_ title: String, eligible: Set<String>, empty: String) -> String {
+        if eligible.isEmpty { return title + " · " + empty }
+        let skipped = selectedCount - eligible.count
+        if skipped == 0 { return title }
+        return title + t(" · 处理 \(eligible.count) 台，跳过 \(skipped) 台",
+                         " · \(eligible.count) eligible, \(skipped) skipped")
+    }
+
+    private func chooseAPK(for targets: Set<String>) {
         let panel = NSOpenPanel()
+        let skipped = selectedCount - targets.count
+        panel.message = t("将安装到 \(targets.count) 台引擎，跳过 \(skipped) 台。",
+                          "Install on \(targets.count) selected engines and skip \(skipped).")
         panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.allowedContentTypes = PlayerDrop.packageTypes
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        model.beginBatch(.install(path: url.path), ids: selected)
+        guard panel.runOwnedModal(for: model.engineManagementWindow?.window) == .OK, let url = panel.url else { return }
+        model.beginBatch(.install(path: url.path), ids: targets)
     }
 }
 

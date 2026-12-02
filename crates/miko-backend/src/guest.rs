@@ -4,6 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod links;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use miko_adb::{Adb, avo::connect_vsock};
 use miko_core::{DisplaySize, MAX_GUEST_TEXT_BYTES, MikoError, MikoResult};
@@ -17,9 +19,81 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const DEX: &str = "/data/local/tmp/miko-guest.dex";
 const VSOCK_LIB: &str = "/data/local/tmp/miko-guest-vsock.so";
 
+pub(crate) async fn configure_audio(adb: &Adb, enabled: bool) -> MikoResult<()> {
+    let previous = adb
+        .shell("settings get global miko_media_mute_before")
+        .await?;
+    let previous = previous.trim();
+    if enabled && !matches!(previous, "true" | "false") {
+        return Ok(());
+    }
+    if !enabled && !matches!(previous, "true" | "false") {
+        let state = adb.shell("cmd audio is-stream-mute 3").await?;
+        let state = state.trim();
+        if !matches!(state, "true" | "false") {
+            return Err(MikoError::sdk("cannot read the Android media mute state"));
+        }
+        adb.shell(&format!(
+            "settings put global miko_media_mute_before {state}"
+        ))
+        .await?;
+    }
+    let action = if enabled && previous == "false" {
+        "adj-unmute"
+    } else {
+        "adj-mute"
+    };
+    let command = super::avo::root_command(&format!("cmd audio {action} 3"));
+    let (status, output) = adb.shell_status(&command).await?;
+    if status != 0 {
+        return Err(MikoError::sdk(format!(
+            "setting media audio failed: {output}"
+        )));
+    }
+    let state = adb.shell("cmd audio is-stream-mute 3").await?;
+    let expected = if enabled && previous == "false" {
+        "false"
+    } else {
+        "true"
+    };
+    if state.trim() != expected {
+        return Err(MikoError::sdk(
+            "Android did not apply the media audio setting",
+        ));
+    }
+    if enabled {
+        adb.shell("settings delete global miko_media_mute_before")
+            .await?;
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct GuestNotification {
+    key: String,
+    package: String,
+    title: String,
+    body: String,
+    #[serde(default)]
+    actions: Vec<GuestNotificationAction>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct GuestNotificationAction {
+    index: u32,
+    title: String,
+    reply: bool,
+    hint: String,
+}
+
 pub enum GuestEvent {
     Ready,
     ClipboardChanged,
+    PackagesChanged,
+    Notification(GuestNotification),
+    NotificationRemoved(String),
+    Media(serde_json::Value),
+    Link(String),
 }
 
 struct Request {
@@ -31,6 +105,35 @@ struct Request {
 pub struct GuestClient(mpsc::Sender<Request>);
 
 impl GuestClient {
+    pub async fn media_action(&self, command: &str, position_ms: u64) -> MikoResult<()> {
+        let value = serde_json::json!({"command": command, "position_ms": position_ms});
+        self.call(format!(
+            "media_action {}",
+            STANDARD.encode(value.to_string())
+        ))
+        .await?;
+        Ok(())
+    }
+    pub async fn inject_sms(&self, from: &str, text: &str) -> MikoResult<()> {
+        let value = serde_json::json!({"from": from, "text": text});
+        self.call(format!("sms {}", STANDARD.encode(value.to_string())))
+            .await?;
+        Ok(())
+    }
+    pub async fn notification_action(
+        &self,
+        key: &str,
+        index: u32,
+        text: Option<&str>,
+    ) -> MikoResult<()> {
+        let value = serde_json::json!({"key": key, "index": index, "text": text});
+        self.call(format!(
+            "notification_action {}",
+            STANDARD.encode(value.to_string())
+        ))
+        .await?;
+        Ok(())
+    }
     async fn call(&self, command: String) -> MikoResult<Option<String>> {
         let (reply, result) = oneshot::channel();
         timeout(TIMEOUT, async {
@@ -83,6 +186,18 @@ impl GuestClient {
     pub async fn open_recents(&self) -> MikoResult<()> {
         self.call("recents".into()).await.map(|_| ())
     }
+
+    pub async fn display_key(
+        &self,
+        display: u32,
+        key: u16,
+        down: bool,
+        meta: u32,
+    ) -> MikoResult<()> {
+        self.call(format!("display_key {display} {key} {down} {meta}"))
+            .await
+            .map(|_| ())
+    }
 }
 
 pub(crate) struct Guest {
@@ -95,12 +210,14 @@ impl Guest {
         adb: Adb,
         runtime: PathBuf,
         sync_mac_environment: bool,
+        host_web_links: bool,
         notify: impl Fn(GuestEvent) + Send + Sync + 'static,
     ) -> Self {
         let (sender, mut requests) = mpsc::channel(16);
         let task = tokio::spawn(async move {
             let adb = adb.with_timeout(TIMEOUT);
             let mut installed = false;
+            let mut links_uid = None;
             let mut environment = if sync_mac_environment {
                 Some(mac_environment().await)
             } else {
@@ -111,9 +228,24 @@ impl Guest {
                     adb.reconnect_device().await?;
                     if !installed {
                         install(&adb, &runtime).await?;
+                        let browser_adb = adb.clone().with_timeout(Duration::from_secs(25));
+                        match links::configure(&browser_adb, &runtime, host_web_links).await {
+                            Ok(uid) => links_uid = uid,
+                            Err(error) => {
+                                tracing::warn!(%error, "configuring Android web link forwarding")
+                            }
+                        }
                         installed = true;
                     }
-                    serve(&adb, &runtime, &mut requests, &mut environment, &notify).await
+                    serve(
+                        &adb,
+                        &runtime,
+                        &mut requests,
+                        &mut environment,
+                        links_uid,
+                        &notify,
+                    )
+                    .await
                 };
                 if let Err(error) = connection.await {
                     tracing::debug!(error = %error, "Avo guest helper disconnected");
@@ -202,13 +334,16 @@ async fn serve(
     runtime: &Path,
     requests: &mut mpsc::Receiver<Request>,
     environment: &mut Option<String>,
+    links_uid: Option<u32>,
     notify: &impl Fn(GuestEvent),
 ) -> MikoResult<()> {
-    let mut child = adb.spawn_with_stdio(&[
-        "shell",
-        "-T",
-        &format!("CLASSPATH={DEX} app_process / miko.guest.GuestHelper"),
-    ])?;
+    let uid = links_uid.map_or_else(|| "-1".into(), |uid| uid.to_string());
+    // ClipboardService expects the UID for com.android.shell, including on rooted adbd.
+    let command = format!(
+        "set -- env CLASSPATH={DEX} app_process / miko.guest.GuestHelper {uid}; \
+         if [ \"$(id -u)\" = 0 ]; then set -- /system/xbin/su 2000 \"$@\"; fi; exec \"$@\""
+    );
+    let mut child = adb.spawn_with_stdio(&["shell", "-T", &command])?;
     // Stdin stays open for the bootstrap process lifetime. Payloads use vsock.
     let path = runtime.join("vsock.sock");
     let socket = timeout(TIMEOUT, async {
@@ -259,7 +394,7 @@ async fn serve(
         tokio::select! {
             next = lines.next_line() => {
                 let line = next.map_err(guest_io)?.ok_or_else(unavailable)?;
-                if line.starts_with("clip") { notify(GuestEvent::ClipboardChanged); }
+                receive_event(&line, notify);
             }
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
@@ -294,9 +429,7 @@ async fn exchange(
                 .next_line()
                 .await?
                 .ok_or(io::ErrorKind::UnexpectedEof)?;
-            if line.starts_with("clip") {
-                notify(GuestEvent::ClipboardChanged);
-            } else {
+            if !receive_event(&line, notify) {
                 return Ok(line);
             }
         }
@@ -304,6 +437,44 @@ async fn exchange(
     .await
     .map_err(|_| unavailable())?
     .map_err(guest_io)
+}
+
+fn receive_event(line: &str, notify: &impl Fn(GuestEvent)) -> bool {
+    if line == "packages_changed" {
+        notify(GuestEvent::PackagesChanged);
+        return true;
+    }
+    if line == "clip" || line.starts_with("clip ") {
+        notify(GuestEvent::ClipboardChanged);
+        return true;
+    }
+    let Some((kind, body)) = line.split_once(' ') else {
+        return false;
+    };
+    if !matches!(
+        kind,
+        "notification" | "notification_removed" | "link" | "media"
+    ) {
+        return false;
+    }
+    if let Ok(body) = decode(body) {
+        match kind {
+            "notification" => {
+                if let Ok(notification) = serde_json::from_str(&body) {
+                    notify(GuestEvent::Notification(notification));
+                }
+            }
+            "notification_removed" => notify(GuestEvent::NotificationRemoved(body)),
+            "link" => notify(GuestEvent::Link(body)),
+            "media" => {
+                if let Ok(value) = serde_json::from_str(&body) {
+                    notify(GuestEvent::Media(value));
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn decode(value: &str) -> MikoResult<String> {

@@ -7,6 +7,7 @@
 
 pub mod device;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -163,6 +164,18 @@ struct JobArgs {
 struct DeviceArgs {
     /// Device name or id.
     device: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RecordScreenArgs {
+    /// Running device name or id.
+    device: String,
+    /// Absolute path to a new MP4 on the Mac.
+    path: PathBuf,
+    /// Duration in seconds (default 10).
+    #[schemars(range(min = 1))]
+    seconds: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -353,6 +366,11 @@ impl MikoMcp {
                 "screenshot",
                 "PNG of a running Avo device at native resolution. tap/swipe take coordinates in this image.",
                 read_only(),
+            ),
+            tool::<RecordScreenArgs>(
+                "record_screen",
+                "Save a silent MP4 of a running device without a player window. Returns a pending job for longer recordings.",
+                interacts(),
             ),
             tool::<TapArgs>("tap", "Tap a point on a running device.", interacts()),
             tool::<SwipeArgs>(
@@ -562,6 +580,19 @@ impl MikoMcp {
                 r.structured_content =
                     Some(json!({ "width": w, "height": h, "screen": { "width": w, "height": h } }));
                 Ok(r)
+            }
+            "record_screen" => {
+                let args: RecordScreenArgs = parse(args)?;
+                Ok(ok_json(
+                    self.command_run(CommandRunArgs {
+                        command: "media.record".into(),
+                        params: Some(
+                            json!({"device":args.device,"path":args.path,"seconds":args.seconds}),
+                        ),
+                        timeout_s: Some(20),
+                    })
+                    .await?,
+                ))
             }
             "tap" => {
                 let a: TapArgs = parse(args)?;

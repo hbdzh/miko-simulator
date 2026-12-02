@@ -9,23 +9,27 @@ import UniformTypeIdentifiers
 
 private let sidebarWidth: CGFloat = WbLayout.windowDeviceToolbarWidth
 private let mappingPanelWidth: CGFloat = 420
-private let playerTitlebarHeight: CGFloat = sidebarWidth
+// Track the edge without putting a hit-testing view over Android gestures.
+private final class PlayerWindowCanvas: NSView {
+    var pointerMoved: ((CGFloat) -> Void)?
 
-// AppKit forbids changing an accessory view's origin while it is attached.
-// Keep the button's intrinsic layout inside a fixed-size accessory container.
-private final class FixedTitlebarView: NSView {
-    private let size: NSSize
-    override init(frame frameRect: NSRect) {
-        size = frameRect.size
-        super.init(frame: frameRect)
+    override func updateTrackingAreas() {
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: .zero,
+            options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited],
+            owner: self))
+        super.updateTrackingAreas()
     }
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    override var intrinsicContentSize: NSSize { size }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseMoved(with event: NSEvent) {
+        pointerMoved?(bounds.maxY - convert(event.locationInWindow, from: nil).y)
+    }
+    override func mouseExited(with event: NSEvent) { pointerMoved?(.infinity) }
 }
 
 final class SidebarState: ObservableObject {
-    @Published var visible = true
+    @Published var visible = false
 }
 
 final class GameWindowController: NSObject, NSWindowDelegate {
@@ -42,8 +46,6 @@ final class GameWindowController: NSObject, NSWindowDelegate {
     /// Human name in the window title; kept for the Window menu.
     private(set) var displayTitle = ""
     private let sidebar = SidebarState()
-    private var sidebarButton: NSButton?
-    private weak var titleLabel: NSTextField?
     private var stateStore: GameWindowStateStore?
     private var visibilityObservers: [NSObjectProtocol] = []
     /// Raw occlusion state observed while the window was known to be on screen.
@@ -53,19 +55,28 @@ final class GameWindowController: NSObject, NSWindowDelegate {
     private var occlusionBaseline: UInt?
     var window: NSWindow?
     private var aspect: CGFloat = 720.0 / 1280.0
-    private var side: CGFloat = sidebarWidth
-    private(set) var titlebarInset: CGFloat = 0
-    private var contentTopConstraint: NSLayoutConstraint?
+    private var side: CGFloat = 0
+    var titlebarInset: CGFloat {
+        guard let window, chrome.nativeTitlebar, !chrome.fullscreen else { return 0 }
+        return max(0, WbLayout.windowDeviceToolbarWidth - (window.frame.height - window.contentLayoutRect.height))
+    }
+    private var decorations: CGFloat {
+        guard chrome.nativeTitlebar, !chrome.fullscreen else { return 0 }
+        return WbLayout.windowDeviceToolbarWidth
+    }
+    private var resizeStartSize: NSSize?
     private var didReceiveSize = false
     private var frameWidth = 0
     private var frameHeight = 0
     private var keyMonitor: Any?
-    private var languageCancellable: AnyCancellable?
+    private var pointerMonitor: Any?
     private var mappingEditingCancellable: AnyCancellable?
     private var fullscreenObservers: [NSObjectProtocol] = []
     /// Re-clamps the window when displays are plugged in, unplugged or resized.
     private var screenChangeObserver: NSObjectProtocol?
     private weak var hostingView: NSView?
+    private var titlebarControls: NSTitlebarAccessoryViewController?
+    private var pictureRestore: (frame: NSRect, level: NSWindow.Level, behavior: NSWindow.CollectionBehavior, sidebar: Bool)?
     private var panelAnimation: PanelSlideAnimation?
 
     private final class PanelSlideAnimation: NSAnimation {
@@ -110,27 +121,31 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func fittedWindowFrame(forSide nextSide: CGFloat) -> NSRect? {
+    private func fittedWindowFrame(forSide nextSide: CGFloat, on screen: NSScreen? = nil) -> NSRect? {
         guard let window else { return nil }
-        let current = NSSize(width: window.contentLayoutRect.width, height: window.contentLayoutRect.height - titlebarInset)
-        let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
-        let maxHeight = max(200, visible.height - (window.frame.height - current.height) - 24)
+        let visible = (screen ?? window.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+        let maxHeight = max(200, visible.height - 24)
         let maxWidth = max(200, visible.width - 24)
-        let height = floor(min(current.height, maxHeight, (maxWidth - nextSide) / aspect))
-        let contentSize = NSSize(width: round(height * aspect) + nextSide, height: height)
+        let height = floor(min(max(minimumVideoHeight, window.frame.height - decorations), maxHeight - decorations, (maxWidth - nextSide) / aspect))
         var frame = window.frame
-        frame.size = NSSize(
-            width: contentSize.width,
-            height: contentSize.height + titlebarInset + window.frame.height - window.contentLayoutRect.height
-        )
+        frame.size = NSSize(width: round(height * aspect) + nextSide, height: height + decorations)
         frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
         frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
         return frame
     }
 
     private func fitWindow() {
-        guard let window, let frame = fittedWindowFrame(forSide: side) else { return }
+        guard let window, !window.styleMask.contains(.fullScreen), let frame = fittedWindowFrame(forSide: side) else { return }
         window.setFrame(frame, display: true)
+    }
+
+    func centerOnScreen(_ screen: NSScreen) {
+        guard let window, !window.styleMask.contains(.fullScreen),
+              var frame = fittedWindowFrame(forSide: side, on: screen) else { return }
+        let visible = screen.visibleFrame
+        frame.origin = NSPoint(x: (visible.midX - frame.width / 2).rounded(),
+                               y: (visible.midY - frame.height / 2).rounded())
+        window.setFrame(frame, display: window.isVisible)
     }
 
     private func animateMappingPanel(editing: Bool) {
@@ -204,30 +219,43 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         animation.start()
     }
 
-    /// contentLayoutRect excludes the titlebar even with fullSizeContentView.
     private func setPlayerContentSize(_ size: NSSize) {
         guard let window else { return }
         var frame = window.frame
-        frame.size = NSSize(width: size.width,
-                            height: size.height + titlebarInset + window.frame.height - window.contentLayoutRect.height)
+        frame.size = NSSize(width: size.width, height: size.height + decorations)
         window.setFrame(frame, display: true)
+    }
+
+    func windowWillStartLiveResize(_ notification: Notification) {
+        resizeStartSize = window?.frame.size
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        resizeStartSize = nil
+    }
+
+    private var minimumVideoHeight: CGFloat {
+        if chrome.nativeTitlebar {
+            return DeviceWindowLayout.minimumVideoHeight(aspect: aspect, nativeControlsWidth: chrome.pictureInPicture ? 29 : 187)
+        }
+        return max(180, ceil(144 / aspect))
     }
 
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         guard !sender.styleMask.contains(.fullScreen) else { return frameSize }
-        let decorations = sender.frame.height - sender.contentLayoutRect.height + titlebarInset
-        let old = NSSize(width: sender.contentLayoutRect.width, height: sender.contentLayoutRect.height - titlebarInset)
-        let proposedHeight = max(180, frameSize.height - decorations)
-        let widthHeight = max(180, (frameSize.width - side) / aspect)
-        let height = round(abs(proposedHeight - old.height) >= abs(widthHeight - old.height) ? proposedHeight : widthHeight)
+        let old = resizeStartSize ?? sender.frame.size
+        let proposedHeight = max(minimumVideoHeight, frameSize.height - decorations)
+        let widthHeight = max(minimumVideoHeight, (frameSize.width - side) / aspect)
+        let oldHeight = old.height - decorations
+        let height = round(abs(proposedHeight - oldHeight) >= abs(widthHeight - oldHeight) ? proposedHeight : widthHeight)
         return NSSize(width: round(height * aspect) + side, height: height + decorations)
     }
 
     func gridLayoutSpec() -> DeviceWindowLayoutSpec? {
         guard let window, !window.styleMask.contains(.fullScreen) else { return nil }
         return DeviceWindowLayoutSpec(aspect: aspect, side: side,
-                                      decorations: window.frame.height - window.contentLayoutRect.height + titlebarInset,
-                                      minimumHeight: 180)
+                                      decorations: decorations,
+                                      minimumHeight: minimumVideoHeight)
     }
 
     @objc private func toggleSidebar() {
@@ -237,50 +265,8 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         chrome.mappingPanelMounted = !chrome.fullscreen && editing
         chrome.mappingPanelWidth = (!chrome.fullscreen && editing) ? mappingPanelWidth : 0
         sidebar.visible.toggle()
-        updateSidebarButton()
+        titlebarControls?.view.frame.size.width = sidebar.visible ? 158 : 187
         updateSideWidth(fit: true)
-    }
-
-    /// The native titlebar accessory symbols follow the effective appearance.
-    private func styleTitlebarButton(_ button: NSButton, symbol: String, label: String,
-                                     tint: NSColor = .secondaryLabelColor) {
-        let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-            .withSymbolConfiguration(configuration)
-        button.imagePosition = .imageOnly
-        button.isBordered = false
-        button.contentTintColor = tint
-        button.toolTip = label
-        button.setAccessibilityLabel(label)
-    }
-
-    private func updateSidebarButton() {
-        let label = sidebar.visible
-            ? t("隐藏侧边栏", "Hide sidebar", transport.language)
-            : t("显示侧边栏", "Show sidebar", transport.language)
-        guard let sidebarButton else { return }
-        styleTitlebarButton(sidebarButton,
-                            symbol: sidebar.visible ? WbIcon.hideDetails : WbIcon.showDetails,
-                            label: label)
-    }
-
-    private func addSidebarButton(to window: NSWindow) {
-        let accessory = NSTitlebarAccessoryViewController()
-        accessory.layoutAttribute = .right
-        let button = NSButton(frame: NSRect(x: 0, y: 0, width: sidebarWidth, height: 28))
-        button.bezelStyle = .inline
-        button.isBordered = false
-        button.imagePosition = .imageOnly
-        button.target = self
-        button.action = #selector(toggleSidebar)
-        button.setAccessibilityRole(.button)
-        let container = FixedTitlebarView(frame: button.frame)
-        button.autoresizingMask = [.width, .height]
-        container.addSubview(button)
-        accessory.view = container
-        sidebarButton = button
-        window.addTitlebarAccessoryViewController(accessory)
-        updateSidebarButton()
     }
 
     private func togglePin() {
@@ -289,21 +275,41 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         chrome.pinned = window.level == .floating
     }
 
-    private func addCompactActions(to window: NSWindow) {
-        let accessory = NSTitlebarAccessoryViewController()
-        accessory.layoutAttribute = .right
-        let view = NSHostingView(rootView: PlayerTitlebarActions(transport: transport, mapping: transport.mapping, chrome: chrome))
-        view.frame = NSRect(x: 0, y: 0, width: 108, height: 28)
-        accessory.view = view
-        window.addTitlebarAccessoryViewController(accessory)
+    private func togglePictureInPicture() {
+        guard let window, !chrome.fullscreen else { return }
+        if let restore = pictureRestore {
+            pictureRestore = nil
+            chrome.pictureInPicture = false
+            sidebar.visible = restore.sidebar
+            window.level = restore.level
+            window.collectionBehavior = restore.behavior
+            updateSideWidth(fit: false)
+            applyTitlebarStyle()
+            window.setFrame(window.constrainFrameRect(restore.frame, to: window.screen), display: true, animate: true)
+        } else {
+            guard !transport.mapping.editing else { return }
+            pictureRestore = (window.frame, window.level, window.collectionBehavior, sidebar.visible)
+            chrome.pictureInPicture = true
+            sidebar.visible = false
+            updateSideWidth(fit: false)
+            window.level = .floating
+            window.collectionBehavior.remove(.fullScreenPrimary)
+            window.collectionBehavior.insert([.canJoinAllSpaces, .fullScreenAuxiliary])
+            applyTitlebarStyle()
+            let height: CGFloat = aspect >= 1 ? 320 / aspect : 320
+            let size = NSSize(width: round(height * aspect), height: round(height) + decorations)
+            let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? window.frame
+            window.setFrame(NSRect(x: visible.maxX - size.width - 20, y: visible.minY + 20,
+                                   width: size.width, height: size.height), display: true, animate: true)
+        }
     }
 
     private func saveState() {
         guard let window, let stateStore, !window.styleMask.contains(.fullScreen), !window.isMiniaturized else { return }
-        let frame = window.frame
+        let frame = pictureRestore?.frame ?? window.frame
         let savedWidth = frame.width - (chrome.fullscreen ? 0 : chrome.mappingPanelWidth)
         let state = GameWindowState(x: frame.minX, y: frame.minY, width: savedWidth, height: frame.height,
-                                    sidebar: sidebar.visible, onTop: window.level == .floating, landscape: aspect > 1,
+                                    sidebar: pictureRestore?.sidebar ?? sidebar.visible, onTop: (pictureRestore?.level ?? window.level) == .floating, landscape: aspect > 1,
                                     screen: displayIdentifier(window.screen))
         do { try stateStore.save(state) } catch { onWarning?(windowStateMessage(error)) }
     }
@@ -329,6 +335,7 @@ final class GameWindowController: NSObject, NSWindowDelegate {
     func open(device: String, width: Int, height: Int, executable: String, displayName: String? = nil,
               quality: UInt8 = 1, dataDirectory: String? = nil,
               launch: PlayerLaunchState = .running, hidden: Bool = false,
+              centeredOn screen: NSScreen? = nil,
               onStartDevice: (() -> Void)? = nil) {
         guard width > 0, height > 0 else { return }
         deviceID = device
@@ -357,10 +364,6 @@ final class GameWindowController: NSObject, NSWindowDelegate {
                     .appendingPathComponent("keymaps").appendingPathComponent("\(device).json").path)
             }
         }
-        if let sidebarVisible = saved?.sidebar ?? legacy?.sidebar {
-            sidebar.visible = sidebarVisible
-            side = sidebarVisible ? sidebarWidth : 0
-        }
         let initialHeight: CGFloat = 740
         occlusionBaseline = nil
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: initialHeight * aspect + side, height: initialHeight),
@@ -370,55 +373,49 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         window.title = "\(displayName ?? device) — miko simulator"
         window.titleVisibility = .hidden
         window.delegate = self
-        // Both chrome regions expose one behind-window native material. The
-        // video remains opaque; the titlebar and hosting view add no solid fill.
         window.backgroundColor = .clear
         window.isOpaque = false
         window.styleMask.insert(.fullSizeContentView)
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
-        window.toolbar = NSToolbar(identifier: "miko.player.titlebar")
-        window.toolbarStyle = .unifiedCompact
-        let background = PlayerWindowBackgroundView()
-        let hosting = NSHostingView(rootView: ContentView(transport: transport, mapping: transport.mapping, sidebar: sidebar, chrome: chrome))
-        hostingView = hosting
-        window.contentView = background
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        background.addSubview(hosting)
-        let title = NSTextField(labelWithString: window.title)
-        title.identifier = NSUserInterfaceItemIdentifier("miko.player.title")
-        title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-        title.textColor = .labelColor
-        title.lineBreakMode = .byTruncatingTail
-        title.maximumNumberOfLines = 1
-        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        title.translatesAutoresizingMaskIntoConstraints = false
-        background.addSubview(title)
-        titleLabel = title
-        NSLayoutConstraint.activate([
-            title.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 78),
-            title.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -(sidebarWidth + 112)),
-            title.centerYAnchor.constraint(equalTo: background.topAnchor, constant: playerTitlebarHeight / 2)
-        ])
-        titlebarInset = max(0, playerTitlebarHeight - (window.frame.height - window.contentLayoutRect.height))
-        let constraints = [NSLayoutConstraint.Attribute.leading, .trailing, .top, .bottom].map {
-            NSLayoutConstraint(item: hosting, attribute: $0, relatedBy: .equal,
-                               toItem: window.contentLayoutGuide, attribute: $0,
-                               multiplier: 1, constant: $0 == .top ? titlebarInset : 0)
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.acceptsMouseMovedEvents = true
+        for button: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(button)?.isHidden = true
         }
-        contentTopConstraint = constraints[2]
-        NSLayoutConstraint.activate(constraints)
-        addSidebarButton(to: window)
+        let canvas = PlayerWindowCanvas(frame: NSRect(origin: .zero, size: window.frame.size))
+        canvas.wantsLayer = true
+        canvas.layer?.cornerRadius = 12
+        canvas.layer?.cornerCurve = .continuous
+        canvas.layer?.masksToBounds = true
+        canvas.pointerMoved = { [weak chrome] distance in
+            guard let chrome else { return }
+            if distance <= (chrome.reveal ? 52 : 6) { chrome.showReveal() }
+            else { chrome.hideRevealSoon() }
+        }
+        let hosting = NSHostingView(rootView: ContentView(transport: transport, mapping: transport.mapping,
+                                                         sidebar: sidebar, chrome: chrome))
+        hosting.frame = canvas.bounds
+        hosting.autoresizingMask = [.width, .height]
+        hosting.safeAreaRegions = []
+        canvas.addSubview(hosting)
+        let background = PlayerWindowBackgroundView()
+        background.install(content: canvas, title: window.title)
+        window.contentView = background
+        hostingView = hosting
         self.window = window
+        chrome.nativeTitlebar = UserDefaults.standard.bool(forKey: "playerNativeTitlebar")
+        sidebar.visible = chrome.nativeTitlebar
+        updateSideWidth(fit: false)
+        applyTitlebarStyle()
         window.level = (saved?.onTop ?? legacy?.onTop ?? false) ? .floating : .normal
         chrome.pinned = window.level == .floating
-        addCompactActions(to: window)
-        updateSidebarButton()
         observeFullscreen(window)
         observeDisplayVisibility(window)
         installKeyMonitor()
-        languageCancellable = transport.$language.sink { [weak self] _ in
-            self?.updateSidebarButton()
+        pointerMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak window, weak canvas] event in
+            if let window, event.window === window { canvas?.mouseMoved(with: event) }
+            return event
         }
         mappingEditingCancellable = transport.mapping.$editing
             .dropFirst()
@@ -457,24 +454,20 @@ final class GameWindowController: NSObject, NSWindowDelegate {
             window.setFrame(frame, display: false)
             // Old saved frames may use another sidebar or titlebar size.
             // Refit every restored frame so the video fills its viewport.
-            fitWindow()
+            if screen == nil { fitWindow() }
         } else {
-            let decorations = window.frame.height - window.contentLayoutRect.height + titlebarInset
-            let size = GameWindowDefaultSize.content(visible: NSScreen.main?.visibleFrame,
-                                                     aspect: aspect, side: side, decorations: decorations)
+            let size = GameWindowDefaultSize.content(visible: (screen ?? NSScreen.main)?.visibleFrame,
+                                                     aspect: aspect, side: side, decorations: 0)
             setPlayerContentSize(size)
-            fitWindow()
-            window.center()
+            if screen == nil {
+                fitWindow()
+                window.center()
+            }
         }
+        if let screen { centerOnScreen(screen) }
         screenChangeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.clampToVisibleScreen() }
-        if !hidden {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        } else {
-            transport.setDisplayVisible(false)
-        }
         switch launch {
         case .running:
             do {
@@ -486,6 +479,12 @@ final class GameWindowController: NSObject, NSWindowDelegate {
             transport.prepareStreaming(device: device, width: width, height: height,
                                        executable: executable, quality: quality)
             transport.applyLaunchState(launch)
+        }
+        if !hidden {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            transport.setDisplayVisible(false)
         }
     }
 
@@ -528,14 +527,26 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         guard let window else { return }
         if window.isMiniaturized { window.deminiaturize(nil) }
         transport.setDisplayVisible(true)
-        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
     }
 
     // MARK: Chrome state
 
     private func wireChrome() {
+        chrome.toggleFullscreenAction = { [weak self] in self?.toggleFullscreen() }
+        chrome.toggleTitlebarAction = { [weak self] in
+            guard let self else { return }
+            self.chrome.nativeTitlebar.toggle()
+            self.sidebar.visible = self.chrome.nativeTitlebar
+            self.updateSideWidth(fit: false)
+            UserDefaults.standard.set(self.chrome.nativeTitlebar, forKey: "playerNativeTitlebar")
+            self.applyTitlebarStyle()
+            self.fitWindow()
+        }
         chrome.togglePinAction = { [weak self] in self?.togglePin() }
+        chrome.togglePictureInPictureAction = { [weak self] in self?.togglePictureInPicture() }
         chrome.pixelPerfectAction = { [weak self] in self?.applyPixelPerfectSize() }
         chrome.fitAction = { [weak self] in self?.fitScreen() }
         chrome.toggleSidebarAction = { [weak self] in self?.toggleSidebar() }
@@ -543,6 +554,40 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         chrome.toggleRecordingAction = { [weak self] in self?.transport.toggleRecording() }
         chrome.chooseAPKAction = { [weak self] in self?.transport.chooseFile(apkOnly: true) }
         chrome.chooseFileAction = { [weak self] in self?.transport.chooseFile(apkOnly: false) }
+    }
+
+    private func applyTitlebarStyle() {
+        guard let window else { return }
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.styleMask.insert(.fullSizeContentView)
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.toolbar = chrome.nativeTitlebar ? NSToolbar(identifier: "miko.player.titlebar") : nil
+        window.toolbarStyle = .unifiedCompact
+        (window.contentView as? PlayerWindowBackgroundView)?.showsTitlebar = chrome.nativeTitlebar && !chrome.fullscreen
+        if chrome.nativeTitlebar {
+            if titlebarControls == nil {
+                let accessory = NSTitlebarAccessoryViewController()
+                accessory.layoutAttribute = .right
+                let view = NSHostingView(rootView: PlayerNativeTitlebarControls(transport: transport, mapping: transport.mapping, chrome: chrome, sidebar: sidebar))
+                view.frame = NSRect(x: 0, y: 0, width: 158, height: 28)
+                accessory.view = view
+                window.addTitlebarAccessoryViewController(accessory)
+                titlebarControls = accessory
+            }
+            titlebarControls?.view.frame.size.width = chrome.pictureInPicture ? 29 : (sidebar.visible ? 158 : 187)
+        } else {
+            if let accessory = titlebarControls, let index = window.titlebarAccessoryViewControllers.firstIndex(of: accessory) {
+                window.removeTitlebarAccessoryViewController(at: index)
+            }
+            titlebarControls = nil
+        }
+        window.contentView?.layer?.cornerRadius = chrome.nativeTitlebar ? 0 : 12
+        window.titleVisibility = .hidden
+        for button: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(button)?.isHidden = !chrome.nativeTitlebar
+        }
     }
 
     private func fitScreen() {
@@ -554,10 +599,8 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         guard let window, frameWidth > 0, frameHeight > 0, let screen = window.screen else { return }
         let scale = window.backingScaleFactor
         let size = NSSize(width: CGFloat(frameWidth) / scale + side, height: CGFloat(frameHeight) / scale)
-        let full = NSSize(width: size.width,
-                          height: size.height + titlebarInset + window.frame.height - window.contentLayoutRect.height)
         guard !window.styleMask.contains(.fullScreen),
-              full.width <= screen.visibleFrame.width, full.height <= screen.visibleFrame.height else {
+              size.width <= screen.visibleFrame.width, size.height <= screen.visibleFrame.height else {
             transport.onStatus?(t("原始像素大小超出当前屏幕", "The original size does not fit this display", transport.language))
             return
         }
@@ -568,8 +611,23 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         chrome.pixelPerfect = true
     }
 
+    func toggleControls() {
+        if chrome.reveal {
+            chrome.cancelHide()
+            chrome.reveal = false
+        } else {
+            chrome.showReveal()
+            chrome.hideRevealSoon(after: 3)
+        }
+    }
+
     private func toggleFullscreen() {
+        if chrome.pictureInPicture { togglePictureInPicture() }
         window?.toggleFullScreen(nil)
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        if chrome.pictureInPicture { togglePictureInPicture() }
     }
 
     private func toggleOverlay() {
@@ -603,6 +661,7 @@ final class GameWindowController: NSObject, NSWindowDelegate {
             return
         }
         transport.setDisplayForeground(window.isKeyWindow && NSApp.isActive)
+        if !window.isKeyWindow || !NSApp.isActive { chrome.hideRevealSoon() }
         let onScreen = window.isVisible && !window.isMiniaturized && window.isOnActiveSpace && !NSApp.isHidden
         guard onScreen else {
             transport.setDisplayVisible(false)
@@ -632,10 +691,10 @@ final class GameWindowController: NSObject, NSWindowDelegate {
             self.panelAnimation?.cancel()
             self.panelAnimation = nil
             self.chrome.fullscreen = true
+            (self.window?.contentView as? PlayerWindowBackgroundView)?.showsTitlebar = false
             self.chrome.mappingPanelMounted = false
             self.chrome.mappingPanelWidth = 0
-            self.titleLabel?.isHidden = true
-            self.contentTopConstraint?.constant = 0
+            self.window?.contentView?.layer?.cornerRadius = 0
             self.chrome.reveal = false
             self.updateSideWidth(fit: false)
         })
@@ -644,11 +703,14 @@ final class GameWindowController: NSObject, NSWindowDelegate {
             self.panelAnimation?.cancel()
             self.panelAnimation = nil
             self.chrome.fullscreen = false
+            (self.window?.contentView as? PlayerWindowBackgroundView)?.showsTitlebar = self.chrome.nativeTitlebar
             let editing = self.transport.mapping.editing
             self.chrome.mappingPanelMounted = editing
             self.chrome.mappingPanelWidth = editing ? mappingPanelWidth : 0
-            self.titleLabel?.isHidden = false
-            self.contentTopConstraint?.constant = self.titlebarInset
+            self.window?.contentView?.layer?.cornerRadius = self.chrome.nativeTitlebar ? 0 : 12
+            for button: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+                self.window?.standardWindowButton(button)?.isHidden = !self.chrome.nativeTitlebar
+            }
             self.chrome.reveal = false
             self.updateSideWidth(fit: true)
         })
@@ -666,13 +728,15 @@ final class GameWindowController: NSObject, NSWindowDelegate {
     private func removeMonitors() {
         panelAnimation?.cancel()
         panelAnimation = nil
-        languageCancellable?.cancel()
-        languageCancellable = nil
         mappingEditingCancellable?.cancel()
         mappingEditingCancellable = nil
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
+        }
+        if let pointerMonitor {
+            NSEvent.removeMonitor(pointerMonitor)
+            self.pointerMonitor = nil
         }
         for observer in fullscreenObservers { NotificationCenter.default.removeObserver(observer) }
         fullscreenObservers.removeAll()
@@ -691,6 +755,10 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         let characters = event.charactersIgnoringModifiers ?? ""
         let key = characters.lowercased()
         let language = transport.language
+        if flags == [.command, .shift], key == "t", !event.isARepeat, NSApp.modalWindow == nil, window?.attachedSheet == nil {
+            chrome.translation.toggle()
+            return true
+        }
         if GlobalScriptShortcuts.shared.handle(event) { return true }
         if NSApp.modalWindow == nil, window?.attachedSheet == nil,
            let screen = window?.firstResponder as? ScreenView,
@@ -713,6 +781,11 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         }
         if event.keyCode == 53 && chrome.fullscreen, NSApp.modalWindow == nil, window?.attachedSheet == nil {
             toggleFullscreen()
+            return true
+        }
+        if flags == [.command], (key == "\\" || event.keyCode == 42),
+           NSApp.modalWindow == nil, window?.attachedSheet == nil {
+            if !event.isARepeat { toggleControls() }
             return true
         }
         if flags == [.control, .command], key == "f" {
@@ -786,7 +859,7 @@ final class GameWindowController: NSObject, NSWindowDelegate {
             alert.addButton(withTitle: t("继续编辑", "Keep Editing", transport.language))
             let discard = alert.addButton(withTitle: t("放弃并关闭", "Discard & Close", transport.language))
             discard.hasDestructiveAction = true
-            guard alert.runModal() == .alertSecondButtonReturn else { return false }
+            guard alert.runOwnedModal(for: sender) == .alertSecondButtonReturn else { return false }
             transport.mapping.cancel()
         } else if transport.mapping.editing {
             transport.mapping.cancel()

@@ -1,2 +1,4 @@
 "CFBundleDisplayName" = "miko 模拟器";
 "CFBundleName" = "miko 模拟器";
+"NSCameraUsageDescription" = "miko 使用你选定的 Mac 摄像头作为 Android 设备的摄像头来源。";
+"NSMicrophoneUsageDescription" = "启用后，miko 将 Mac 麦克风提供给你选定的 Android 设备。";

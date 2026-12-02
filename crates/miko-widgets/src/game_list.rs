@@ -1,12 +1,16 @@
 //! Read-only listing of launchable user apps. Metadata is extracted without
 //! pulling entire, potentially multi-gigabyte APKs from the guest.
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
+use miko_adb::Adb;
 use miko_core::provider::{CallCtx, DeviceParams};
 use miko_core::{ConnectInfo, MikoResult};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
@@ -155,37 +159,61 @@ async fn metadata(
         })
         .rfind(|v| v.ends_with(".png") && safe_entry(v));
     let icon_path = if let Some(icon) = icon {
-        if let Some(bytes) = unzip_entry(info, path, icon, ICON_LIMIT).await {
-            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && std::fs::create_dir_all(cache).is_ok() {
-                let target = cache.join(format!("{package}.png"));
-                let temp = cache.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-                if std::fs::write(&temp, bytes)
-                    .and_then(|()| std::fs::rename(&temp, &target))
-                    .is_ok()
-                {
-                    Some(target.to_string_lossy().into_owned())
-                } else {
-                    let _ = std::fs::remove_file(temp);
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        unzip_entry(info, path, icon, ICON_LIMIT)
+            .await
+            .and_then(|bytes| cache_icon(cache, package, &bytes))
     } else {
         None
     };
     Some((label, icon_path))
 }
 
+fn cache_icon(cache: &Path, package: &str, bytes: &[u8]) -> Option<String> {
+    if bytes.len() > ICON_LIMIT || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    std::fs::create_dir_all(cache).ok()?;
+    let target = cache.join(format!("{package}.png"));
+    let mut temp = tempfile::NamedTempFile::new_in(cache).ok()?;
+    temp.write_all(bytes).ok()?;
+    temp.persist(&target).ok()?;
+    Some(target.to_string_lossy().into_owned())
+}
+
+#[derive(Deserialize)]
+struct GuestApp {
+    package: String,
+    name: String,
+    icon: Option<String>,
+    banner: Option<String>,
+}
+
+async fn guest_metadata(adb: &Adb, packages: &[String]) -> HashMap<String, GuestApp> {
+    if packages.is_empty() {
+        return HashMap::new();
+    }
+    // launchable_packages validates every package before it enters this shell command.
+    let command = format!(
+        "CLASSPATH=/data/local/tmp/miko-guest.dex app_process / miko.guest.GuestHelper apps {}",
+        packages.join(" ")
+    );
+    adb.clone()
+        .with_timeout(Duration::from_secs(25))
+        .shell(&command)
+        .await
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<GuestApp>(line).ok())
+        .map(|app| (app.package.clone(), app))
+        .collect()
+}
+
 fn launchable_packages(packages: &str, launchers: &str) -> Vec<String> {
-    let launchable: std::collections::HashSet<_> = launchers
+    let launchable: HashSet<_> = launchers
         .lines()
         .filter_map(|line| line.trim().split_once('/').map(|(pkg, _)| pkg))
         .collect();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     packages
         .lines()
         .filter_map(|line| line.trim().strip_prefix("package:"))
@@ -203,6 +231,15 @@ pub async fn list(ctx: &CallCtx, p: DeviceParams) -> MikoResult<Value> {
     let adb = t.adb();
     let packages = adb.shell("pm list packages -3").await?;
     let launchers = adb.shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER").await?;
+    if !launchers.lines().any(|line| {
+        line.trim()
+            .split_once('/')
+            .is_some_and(|(pkg, _)| crate::apps::check_package(pkg).is_ok())
+    }) {
+        return Err(miko_core::MikoError::busy(
+            "Android launcher activities are not ready",
+        ));
+    }
     let aapt = find_aapt(&t.info.adb_path);
     let cache = ctx
         .daemon
@@ -210,30 +247,47 @@ pub async fn list(ctx: &CallCtx, p: DeviceParams) -> MikoResult<Value> {
         .cache
         .join("game-icons")
         .join(t.name.to_ascii_lowercase());
+    let packages = launchable_packages(&packages, &launchers);
+    let mut guest = guest_metadata(&adb, &packages).await;
+    let metadata_available = !guest.is_empty() || aapt.is_some();
     let mut apps = Vec::new();
     let mut incomplete_metadata = false;
-    for package in launchable_packages(&packages, &launchers) {
+    for package in packages {
         ctx.cancel.check()?;
-        let paths = adb
-            .shell(&format!("pm path {package}"))
-            .await
-            .unwrap_or_default();
-        let apk = paths
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("package:"))
-            .find(|path| path.ends_with("/base.apk") && safe_remote_path(path));
-        let data = if let (Some(aapt), Some(apk)) = (&aapt, apk) {
-            metadata(&t.info, apk, aapt, &cache, &package).await
+        let mut banner = None;
+        let data = if let Some(app) = guest.remove(&package) {
+            let icon = app
+                .icon
+                .and_then(|icon| STANDARD.decode(icon).ok())
+                .and_then(|bytes| cache_icon(&cache, &package, &bytes));
+            banner = app
+                .banner
+                .and_then(|data| STANDARD.decode(data).ok())
+                .and_then(|bytes| cache_icon(&cache.join("banners"), &package, &bytes));
+            Some((app.name, icon))
+        } else if let Some(aapt) = &aapt {
+            let paths = adb
+                .shell(&format!("pm path {package}"))
+                .await
+                .unwrap_or_default();
+            let apk = paths
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("package:"))
+                .find(|path| path.ends_with("/base.apk") && safe_remote_path(path));
+            match apk {
+                Some(apk) => metadata(&t.info, apk, aapt, &cache, &package).await,
+                None => None,
+            }
         } else {
             None
         };
         let (label, icon) = data.unwrap_or_else(|| (package.to_string(), None));
         incomplete_metadata |= icon.is_none() || label == package;
-        apps.push(json!({"package": package, "name": label, "icon": icon}));
+        apps.push(json!({"package": package, "name": label, "icon": icon, "banner": banner}));
     }
     apps.sort_by_key(|entry| entry["name"].as_str().unwrap_or_default().to_lowercase());
     Ok(
-        json!({"device": t.name, "apps": apps, "metadata_available": aapt.is_some(), "incomplete_metadata": incomplete_metadata}),
+        json!({"device": t.name, "apps": apps, "metadata_available": metadata_available, "incomplete_metadata": incomplete_metadata}),
     )
 }
 

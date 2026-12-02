@@ -63,6 +63,8 @@ struct TaskCenterView: View {
                     Button { model.refreshJobs() } label: { Image(systemName: WbIcon.refresh) }
                         .buttonStyle(.borderless).accessibilityLabel(model.text("刷新任务", "Refresh tasks"))
                 }
+                PanelCloseButton(label: model.text("关闭", "Close"), action: model.closeOverlay)
+                    .keyboardShortcut(.cancelAction)
             }.padding(.horizontal, 18).frame(height: 50)
             Divider()
             if let reason = model.quitReason {
@@ -76,32 +78,39 @@ struct TaskCenterView: View {
                     .font(.system(size: 12)).foregroundStyle(WbColor.negative)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(16).textSelection(.enabled)
             }
-            if rows.isEmpty {
+            if rows.isEmpty && model.jobsError == nil {
                 VStack(spacing: 12) {
                     Image(systemName: "checkmark.circle").font(.system(size: 26, weight: .light)).accessibilityHidden(true)
                         .foregroundStyle(WbColor.textSecondary)
                     Text(model.text("暂无后台任务", "No background tasks"))
                         .font(.system(size: 15, weight: .semibold)).foregroundStyle(WbColor.textPrimary)
-                    Text(model.text("下载、安装和设备操作的进度会显示在这里。", "Downloads, installations and device operations appear here."))
+                    Text(model.text("下载、安装和引擎操作的进度会显示在这里。", "Downloads, installations and engine operations appear here."))
                         .font(.system(size: 12)).foregroundStyle(WbColor.textSecondary)
                         .multilineTextAlignment(.center).frame(maxWidth: 340)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(24)
+            } else if rows.isEmpty {
+                Spacer()
             } else {
-                List(rows) { row in TaskRowView(model: model, row: row) { model.cancelJob(row.id) } }
-                    .listStyle(.inset).scrollContentBackground(.hidden)
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(rows) { row in
+                            TaskRowView(model: model, row: row) { model.cancelJob(row.id) }
+                            Divider().padding(.leading, 48)
+                        }
+                    }
+                }
             }
             if model.hasMutations {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(model.text("正在等待当前设备操作完成…", "Waiting for the current device operation to finish…"))
+                    Text(model.text("正在等待当前引擎操作完成…", "Waiting for the current engine operation to finish…"))
                         .font(.system(size: 12)).foregroundStyle(WbColor.textSecondary)
                 }.padding(16)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .modifier(LightweightPanelSurface())
         .tint(WbColor.accent)
         .preferredColorScheme(model.colorScheme)
         .environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
@@ -115,6 +124,11 @@ private struct TaskRowView: View {
     let row: TaskRow
     let cancel: () -> Void
 
+    @State private var expanded = false
+    private var job: JobInfo? { model.jobs.first { $0.id == row.id } }
+    private var engine: Device? { model.devices.first { $0.id == job?.device } }
+    private var imageTask: Bool { job?.kind == "image.install" }
+
     private var tint: Color {
         switch row.tone {
         case .queued: return WbStatus.jobQueued.onContainer
@@ -124,22 +138,11 @@ private struct TaskRowView: View {
         case .cancelled: return WbStatus.jobCancelled.onContainer
         }
     }
-    /// Plain SF Symbols for row status (no circled/self-drawn glyphs).
-    private var symbol: String {
-        switch row.tone {
-        case .queued: return "clock"
-        case .running: return "arrow.down"
-        case .done: return "checkmark"
-        case .failed: return "xmark"
-        case .cancelled: return "minus"
-        }
-    }
-
     var body: some View {
         HStack(alignment: .center, spacing: WbSpace.md) {
-            Image(systemName: symbol)
-                .font(.system(size: WbIconSize.iconSm, weight: .medium))
-                .foregroundStyle(tint)
+            Circle()
+                .fill(tint)
+                .frame(width: 7, height: 7)
                 .frame(width: WbIconSize.iconMd)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: WbSpace.xs) {
@@ -150,18 +153,43 @@ private struct TaskRowView: View {
                 } else if row.tone == .running || row.tone == .queued {
                     ProgressView().tint(tint).controlSize(.small)
                 }
-                Text(row.detail).wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
-                    .lineLimit(2).textSelection(.enabled)
+                if row.tone == .failed {
+                    DisclosureGroup(isExpanded: $expanded) {
+                        Text(row.detail).wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        if let engine {
+                            HStack(spacing: 12) {
+                                Button(model.text("查看引擎", "View Engine")) {
+                                    model.closeOverlay()
+                                    model.showAllDevices()
+                                    model.select(engine.id)
+                                }.buttonStyle(.link)
+                                if job?.kind == "device.start", engine.stopped {
+                                    Button(model.text("重试启动", "Retry Start")) { model.start(engine.id) }
+                                        .buttonStyle(.link).disabled(model.busy.contains(engine.id))
+                                } else if job?.kind == "device.stop", engine.running {
+                                    Button(model.text("重试停止", "Retry Stop")) { model.stop(engine.id) }
+                                        .buttonStyle(.link).disabled(model.busy.contains(engine.id))
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(expanded ? model.text("失败原因", "Failure reason") : row.detail)
+                            .wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary).lineLimit(2)
+                    }
+                } else {
+                    Text(row.detail).wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
+                        .lineLimit(2).textSelection(.enabled)
+                }
             }
             Spacer(minLength: WbSpace.sm)
+            if imageTask {
+                Button(model.text("镜像管理…", "Image Management…")) {
+                    model.present(.imageManagement, relativeTo: model.taskOwner)
+                }.buttonStyle(.link)
+            }
             if row.cancellable {
-                Button(action: cancel) {
-                    Image(systemName: WbIcon.close)
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.borderless)
-                .help(model.text("取消任务", "Cancel task"))
-                .accessibilityLabel(model.text("取消任务", "Cancel task"))
+                Button(model.text("取消任务", "Cancel Task"), action: cancel).buttonStyle(WbPillButtonStyle())
             }
         }
         .padding(.horizontal, WbSpace.md)
@@ -193,7 +221,8 @@ struct ToastOverlay: View {
         .accessibilityLabel(toast.text)
         .padding(.horizontal, WbSpace.lg)
         .padding(.vertical, WbSpace.md)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous))
+        .background(WbColor.raised, in: RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous).strokeBorder(WbColor.borderDefault))
         .wbShadow(WbShadow.popover)
         .padding(.bottom, WbSpace.xl)
         .onTapGesture(perform: dismiss)

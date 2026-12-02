@@ -1,7 +1,8 @@
-//! Reads the package name from an APK's binary `AndroidManifest.xml`
+//! Reads APK metadata from its binary `AndroidManifest.xml` and resource table
 //! (Android's documented binary XML chunk format: a string pool, then
 //! start-element chunks with typed attributes). No tools from the SDK.
 
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -13,6 +14,11 @@ const RES_XML_START_ELEMENT: u16 = 0x0102;
 const UTF8_FLAG: u32 = 0x100;
 /// `Res_value::TYPE_STRING`.
 const TYPE_STRING: u8 = 0x03;
+const TYPE_REFERENCE: u8 = 0x01;
+const RES_TABLE: u16 = 0x0002;
+const RES_TABLE_PACKAGE: u16 = 0x0200;
+const RES_TABLE_TYPE: u16 = 0x0201;
+const RESOURCE_LIMIT: u64 = 32 * 1024 * 1024;
 
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
     b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
@@ -81,6 +87,13 @@ pub fn manifest_package(b: &[u8]) -> MikoResult<String> {
 pub(crate) struct Manifest {
     pub(crate) package: String,
     pub(crate) split: Option<String>,
+    pub(crate) min_sdk: Option<u32>,
+    label: Option<Label>,
+}
+
+enum Label {
+    Text(String),
+    Resource(u32),
 }
 
 fn manifest_info(b: &[u8]) -> MikoResult<Manifest> {
@@ -89,6 +102,10 @@ fn manifest_info(b: &[u8]) -> MikoResult<Manifest> {
     }
     let mut at = u16_at(b, 2).ok_or_else(|| bad("header size"))? as usize;
     let mut pool: Vec<String> = Vec::new();
+    let mut package = None;
+    let mut split = None;
+    let mut min_sdk = None;
+    let mut label = None;
     while at + 8 <= b.len() {
         let kind = u16_at(b, at).ok_or_else(|| bad("chunk type"))?;
         let size = u32_at(b, at + 4).ok_or_else(|| bad("chunk size"))? as usize;
@@ -105,8 +122,6 @@ fn manifest_info(b: &[u8]) -> MikoResult<Manifest> {
                     let attr_size = u16_at(b, at + 26).ok_or_else(|| bad("attributes"))? as usize;
                     let count = u16_at(b, at + 28).ok_or_else(|| bad("attributes"))? as usize;
                     let base = at + header.min(16) + attr_start;
-                    let mut package = None;
-                    let mut split = None;
                     for k in 0..count {
                         let a = base + k * attr_size.max(20);
                         if u32_at(b, a) != Some(u32::MAX) {
@@ -134,18 +149,92 @@ fn manifest_info(b: &[u8]) -> MikoResult<Manifest> {
                                 .clone(),
                         );
                     }
-                    let package = package.ok_or_else(|| bad("<manifest> has no package"))?;
-                    return Ok(Manifest {
-                        package,
-                        split: split.filter(|value| !value.is_empty()),
-                    });
+                } else if pool.get(name).map(String::as_str) == Some("application") {
+                    let attr_start = u16_at(b, at + 24).ok_or_else(|| bad("attributes"))? as usize;
+                    let attr_size = u16_at(b, at + 26).ok_or_else(|| bad("attributes"))? as usize;
+                    let count = u16_at(b, at + 28).ok_or_else(|| bad("attributes"))? as usize;
+                    let base = at + header.min(16) + attr_start;
+                    for k in 0..count {
+                        let a = base + k * attr_size.max(20);
+                        let name = u32_at(b, a + 4).and_then(|index| pool.get(index as usize));
+                        if name.map(String::as_str) != Some("label") {
+                            continue;
+                        }
+                        let data = u32_at(b, a + 16).ok_or_else(|| bad("application label"))?;
+                        label = match b.get(a + 15).copied() {
+                            Some(TYPE_STRING) => pool.get(data as usize).cloned().map(Label::Text),
+                            Some(TYPE_REFERENCE) => Some(Label::Resource(data)),
+                            _ => None,
+                        };
+                        break;
+                    }
+                } else if pool.get(name).map(String::as_str) == Some("uses-sdk") {
+                    let attr_start = u16_at(b, at + 24).ok_or_else(|| bad("attributes"))? as usize;
+                    let attr_size = u16_at(b, at + 26).ok_or_else(|| bad("attributes"))? as usize;
+                    let count = u16_at(b, at + 28).ok_or_else(|| bad("attributes"))? as usize;
+                    let base = at + header.min(16) + attr_start;
+                    for k in 0..count {
+                        let a = base + k * attr_size.max(20);
+                        let aname = u32_at(b, a + 4).ok_or_else(|| bad("attribute"))? as usize;
+                        if pool.get(aname).map(String::as_str) == Some("minSdkVersion") {
+                            let dtype = *b.get(a + 15).ok_or_else(|| bad("attribute"))?;
+                            let value = u32_at(b, a + 16).ok_or_else(|| bad("attribute"))?;
+                            if (0x10..=0x1f).contains(&dtype) {
+                                min_sdk = Some(value);
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
         }
         at += size;
     }
-    Err(bad("no <manifest> element"))
+    Ok(Manifest {
+        package: package.ok_or_else(|| bad("<manifest> has no package"))?,
+        split: split.filter(|value: &String| !value.is_empty()),
+        min_sdk,
+        label,
+    })
+}
+
+pub(crate) fn native_abis(apk: &Path) -> MikoResult<std::collections::BTreeSet<String>> {
+    let file = std::fs::File::open(apk)
+        .map_err(|e| MikoError::usage(format!("cannot open {}: {e}", apk.display())))?;
+    let zip = zip::ZipArchive::new(file)
+        .map_err(|e| MikoError::usage(format!("{} isn't an APK: {e}", apk.display())))?;
+    Ok(zip
+        .file_names()
+        .filter_map(|path| {
+            let path = path.ok()?;
+            let mut parts = path.split('/');
+            if parts.next()? != "lib" {
+                return None;
+            }
+            let abi = parts.next()?;
+            parts.next().map(|_| abi.to_owned())
+        })
+        .collect())
+}
+
+pub(crate) fn check_compatibility(
+    min_sdk: Option<u32>,
+    abis: &std::collections::BTreeSet<String>,
+    sdk: u32,
+) -> MikoResult<()> {
+    if min_sdk.is_some_and(|minimum| minimum > sdk) {
+        return Err(MikoError::usage(format!(
+            "this app requires Android API {}, but the device provides API {sdk}",
+            min_sdk.unwrap_or_default()
+        )));
+    }
+    if !abis.is_empty() && !abis.contains("arm64-v8a") {
+        return Err(MikoError::usage(format!(
+            "this app has native code for {} but no arm64-v8a code",
+            abis.iter().cloned().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// Package name of an APK file.
@@ -153,11 +242,18 @@ pub fn package_name(apk: &Path) -> MikoResult<String> {
     Ok(read_manifest(apk)?.package)
 }
 
-pub(crate) fn read_manifest(apk: &Path) -> MikoResult<Manifest> {
-    let file = std::fs::File::open(apk)
+fn archive(apk: &Path) -> MikoResult<zip::ZipArchive<File>> {
+    let file = File::open(apk)
         .map_err(|e| MikoError::usage(format!("cannot open {}: {e}", apk.display())))?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| MikoError::usage(format!("{} isn't an APK: {e}", apk.display())))?;
+    zip::ZipArchive::new(file)
+        .map_err(|e| MikoError::usage(format!("{} isn't an APK: {e}", apk.display())))
+}
+
+pub(crate) fn read_manifest(apk: &Path) -> MikoResult<Manifest> {
+    manifest_from_archive(&mut archive(apk)?, apk)
+}
+
+fn manifest_from_archive(zip: &mut zip::ZipArchive<File>, apk: &Path) -> MikoResult<Manifest> {
     let mut entry = zip
         .by_name("AndroidManifest.xml")
         .map_err(|_| MikoError::usage(format!("{} has no AndroidManifest.xml", apk.display())))?;
@@ -166,6 +262,121 @@ pub(crate) fn read_manifest(apk: &Path) -> MikoResult<Manifest> {
         .read_to_end(&mut bytes)
         .map_err(|e| MikoError::usage(format!("reading the manifest: {e}")))?;
     manifest_info(&bytes)
+}
+
+pub(crate) fn inspect(apk: &Path, language: Option<&str>) -> MikoResult<(String, Option<String>)> {
+    let mut zip = archive(apk)?;
+    let manifest = manifest_from_archive(&mut zip, apk)?;
+    let name = match manifest.label {
+        Some(Label::Text(text)) => Some(text),
+        Some(Label::Resource(id)) => zip.by_name("resources.arsc").ok().and_then(|entry| {
+            if entry.size() > RESOURCE_LIMIT {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            entry.take(RESOURCE_LIMIT).read_to_end(&mut bytes).ok()?;
+            resource_label(&bytes, id, language)
+        }),
+        None => None,
+    };
+    Ok((
+        manifest.package,
+        name.filter(|value| !value.trim().is_empty()),
+    ))
+}
+
+// Android resource chunks are framed by a type, header size and total size.
+fn resource_chunks(data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    let mut remaining = data;
+    std::iter::from_fn(move || {
+        let kind = u16_at(remaining, 0)?;
+        let size = u32_at(remaining, 4)? as usize;
+        if size < 8 {
+            return None;
+        }
+        let (chunk, rest) = remaining.split_at_checked(size)?;
+        remaining = rest;
+        Some((kind, chunk))
+    })
+}
+
+fn resource_children(chunk: &[u8]) -> Option<&[u8]> {
+    chunk.get((u16_at(chunk, 2)? as usize)..)
+}
+
+fn resource_label(data: &[u8], mut id: u32, language: Option<&str>) -> Option<String> {
+    let (RES_TABLE, table) = resource_chunks(data).next()? else {
+        return None;
+    };
+    let children = resource_children(table)?;
+    let (_, pool) = resource_chunks(children).find(|(kind, _)| *kind == RES_STRING_POOL)?;
+    for _ in 0..8 {
+        let (_, package) = resource_chunks(children).find(|(kind, chunk)| {
+            *kind == RES_TABLE_PACKAGE && u32_at(chunk, 8) == Some(id >> 24)
+        })?;
+        let (_, _, kind, value) = resource_chunks(resource_children(package)?)
+            .filter(|(kind, chunk)| {
+                *kind == RES_TABLE_TYPE && chunk.get(8).copied() == Some((id >> 16) as u8)
+            })
+            .filter_map(|(_, chunk)| {
+                let (kind, value) = resource_entry(chunk, (id & 0xffff) as usize)?;
+                let locale = chunk.get(28..30)?;
+                let language_priority = if language.is_some_and(|value| value.as_bytes() == locale)
+                {
+                    0
+                } else if locale == [0, 0] {
+                    1
+                } else if locale == b"en" {
+                    2
+                } else {
+                    3
+                };
+                let region_priority = usize::from(chunk.get(30..32)? != [0, 0]);
+                Some((language_priority, region_priority, kind, value))
+            })
+            .min_by_key(|(language, region, _, _)| (*language, *region))?;
+        match kind {
+            TYPE_STRING => return strings(pool, 0).ok()?.into_iter().nth(value as usize),
+            TYPE_REFERENCE if value != id => id = value,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn resource_entry(chunk: &[u8], index: usize) -> Option<(u8, u32)> {
+    let header = u16_at(chunk, 2)? as usize;
+    let flags = *chunk.get(9)?;
+    let count = u32_at(chunk, 12)? as usize;
+    let entries = u32_at(chunk, 16)? as usize;
+    let offsets = chunk.get(header..entries)?;
+    let offset = if flags & 1 != 0 {
+        // Sparse entries store a resource index and an offset divided by four.
+        offsets.chunks_exact(4).take(count).find_map(|pair| {
+            (u16_at(pair, 0)? as usize == index).then_some(u16_at(pair, 2)? as usize * 4)
+        })?
+    } else {
+        if index >= count {
+            return None;
+        }
+        if flags & 2 != 0 {
+            let offset = u16_at(offsets, index * 2)?;
+            (offset != u16::MAX).then_some(offset as usize * 4)?
+        } else {
+            let offset = u32_at(offsets, index * 4)?;
+            (offset != u32::MAX).then_some(offset as usize)?
+        }
+    };
+    let entry = chunk.get((entries + offset)..)?;
+    let flags = u16_at(entry, 2)?;
+    if flags & 8 != 0 {
+        return Some(((flags >> 8) as u8, u32_at(entry, 4)?));
+    }
+    if flags & 1 != 0 {
+        return None;
+    }
+    let value = entry.get((u16_at(entry, 0)? as usize)..)?;
+    Some((*value.get(3)?, u32_at(value, 4)?))
 }
 
 #[cfg(test)]

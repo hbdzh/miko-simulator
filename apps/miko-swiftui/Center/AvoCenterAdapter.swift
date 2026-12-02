@@ -30,8 +30,10 @@ extension CenterModel {
                     "hw.lcd.width": String(hardware["width"] as? Int ?? 720),
                     "hw.lcd.height": String(hardware["height"] as? Int ?? 1280),
                     "hw.lcd.density": String(hardware["density"] as? Int ?? 320),
-                ], "sync_mac_environment": item["sync_mac_environment"] ?? false,
+                ], "data_mib": hardware["data_mib"] ?? NSNull(), "audio_enabled": hardware["audio_enabled"] ?? true, "sync_mac_environment": item["sync_mac_environment"] ?? false,
                     "root_enabled": item["root_enabled"] ?? false,
+                    "host_web_links": item["host_web_links"] ?? false,
+                    "disk_usage": item["disk_usage"] ?? NSNull(),
                     "storage": item["storage"] ?? NSNull(), "shared_dir": item["shared_dir"] ?? NSNull(),
                     "shared_guest_path": item["shared_guest_path"] ?? NSNull(), "shared_mount": item["shared_mount"] ?? NSNull()]
             }
@@ -47,11 +49,14 @@ extension CenterModel {
                 "cpus": params["cpus"] ?? 4, "memory_mib": params["ram_mb"] ?? 3072,
                 "width": params["width"] ?? size.2, "height": params["height"] ?? size.3,
                 "density": params["density"] ?? 320,
+                "data_mib": params["data_mb"] ?? 8192,
+                "audio_enabled": params["audio"] ?? true,
                 "profile": profile,
             ]
             send("device.create", ["device": Self.avoID(title), "display_name": title, "image_dir": image,
                                    "adb_path": adb, "runtime_app": runtime, "hardware": hardware,
-                                   "root_enabled": params["root_mode"] as? String == "magisk"]) { value in
+                                   "root_enabled": params["root_mode"] as? String == "magisk",
+                                   "shell_root": params["root_mode"] as? String == "adb"]) { value in
                 (value as? [String: Any]).map(Self.avoDevice) ?? value
             }
         case "device.clone_task", "device.clone":
@@ -63,8 +68,10 @@ extension CenterModel {
             send("device.stop", params.filter { $0.key == "device" })
         case "file.install_task":
             send("file.install", params)
-        case "device.start":
+        case "device.start", "device.restart":
             send(method, params.filter { $0.key == "device" })
+        case "app.copy_install":
+            send(method, params)
         case "profile.list":
             done(.success(Self.avoProfiles.map { profile -> [String: Any] in
                 ["id": profile.0, "name": profile.1, "width": profile.2, "height": profile.3,
@@ -77,17 +84,19 @@ extension CenterModel {
                 send("image.list") { value in
                     (value as? [[String: Any]] ?? []).compactMap { item -> [String: Any]? in
                         guard let path = item["path"] as? String else { return nil }
-                        return ["api": Self.avoAPI(path), "tag": "cuttlefish", "abi": "arm64-v8a", "installed_in": path, "avo_path": path]
+                        return ["api": item["api"] as? Int ?? 0, "tag": "cuttlefish", "abi": "arm64-v8a", "installed_in": path, "avo_path": path]
                     }
                 }
             }
         case "image.inventory":
-            send("image.list") { [weak self] value in
+            send("image.inventory") { value in
                 (value as? [[String: Any]] ?? []).compactMap { item -> [String: Any]? in
                     guard let path = item["path"] as? String else { return nil }
-                    let users = self?.devices.filter { $0.image.path == path }.map { ["id": $0.id, "name": $0.name] } ?? []
-                    return ["api": Self.avoAPI(path), "tag": "cuttlefish", "abi": "arm64-v8a",
-                            "package": path, "source": "avo", "root": path, "can_delete": false, "used_by": users]
+                    let managed = item["managed"] as? Bool == true
+                    let users = item["used_by"] as? [[String: Any]] ?? []
+                    return ["api": item["api"] as? Int ?? 0, "tag": "cuttlefish", "abi": "arm64-v8a",
+                            "package": path, "source": managed ? "managed" : "external", "root": path,
+                            "can_delete": managed && users.isEmpty, "used_by": users]
                 }
             }
         case "sdk.status":
@@ -97,18 +106,20 @@ extension CenterModel {
             }
             done(.success(result))
         case "settings.get":
-            done(.success(["default_root_mode": "none", "quick_boot": false, "budget_percent": 80, "auto_hibernate_minutes": 0] as [String: Any]))
-        case "cache.list":
-            done(.success([] as [Any]))
+            done(.success(["default_root_mode": "none", "budget_percent": 80] as [String: Any]))
         case "sync.status", "sync.start", "sync.stop", "sync.set_leader", "sync.set_options", "sync.add_follower", "sync.remove_follower", "sync.display", "sync.set_display", "sync.report":
             routeAvoSync(method, params, done: done)
-        case "center.paths", "center.about", "center.prefs.get", "center.prefs.set", "center.quit",
-             "device.stop", "device.edit", "device.delete", "device.connect_info", "app.list", "app.inspect", "app.launch", "app.uninstall",
-             "file.install", "file.push", "file.pull", "logcat.dump", "logcat.clear", "logcat.follow",
+        case "center.paths", "center.about", "center.prefs.get", "center.prefs.set", "center.quit", "center.storage.estimate", "center.storage.migrate", "cache.list", "cache.prune",
+             "device.stop", "device.edit", "device.reset", "device.delete", "device.connect_info", "app.list", "app.inspect", "app.launch", "app.uninstall",
+             "image.remove", "image.offer", "image.install", "file.install", "file.push", "file.pull", "file.sync.start", "file.sync.stop", "file.sync.list", "file.sync.resolve", "logcat.dump", "logcat.clear", "logcat.follow",
              "media.screenshot", "clipboard.get", "clipboard.set", "flow.validate", "flow.run", "flow.status", "flow.control",
-             "gps.get", "gps.set", "gps.reset", "camera.get", "camera.set",
+             "host.budget", "memory_budget.get", "memory_budget.set", "root.status", "root.set", "root.verify", "root.system_write", "root.auto_grant", "root.module.install", "root.cacert.install", "root.cacert.list", "root.cacert.verify", "root.cacert.remove", "device.props.get", "device.props.set", "phone.gsm", "phone.sms", "phone.call", "identity.get", "identity.set", "gps.get", "gps.set", "gps.reset", "camera.get", "camera.set", "microphone.get", "microphone.set", "audio.output.get", "audio.output.set", "system.activity", "widget.list", "widget.open", "widget.close", "dev.get", "dev.set",
+             "battery.get", "battery.set", "battery.reset", "sensor.shake", "sensor.get", "sensor.set", "sensor.reset", "audio.inject", "audio.stop", "fingerprint.enable", "fingerprint.touch", "notification.action", "media.control", "auto_pause.get", "auto_pause.set",
+             "gps.route", "gps.route_status", "gps.route_control", "gps.route_stop",
+             "network.get", "network.set", "network.shaping.get", "network.shaping.set",
+             "network.proxy.get", "network.proxy.set", "network.proxy.clear",
              "script.list", "script.rename", "script.delete", "script.import", "script.export", "script.actions", "script.edit", "script.play", "script.play_control",
-             "jobs.list", "jobs.get", "jobs.wait", "jobs.cancel", "daemon.status":
+             "jobs.list", "jobs.get", "jobs.wait", "jobs.cancel", "daemon.status", "commands.list":
             return false
         default:
             if method.hasPrefix("avo.") || method == "image.add" { return false }
@@ -129,18 +140,15 @@ extension CenterModel {
         let hardware = item["hardware"] as? [String: Any]
         let runtime: Any = (item["adb_serial"] as? String).map { ["adb_serial": $0] as Any } ?? NSNull()
         let running = item["running"] as? Bool == true
-        let rooted = running && item["root_enabled"] as? Bool == true
-        return ["id": id, "name": item["display_name"] as? String ?? id,
+        let mode = item["root_mode"] as? String ?? (item["root_enabled"] as? Bool == true ? "magisk" : "none")
+        let root = ["mode": mode, "health": running && mode != "none" ? "ok" : "unverified"]
+        return ["id": id, "boot_id": item["boot_id"] ?? NSNull(), "name": item["display_name"] as? String ?? id,
                 "profile": hardware?["profile"] as? String ?? "cuttlefish", "sdk_root": item["runtime_app"] as? String ?? "",
-                "root": ["mode": rooted ? "magisk" : "none"], "launch": ["quick_boot": false],
-                "runtime": runtime,
-                "status": ["state": running ? "running" : "stopped"],
-                "image": ["api": avoAPI(image), "tag": "cuttlefish", "path": image]]
-    }
-
-    private static func avoAPI(_ path: String) -> Int {
-        let version = URL(fileURLWithPath: path).lastPathComponent.split(separator: "-").dropFirst().first.flatMap { Int($0) }
-        return [12: 31, 13: 33, 14: 34, 15: 35, 16: 36, 17: 37][version ?? 0] ?? 0
+                "root": root, "launch": [:],
+                "runtime": runtime, "paused": item["paused"] as? Bool ?? false,
+                "disk_full": item["disk_full"] as? Bool ?? false,
+                "status": ["state": running ? "running" : (item["starting"] as? Bool == true ? "starting" : "stopped")],
+                "image": ["api": item["api"] as? Int ?? 0, "tag": "cuttlefish", "path": image]]
     }
 
     private static func avoID(_ title: String) -> String {
@@ -154,14 +162,16 @@ extension CenterModel {
 
     func avoRuntime() -> String? {
         let bundle = Bundle.main.bundleURL
-        if FileManager.default.isExecutableFile(atPath: bundle.appendingPathComponent("Contents/Helpers/avo-vmm").path) {
-            return bundle.path
-        }
         let appDirectory = bundle.deletingLastPathComponent()
-        return [ProcessInfo.processInfo.environment["MIKO_AVO_RUNTIME_APP"],
+        let files = FileManager.default
+        return [bundle.path, ProcessInfo.processInfo.environment["MIKO_AVO_RUNTIME_APP"],
                 appDirectory.appendingPathComponent("Avo.app").path,
                 "/Volumes/External/Applications/Avo.app", "/Applications/Avo.app"].compactMap { $0 }
-            .first { FileManager.default.isExecutableFile(atPath: $0 + "/Contents/MacOS/avo-vmm") }
+            .first { path in
+                files.fileExists(atPath: path + "/Contents/Resources/gfxstream/lib64/libgfxstream_backend.dylib")
+                    && (files.isExecutableFile(atPath: path + "/Contents/Helpers/avo-vmm")
+                        || files.isExecutableFile(atPath: path + "/Contents/MacOS/avo-vmm"))
+            }
     }
 
     func avoAdb() -> String? {
@@ -180,7 +190,7 @@ extension CenterModel {
         panel.message = text("选择已解包的 Cuttlefish arm64 镜像目录", "Select an unpacked Cuttlefish arm64 image")
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        guard panel.runModal() == .OK, let url = panel.url else { completion(false); return }
+        guard panel.runOwnedModal() == .OK, let url = panel.url else { completion(false); return }
         call("image.add", ["image_dir": url.path]) { [weak self] result in
             if case .failure(let error) = result { self?.showError(error.localizedDescription); completion(false) }
             else { completion(true) }
@@ -206,23 +216,23 @@ final class AvoClipboard {
             let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.poll() }
             self.timer = timer
             RunLoop.main.add(timer, forMode: .common)
-            poll()
+            poll(initialize: true)
         }
     }
 
-    private func poll() {
+    private func poll(initialize: Bool = false) {
         guard !syncing, changeCount != pasteboard.changeCount else { return }
         changeCount = pasteboard.changeCount
         guard let text = pasteboard.string(forType: .string) else { return }
         syncing = true
-        model?.call("avo.clipboard_sync", ["text": text]) { [weak self] _ in self?.syncing = false }
+        model?.call("avo.clipboard_sync", ["text": text, "initialize": initialize]) { [weak self] _ in self?.syncing = false }
     }
 
     func receive(_ topic: String, data: [String: Any]) {
         guard let model, let boot = data["boot_id"] as? String else { return }
         if topic == "device.clipboard.ready" {
             if let text = pasteboard.string(forType: .string) {
-                model.call("avo.clipboard_sync", ["text": text, "only_boot_id": boot]) { _ in }
+                model.call("avo.clipboard_sync", ["text": text, "only_boot_id": boot, "initialize": true]) { _ in }
             }
             return
         }

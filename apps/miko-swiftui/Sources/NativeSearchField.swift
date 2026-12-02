@@ -9,11 +9,13 @@ struct NativeSearchField: NSViewRepresentable {
     let placeholder: String
     let identifier: String
     var focusRequest = 0
+    var focusOnMount = false
     var canFocus: () -> Bool = { true }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NativeSearchContainer {
         let view = NativeSearchContainer()
+        if focusOnMount { view.focusOnAttach = canFocus }
         view.field.delegate = context.coordinator
         return view
     }
@@ -49,16 +51,20 @@ struct NativeSearchField: NSViewRepresentable {
 
 final class NativeSearchContainer: NSView {
     let field = NSSearchField()
+    var focusOnAttach: (() -> Bool)?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window, let focusOnAttach else { return }
+        self.focusOnAttach = nil
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, self.window === window, focusOnAttach() else { return }
+            window.makeFirstResponder(self.field)
+        }
+    }
+
     override init(frame frameRect: NSRect = .zero) {
         super.init(frame: frameRect)
         if #available(macOS 14.0, *) { clipsToBounds = false }
-        if #available(macOS 26.0, *) {
-            // Keep AppKit's rounded search geometry and focus mask while letting
-            // the system glass underneath provide the translucent bezel.
-            field.cell = GlassSearchCell()
-            field.isEditable = true
-            field.isSelectable = true
-        }
         field.sendsSearchStringImmediately = true
         field.controlSize = .large
         field.font = .systemFont(ofSize: 13)
@@ -66,41 +72,16 @@ final class NativeSearchContainer: NSView {
         field.isBezeled = true
         field.bezelStyle = .roundedBezel
         field.focusRingType = .exterior
-        field.drawsBackground = !Self.supportsGlass
+        field.drawsBackground = true
+        field.backgroundColor = NSColor(WbColor.raised)
         field.translatesAutoresizingMaskIntoConstraints = false
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.cornerRadius = 15
-            glass.contentView = field
-            glass.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(glass)
-            NSLayoutConstraint.activate([
-                glass.leadingAnchor.constraint(equalTo: leadingAnchor),
-                glass.trailingAnchor.constraint(equalTo: trailingAnchor),
-                glass.topAnchor.constraint(equalTo: topAnchor),
-                glass.bottomAnchor.constraint(equalTo: bottomAnchor)
-            ])
-        } else {
-            addSubview(field)
-            NSLayoutConstraint.activate([
-                field.leadingAnchor.constraint(equalTo: leadingAnchor),
-                field.trailingAnchor.constraint(equalTo: trailingAnchor),
-                field.centerYAnchor.constraint(equalTo: centerYAnchor)
-            ])
-        }
+        addSubview(field)
+        NSLayoutConstraint.activate([
+            field.leadingAnchor.constraint(equalTo: leadingAnchor),
+            field.trailingAnchor.constraint(equalTo: trailingAnchor),
+            field.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
     }
     required init?(coder: NSCoder) { nil }
 
-    private static var supportsGlass: Bool {
-        if #available(macOS 26.0, *) { return true }
-        return false
-    }
-}
-
-/// AppKit still draws the search contents and focus ring; only its opaque bezel
-/// is omitted, so the native glass view can show through.
-private final class GlassSearchCell: NSSearchFieldCell {
-    override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
-        super.drawInterior(withFrame: cellFrame, in: controlView)
-    }
 }

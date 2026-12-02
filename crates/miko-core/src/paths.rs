@@ -190,11 +190,6 @@ impl MikoPaths {
         self.data.join("sdk")
     }
 
-    /// Miko's AVD home (`ANDROID_AVD_HOME` for every emulator we launch).
-    pub fn avd_home(&self) -> PathBuf {
-        self.data.join("avd")
-    }
-
     /// The device registry.
     pub fn devices_file(&self) -> PathBuf {
         self.data.join("devices.json")
@@ -243,7 +238,6 @@ mod tests {
         let paths = MikoPaths::in_data_root(root.clone());
         assert_eq!(paths.data, root);
         assert_eq!(paths.sdk(), root.join("sdk"));
-        assert_eq!(paths.avd_home(), root.join("avd"));
         assert_eq!(paths.downloads(), root.join("cache/downloads"));
         assert_eq!(paths.device_logs("test"), root.join("logs/devices/test"));
     }
@@ -252,7 +246,6 @@ mod tests {
     fn under_root_layout() {
         let p = MikoPaths::under("/tmp/j");
         assert_eq!(p.sdk(), PathBuf::from("/tmp/j/data/sdk"));
-        assert_eq!(p.avd_home(), PathBuf::from("/tmp/j/data/avd"));
         assert_eq!(p.socket(), PathBuf::from("/tmp/j/data/daemon.sock"));
         assert!(p.owns(Path::new("/tmp/j/cache/downloads/x")));
         assert!(!p.owns(Path::new("/Users/me/Library/Android/sdk")));

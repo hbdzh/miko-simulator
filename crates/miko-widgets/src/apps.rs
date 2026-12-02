@@ -17,6 +17,9 @@ use crate::device::{Target, target};
 pub struct InspectParams {
     /// Path of the APK on this machine.
     pub apk: PathBuf,
+    /// Preferred two-letter language for the application label.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -39,6 +42,14 @@ pub struct PackageParams {
     pub package: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CopyInstallParams {
+    pub device: String,
+    pub target: String,
+    pub package: String,
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new::<InspectParams>("app.inspect", "Package name of an APK on this machine"),
@@ -53,6 +64,12 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<PackageParams>("app.uninstall", "Uninstall an app and its data")
             .destructive()
             .locks_device(),
+        CommandSpec::new::<CopyInstallParams>(
+            "app.copy_install",
+            "Install an existing app on another running instance without copying its data",
+        )
+        .long_running()
+        .locks_device(),
     ]
 }
 
@@ -156,7 +173,73 @@ pub async fn call(ctx: &CallCtx, method: &str, params: Value) -> MikoResult<Valu
         "app.list" => crate::game_list::list(ctx, parse_params(params)?).await,
         "app.inspect" => {
             let p: InspectParams = parse_params(params)?;
-            Ok(json!({ "package": apk::package_name(&p.apk)? }))
+            let (package, name) = apk::inspect(&p.apk, p.language.as_deref())?;
+            Ok(match name {
+                Some(name) => json!({"package": package, "name": name}),
+                None => json!({"package": package}),
+            })
+        }
+        "app.copy_install" => {
+            let p: CopyInstallParams = parse_params(params)?;
+            check_package(&p.package)?;
+            if p.device == p.target {
+                return Err(MikoError::usage(
+                    "source and target must be different instances",
+                ));
+            }
+            let source = target(ctx, &p.device).await?.adb();
+            let destination = target(ctx, &p.target).await?.adb();
+            let output = source.shell(&format!("pm path {}", p.package)).await?;
+            let paths: Vec<&str> = output
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("package:"))
+                .collect();
+            if paths.is_empty() {
+                return Err(MikoError::not_found(format!(
+                    "{} is not installed",
+                    p.package
+                )));
+            }
+            let temporary =
+                tempfile::tempdir().map_err(|error| MikoError::sdk(error.to_string()))?;
+            let mut apks = Vec::new();
+            for (index, path) in paths.iter().enumerate() {
+                ctx.cancel.check()?;
+                let local = temporary.path().join(format!("{index}.apk"));
+                source.pull(path, &local).await?;
+                apks.push(local);
+            }
+            let folder = format!("/sdcard/Android/obb/{}", p.package);
+            let quoted = miko_adb::shell_quote(&folder);
+            let listing = source.shell(&format!(
+                "if [ -d {quoted} ]; then find {quoted} -maxdepth 1 -type f -name '*.obb' -print0; fi"
+            )).await?;
+            let mut obbs = Vec::new();
+            for path in listing.split('\0').filter(|path| !path.is_empty()) {
+                ctx.cancel.check()?;
+                let filename = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| MikoError::usage("invalid OBB filename"))?;
+                let local = temporary.path().join(format!("data-{}.obb", obbs.len()));
+                source.pull(path, &local).await?;
+                obbs.push(crate::bundle::Obb {
+                    name: filename.to_owned(),
+                    local,
+                });
+            }
+            crate::bundle::install_with_obbs(
+                ctx,
+                &destination,
+                &p.package,
+                &apks,
+                &obbs,
+                miko_adb::InstallOptions::default(),
+            )
+            .await?;
+            ctx.daemon
+                .emit("device.apps.changed", json!({"device": p.target}));
+            Ok(json!({"installed": p.package, "target": p.target}))
         }
         "app.launch" => {
             let p: LaunchParams = parse_params(params)?;
@@ -175,6 +258,8 @@ pub async fn call(ctx: &CallCtx, method: &str, params: Value) -> MikoResult<Valu
             check_package(&p.package)?;
             let t = target(ctx, &p.device).await?;
             t.adb().uninstall(&p.package).await?;
+            ctx.daemon
+                .emit("device.apps.changed", json!({"device": p.device}));
             Ok(json!({ "uninstalled": p.package }))
         }
         _ => Err(MikoError::usage(format!("unknown method {method}"))),

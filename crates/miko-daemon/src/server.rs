@@ -256,12 +256,12 @@ impl Daemon {
         if self.quitting.swap(true, Ordering::AcqRel) {
             return Err(MikoError::busy("orderly quit is in progress"));
         }
-        if self
-            .jobs
-            .list(false)
-            .iter()
-            .any(|job| !matches!(job.kind.as_str(), "device.start" | "avo.start"))
-        {
+        if self.jobs.list(false).iter().any(|job| {
+            !matches!(
+                job.kind.as_str(),
+                "device.start" | "device.restart" | "avo.start"
+            )
+        }) {
             self.quitting.store(false, Ordering::Release);
             return Err(MikoError::busy(
                 "wait for active Miko tasks to finish before quitting",

@@ -60,43 +60,43 @@ private func wbTokenColor(_ rgb: UInt32, _ alpha: Double) -> Color {
 /// 150 colour tokens, light and dark. Semantic use goes through
 /// `WbColor`/`WbStatus` (Center/DesignTokens.swift); this layer is the data.
 enum MikoColor {
-    static let accentContainer = MikoColorPair(light: 0xeaf3ff, dark: 0x1b2a4d)
-    static let accentFill = MikoColorPair(light: 0x0a7cff, dark: 0x3d6bf0)
-    static let accentHover = MikoColorPair(light: 0x0a6fe8, dark: 0x3462e6)
+    static let accentContainer = MikoColorPair(light: 0xf3e4dd, dark: 0x493330)
+    static let accentFill = MikoColorPair(light: 0x963e32, dark: 0xa65142)
+    static let accentHover = MikoColorPair(light: 0x82352a, dark: 0x964535)
     static let accentOnAccent = MikoColorPair(light: 0xffffff, dark: 0xffffff)
-    static let accentPressed = MikoColorPair(light: 0x0062d6, dark: 0x2b55cc)
-    static let accentText = MikoColorPair(light: 0x0a63d8, dark: 0x7aa2ff)
-    static let borderDefault = MikoColorPair(light: 0xe9e7ee, dark: 0x262b33)
-    static let borderStrong = MikoColorPair(light: 0x7d8696, dark: 0x6e7785)
-    static let borderSubtle = MikoColorPair(light: 0xeceaef, dark: 0x1e2229)
-    static let focusRing = MikoColorPair(light: 0x2f5bd3, dark: 0x7aa2ff)
+    static let accentPressed = MikoColorPair(light: 0x713027, dark: 0x803a2d)
+    static let accentText = MikoColorPair(light: 0x86392e, dark: 0xf0ac98)
+    static let borderDefault = MikoColorPair(light: 0xd8d8d5, dark: 0x46474a)
+    static let borderStrong = MikoColorPair(light: 0x83858a, dark: 0x797b80)
+    static let borderSubtle = MikoColorPair(light: 0xe4e4e1, dark: 0x37383b)
+    static let focusRing = MikoColorPair(light: 0x964535, dark: 0xeaa793)
     static let info = MikoColorPair(light: 0x2f5bd3, dark: 0x7aa2ff)
-    static let negative = MikoColorPair(light: 0xc0322b, dark: 0xf27272)
+    static let negative = MikoColorPair(light: 0xbf414a, dark: 0xf38a92)
     static let negativeFill = MikoColorPair(light: 0xb42e27, dark: 0xc93a33)
     static let negativeFillHover = MikoColorPair(light: 0x9f2822, dark: 0xb5322c)
-    static let positive = MikoColorPair(light: 0x1e7d45, dark: 0x5dd38a)
+    static let positive = MikoColorPair(light: 0x27855b, dark: 0x6cc59b)
     static let root = MikoColorPair(light: 0x6d4ad8, dark: 0xa78bfa)
     static let scrim = MikoColorPair(light: 0x12151a, lightAlpha: 0.4, dark: 0x000000, darkAlpha: 0.639216)
-    static let selection = MikoColorPair(light: 0xc9d7f8, dark: 0x2d4170)
-    static let surfaceBase = MikoColorPair(light: 0xf8f7fa, dark: 0x0e1014)
-    static let surfaceChrome = MikoColorPair(light: 0xf2f1f6, dark: 0x13161b)
-    static let surfaceControl = MikoColorPair(light: 0xf3f4f6, dark: 0x20242b)
-    static let surfaceControlHover = MikoColorPair(light: 0xe9ecf0, dark: 0x272c34)
-    static let surfaceControlPressed = MikoColorPair(light: 0xdfe3e9, dark: 0x2e343e)
+    static let selection = MikoColorPair(light: 0xf0e4de, dark: 0x433330)
+    static let surfaceBase = MikoColorPair(light: 0xf8f7f4, dark: 0x202122)
+    static let surfaceChrome = MikoColorPair(light: 0xf8f7f4, dark: 0x202122)
+    static let surfaceControl = MikoColorPair(light: 0xededeb, dark: 0x313234)
+    static let surfaceControlHover = MikoColorPair(light: 0xe7e7e5, dark: 0x38393c)
+    static let surfaceControlPressed = MikoColorPair(light: 0xdddedc, dark: 0x414245)
     static let surfaceDeviceBezel = MikoColorPair(light: 0x1b1e24, dark: 0x1c1f25)
     static let surfaceOverlay = MikoColorPair(light: 0xffffff, dark: 0x22262e)
-    static let surfaceRaised = MikoColorPair(light: 0xffffff, dark: 0x191c22)
-    static let surfaceSelected = MikoColorPair(light: 0xeaf3ff, dark: 0x232936)
-    static let surfaceSunken = MikoColorPair(light: 0xe9ecf0, dark: 0x0a0c0f)
+    static let surfaceRaised = MikoColorPair(light: 0xffffff, dark: 0x2b2c2e)
+    static let surfaceSelected = MikoColorPair(light: 0xf0e4de, dark: 0x433330)
+    static let surfaceSunken = MikoColorPair(light: 0xe9e9e7, dark: 0x191a1c)
     static let textCode = MikoColorPair(light: 0x2a3b66, dark: 0xb9c8e8)
-    static let textDisabled = MikoColorPair(light: 0xa3aab5, dark: 0x5a616d)
-    static let textLink = MikoColorPair(light: 0x0a63d8, dark: 0x7aa2ff)
+    static let textDisabled = MikoColorPair(light: 0x989aa5, dark: 0x777a88)
+    static let textLink = MikoColorPair(light: 0x86392e, dark: 0xf0ac98)
     static let textOnAccent = MikoColorPair(light: 0xffffff, dark: 0xffffff)
-    static let textPrimary = MikoColorPair(light: 0x1b1b1f, dark: 0xe7e9ee)
-    static let textSecondary = MikoColorPair(light: 0x6f6e78, dark: 0x9ba3b0)
-    static let textTertiary = MikoColorPair(light: 0x6a6973, dark: 0x8f97a5)
+    static let textPrimary = MikoColorPair(light: 0x262729, dark: 0xf0f0ef)
+    static let textSecondary = MikoColorPair(light: 0x57595e, dark: 0xc0c1c4)
+    static let textTertiary = MikoColorPair(light: 0x626469, dark: 0xa7a9ad)
     static let warning = MikoColorPair(light: 0x8f5b00, dark: 0xf2b94b)
-    static let elevation0Surface = MikoColorPair(light: 0xf8f7fa, dark: 0x0e1014)
+    static let elevation0Surface = MikoColorPair(light: 0xf8f7f4, dark: 0x202122)
     static let elevation1Surface = MikoColorPair(light: 0xffffff, dark: 0x191c22)
     static let elevation2Surface = MikoColorPair(light: 0xffffff, dark: 0x22262e)
     static let elevation3Surface = MikoColorPair(light: 0xffffff, dark: 0x252a33)
@@ -106,7 +106,7 @@ enum MikoColor {
     static let logcatFatal = MikoColorPair(light: 0xa3136b, dark: 0xff9ad5)
     static let logcatFatalRow = MikoColorPair(light: 0xfce7f3, dark: 0x3b1029)
     static let logcatInfo = MikoColorPair(light: 0x1b7340, dark: 0x6bd69a)
-    static let logcatMeta = MikoColorPair(light: 0x6a6973, dark: 0x8f97a5)
+    static let logcatMeta = MikoColorPair(light: 0x626469, dark: 0xa7a9ad)
     static let logcatRowAlt = MikoColorPair(light: 0xf7f8fa, dark: 0x0f1216)
     static let logcatTag = MikoColorPair(light: 0x2e3440, dark: 0xc9cfda)
     static let logcatVerbose = MikoColorPair(light: 0x5e6672, dark: 0x8c95a4)
@@ -881,9 +881,6 @@ enum WbFontResolver {
         MikoFontFace.allPostScriptNames.filter { NSFont(name: $0, size: 12) != nil })
 
     static func font(family: MikoFontFamily, weight: Font.Weight, size: CGFloat) -> Font {
-        if let name = resolvedPostScriptName(family: family, weight: weight) {
-            return .custom(name, size: size)
-        }
         switch family {
         case .mono: return .system(size: size, weight: weight, design: .monospaced)
         case .ui, .arabic: return .system(size: size, weight: weight)
@@ -893,9 +890,7 @@ enum WbFontResolver {
     /// The PostScript name actually used, or nil when the system fallback
     /// applies. Exposed so tests/evidence can prove the custom font is live.
     static func resolvedPostScriptName(family: MikoFontFamily, weight: Font.Weight) -> String? {
-        guard let name = MikoFontFace.postScriptName(family: family, weight: weight),
-              registered.contains(name) else { return nil }
-        return name
+        return nil
     }
 
     /// The bundled face as an AppKit font, for the NSView drawing in the
@@ -907,8 +902,8 @@ enum WbFontResolver {
         return .systemFont(ofSize: size)
     }
 
-    /// True when the bundled families are registered in this process.
-    static var usesBundledFonts: Bool { !registered.isEmpty }
+    /// The interface uses system fonts even if bundled fonts are registered.
+    static var usesBundledFonts: Bool { false }
 }
 
 // MARK: - Motion
@@ -1052,8 +1047,6 @@ enum WbIcon {
     static let power = "power"
     /// root: queued step (circle.dashed; Lucide loader-circle)
     static let progressRing = "circle.dashed"
-    /// quick-boot snapshot row (bolt.fill; Lucide zap)
-    static let quickBoot = "bolt.fill"
     /// quit guard banner (hand.raised.fill; Lucide hand)
     static let quitGuard = "hand.raised.fill"
     /// start recording (record.circle; Lucide circle-dot)

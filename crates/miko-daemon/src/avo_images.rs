@@ -14,6 +14,28 @@ pub(crate) struct ImagePath {
     pub image_dir: PathBuf,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveImage {
+    pub image: PathBuf,
+    pub source: String,
+    pub root: PathBuf,
+}
+
+pub(crate) fn managed_root(ctx: &CallCtx) -> Option<PathBuf> {
+    ctx.daemon
+        .paths()
+        .data
+        .parent()
+        .map(|root| root.join("images"))
+}
+
+pub(crate) fn is_managed(ctx: &CallCtx, image: &Path) -> bool {
+    managed_root(ctx)
+        .and_then(|root| root.canonicalize().ok())
+        .is_some_and(|root| image.parent() == Some(root.as_path()))
+}
+
 fn catalog(ctx: &CallCtx) -> PathBuf {
     ctx.daemon.paths().data.join("avo/images.json")
 }
@@ -30,13 +52,40 @@ fn read_error(error: impl std::fmt::Display) -> MikoError {
     MikoError::unexpected(format!("reading image library: {error}"))
 }
 
-fn summary(path: &Path) -> Value {
-    let manifest: Value = std::fs::read(path.join("manifest.json"))
+fn manifest(path: &Path) -> Value {
+    std::fs::read(path.join("manifest.json"))
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or(Value::Null);
+        .unwrap_or(Value::Null)
+}
+
+fn manifest_api(manifest: &Value) -> Option<u64> {
+    manifest["api"]
+        .as_u64()
+        .or_else(|| manifest.pointer("/release/sdk")?.as_u64())
+}
+
+fn image_api(path: &Path, manifest: &Value) -> Option<u64> {
+    manifest_api(manifest).or_else(|| {
+        let props = std::fs::read_to_string(path.join("build.prop")).ok()?;
+        props.lines().find_map(|line| {
+            line.strip_prefix("ro.build.version.sdk=")?
+                .trim()
+                .parse()
+                .ok()
+        })
+    })
+}
+
+pub(crate) fn api(path: &Path) -> Option<u64> {
+    image_api(path, &manifest(path))
+}
+
+fn summary(path: &Path) -> Value {
+    let manifest = manifest(path);
     json!({
         "path": path,
+        "api": image_api(path, &manifest),
         "name": path.file_name().unwrap_or_default().to_string_lossy(),
         "build": manifest.get("build").and_then(Value::as_str),
     })
@@ -48,17 +97,17 @@ pub(crate) fn list(
 ) -> MikoResult<Value> {
     let mut images = saved(ctx)?;
     images.extend(registered);
-    let local = ctx
-        .daemon
-        .paths()
-        .data
-        .parent()
-        .map(|root| root.join("images"));
+    let local = managed_root(ctx);
     let avo = std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join("Library/Application Support/Avo/images"));
     for dir in [local, avo].into_iter().flatten() {
         if let Ok(entries) = std::fs::read_dir(dir) {
-            images.extend(entries.flatten().map(|item| item.path()));
+            images.extend(
+                entries
+                    .flatten()
+                    .filter(|item| !item.file_name().to_string_lossy().starts_with('.'))
+                    .map(|item| item.path()),
+            );
         }
     }
     let paths: BTreeSet<_> = images

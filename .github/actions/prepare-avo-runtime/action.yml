@@ -9,6 +9,9 @@ runs:
         ref: 23fbb0d22dec815c84d704d91c76b6a4406d7bbc
         path: target/avo-source
         persist-credentials: false
+    - name: Apply miko audio controls
+      shell: bash
+      run: git -C target/avo-source apply "$GITHUB_WORKSPACE/packaging/avo/output-mute.patch"
     - name: Extract the pinned renderer and adb
       shell: bash
       run: |

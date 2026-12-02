@@ -36,21 +36,32 @@ pub fn find_binary() -> miko_core::MikoResult<std::path::PathBuf> {
 
 /// Reads Android's current display orientation in quarter turns.
 pub fn display_orientation(output: &str) -> Option<u32> {
-    let quarter_turn = |value: &str| value.parse::<u32>().ok().filter(|rotation| *rotation < 4);
-    // Report the active input viewport before the legacy physical display field.
-    let viewport = output.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("mViewports=")?
-            .split("DisplayViewport{")
-            .find(|entry| entry.split(", ").any(|field| field == "displayId=0"))?
-            .split(", ")
-            .find_map(|field| quarter_turn(field.strip_prefix("orientation=")?))
-    });
-    viewport.or_else(|| {
-        output
-            .lines()
-            .find_map(|line| quarter_turn(line.trim().strip_prefix("mCurrentOrientation=")?))
+    viewport_orientation(output, 0).or_else(|| {
+        output.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("mCurrentOrientation=")?
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v < 4)
+        })
     })
+}
+
+pub fn viewport_orientation(output: &str, display: u32) -> Option<u32> {
+    let id = format!("displayId={display}");
+    output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("mViewports="))
+        .flat_map(|viewports| viewports.split("DisplayViewport{"))
+        .find(|entry| entry.split(", ").any(|field| field == id))?
+        .split(", ")
+        .find_map(|field| {
+            field
+                .strip_prefix("orientation=")?
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v < 4)
+        })
 }
 
 /// The default display's natural Android size, with a WindowManager override taking precedence.
