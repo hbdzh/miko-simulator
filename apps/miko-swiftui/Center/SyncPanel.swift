@@ -112,7 +112,7 @@ final class SyncPanelWindowController: NSWindowController, NSWindowDelegate {
         panelState.setContext(app, model: model)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 600, height: 620),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -221,7 +221,7 @@ struct SyncPanelView: View {
         VStack(spacing: 0) {
             WorkspaceTitlebar {
                 WbWindowHeader(title: t("同步器", "Synchronizer", language)) { syncStatus }
-            }.frame(height: 0)
+            }
             header
                 .padding(.horizontal, 22).padding(.vertical, 16)
             if runningDevices.isEmpty {
@@ -250,7 +250,8 @@ struct SyncPanelView: View {
             actionRow.padding(.horizontal, 20).padding(.vertical, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(WbColor.surface)
+        .wbWindowSurface(ignoreSafeArea: false)
+        .ignoresSafeArea(.container, edges: .top)
         .tint(WbColor.accent)
         .onChange(of: model.devices) { _ in
             state.seed(from: model.devices, session: hub.session, preselect: [])
@@ -608,65 +609,71 @@ private struct SyncDeviceRow: View {
     let onSetLeader: () -> Void
 
     @State private var hovered = false
+    private var canToggle: Bool { !(isSyncing && isLeader) }
 
     var body: some View {
         HStack(spacing: WbSpace.sm) {
             Button(action: onToggleMember) {
-                Image(systemName: isMember ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 15))
-                    .foregroundStyle(isMember ? WbColor.accent : WbColor.textTertiary)
+                HStack(spacing: WbSpace.sm) {
+                    Image(systemName: isMember ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 15))
+                        .foregroundStyle(isMember ? WbColor.accent : WbColor.textTertiary)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(name)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(WbColor.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(name)
+                            if isLeader {
+                                Label(t("主控", "Leader", language), systemImage: "star.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(WbColor.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(WbColor.accent.opacity(0.14), in: Capsule())
+                            }
+                            if hasMismatch {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(WbColor.warning)
+                                    .help(t("分辨率比例或屏幕方向与主控不一致，建议使用「等比留黑」或调整方向",
+                                            "Aspect ratio or orientation differs from leader",
+                                            language))
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            if let resolutionText {
+                                Text(resolutionText)
+                            }
+                            Text("\(Device.apiLabel(device.image.api))")
+                        }
+                        .font(.system(size: 11))
+                        .foregroundStyle(WbColor.textSecondary)
+                        if let appStatus {
+                            Text(appStatus).font(.system(size: 11)).foregroundStyle(WbColor.textSecondary).lineLimit(2)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if let followerStatus, appStatus == nil {
+                        statusDot(followerStatus)
+                    }
+                }
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(isSyncing && isLeader)
+            .disabled(!canToggle)
             .accessibilityLabel(t("选择引擎：\(name)", "Select engine: \(name)", language))
             .accessibilityValue(isMember ? t("已选择", "Selected", language) : t("未选择", "Not selected", language))
             .accessibilityAddTraits(isMember ? .isSelected : [])
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(name)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(WbColor.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(name)
-                    if isLeader {
-                        Label(t("主控", "Leader", language), systemImage: "star.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(WbColor.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(WbColor.accent.opacity(0.14), in: Capsule())
-                    }
-                    if hasMismatch {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(WbColor.warning)
-                            .help(t("分辨率比例或屏幕方向与主控不一致，建议使用「等比留黑」或调整方向",
-                                    "Aspect ratio or orientation differs from leader",
-                                    language))
-                    }
-                }
-                HStack(spacing: 6) {
-                    if let resolutionText {
-                        Text(resolutionText)
-                    }
-                    Text("\(Device.apiLabel(device.image.api))")
-                }
-                .font(.system(size: 11))
-                .foregroundStyle(WbColor.textSecondary)
-                if let appStatus {
-                    Text(appStatus).font(.system(size: 11)).foregroundStyle(WbColor.textSecondary).lineLimit(2)
-                }
-            }
-
-            Spacer(minLength: 8)
-
             if let onRetry {
                 Button(t("重试", "Retry", language), action: onRetry).buttonStyle(WbPillButtonStyle()).controlSize(.small)
-            }
-            if let followerStatus, appStatus == nil {
-                statusDot(followerStatus)
             }
 
             if !isLeader {
@@ -677,15 +684,14 @@ private struct SyncDeviceRow: View {
             }
         }
         .padding(.horizontal, 4)
-        .padding(.vertical, 10)
-        .background(hovered ? WbColor.controlHover : .clear)
+        .background(hovered && canToggle ? WbColor.controlHover : .clear)
         .wbDivider()
         .onHover { hovered = $0 }
         .contextMenu {
             if !isLeader {
                 Button(t("设为主控", "Set as leader", language), action: onSetLeader)
             }
-            if !(isSyncing && isLeader) {
+            if canToggle {
                 Button(isMember ? t("移出同步", "Remove from sync", language) : t("加入同步", "Add to sync", language),
                        action: onToggleMember)
             }

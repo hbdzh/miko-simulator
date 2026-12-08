@@ -3,6 +3,7 @@ import AppKit
 import CoreHaptics
 import GameController
 import MetalKit
+import MikoInput
 
 struct AvoPlayerConnection: Decodable {
     struct Frame: Decodable { let shm_name: String }
@@ -662,9 +663,8 @@ final class AvoPlayerSession {
             return
         }
         let mask = buttons.reduce(0) { $1.0?.isPressed == true ? $0 | (1 << $1.1) : $0 }
-        func hat(_ v: Float) -> Int { v > 0.5 ? 1 : v < -0.5 ? -1 : 0 }
-        let reportAxes = axes.enumerated().map { index, axis in Int((axis.1 * (index < 4 ? 32767 : 1023)).rounded()) }
-            + [hat(pad.dpad.xAxis.value), hat(-pad.dpad.yAxis.value)]
+        let reportAxes = axes.enumerated().map { index, axis in Int(miko_pad_report_axis(axis.1, index >= 4)) }
+            + [Int(miko_pad_hat(Double(pad.dpad.xAxis.value))), Int(miko_pad_hat(Double(-pad.dpad.yAxis.value)))]
         let report = [mask] + reportAxes
         guard report != lastPad else { return }
         let move = lastPad?.first == mask ? -1 : nil

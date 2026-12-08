@@ -327,7 +327,7 @@ final class PlayerScriptsWindowController: NSWindowController, NSWindowDelegate,
         self.transport = transport
         self.perform = perform
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 740, height: 480),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.title = t("操作录制", "Operation recordings", transport.language)
         window.minSize = NSSize(width: 540, height: 340)
@@ -482,7 +482,7 @@ struct PlayerScriptsView: View {
                 Spacer()
             }.padding(.horizontal, 14).padding(.vertical, 9)
         }
-        .background(WbColor.surface)
+        .wbWindowSurface()
         .tint(WbColor.accent)
         .onAppear { transport.scriptList() }
         .onReceive(NotificationCenter.default.publisher(for: .playerScriptsChanged)) { _ in
@@ -712,6 +712,7 @@ private struct ScriptActionEditorRow: View {
             }.font(.caption)
         }
         }
+        .textFieldStyle(WbTextFieldStyle())
         .confirmationDialog(t("删除这个动作？", "Delete this action?", language), isPresented: $confirmDelete) {
             Button(t("删除", "Delete", language), role: .destructive) {
                 transport.scriptActionDelete(id: scriptID, index: action.index)
@@ -773,7 +774,7 @@ struct PlaybackOptionsPopover: View {
                 GridRow {
                     Text(t("循环间隔", "Loop interval", language)).foregroundStyle(.secondary)
                     HStack(spacing: 6) {
-                        TextField("", value: $interval, format: .number).textFieldStyle(.roundedBorder)
+                        TextField("", value: $interval, format: .number).textFieldStyle(WbTextFieldStyle())
                             .accessibilityLabel(t("循环间隔（毫秒）", "Loop interval (milliseconds)", language))
                             .multilineTextAlignment(.trailing)
                         Text(t("毫秒", "ms", language)).foregroundStyle(.secondary)

@@ -16,16 +16,55 @@ use crate::{cargo, workspace_root};
 
 const USAGE: &str = "\
 usage: cargo xtask release [--dry-run] [--scan] [--out <dir>] [--rehearsal] [--preflight]
+                           [--with-image | --all-editions] [--image-source <path>]
 
-  --preflight  check whether formal release is permitted; build nothing
-  --dry-run    build and package locally with ad-hoc signing; never publish
-  --scan       reject Android system images, APKs and unexpected SDK files
-  --out DIR    output directory (default: <target>/release-artifacts; with
-               --rehearsal: <target>/release-rehearsal)
-  --rehearsal  local rehearsal of the SwiftUI release chain: implies --scan,
-               signs ad-hoc only, runs the mount/signature/scan/CLI/
-               isolated-launch/uninstall checks and writes report.md;
-               nothing is published";
+  --preflight          check whether formal release is permitted; build nothing
+  --dry-run            build and package locally with ad-hoc signing; never publish
+  --scan               reject unexpected Android system images, APKs and SDK files
+  --out DIR            output directory (default: <target>/release-artifacts; with
+                       --rehearsal: <target>/release-rehearsal)
+  --rehearsal          local rehearsal of the SwiftUI release chain: implies --scan,
+                       signs ad-hoc only, runs the mount/signature/scan/CLI/
+                       isolated-launch/uninstall checks and writes report.md;
+                       nothing is published
+  --with-image         build the offline edition bundling Android 15 Cuttlefish arm64
+                       (`miko-simulator-<version>-android15-arm64.dmg`)
+  --all-editions       build both the standard edition and the bundled-image edition
+  --image-source PATH  local unpacked Cuttlefish Android 15 image dir or zip archive
+                       to bundle (defaults to downloading build 13455678)";
+
+const IMAGE_API: &str = "https://androidbuild-pa.googleapis.com/v4";
+// Public Android Build API key used by Google's Cuttlefish tool.
+const IMAGE_KEY: &str = "AIzaSyBIelMvbjtNkpa5O96eqbm_IuSUA5WsO14";
+const IMAGE_TARGET: &str = "aosp_cf_arm64_only_phone-userdebug";
+const IMAGE_BUILD: &str = "13455678";
+const IMAGE_VERSION: &str = "15";
+const IMAGE_API_LEVEL: u64 = 35;
+const IMAGE_SIZE_BYTES: u64 = 956_957_735;
+const IMAGE_MD5: &str = "73780ffc96bc2419ead14a21c3682974";
+const IMAGE_FILES: &[&str] = &[
+    "boot.img",
+    "init_boot.img",
+    "vendor_boot.img",
+    "super.img",
+    "userdata.img",
+    "vbmeta.img",
+    "vbmeta_system.img",
+    "vbmeta_system_dlkm.img",
+    "vbmeta_vendor_dlkm.img",
+    "android-info.txt",
+    "fastboot-info.txt",
+    "cuttlefish_example_custom.img",
+];
+const REQUIRED_IMAGE_FILES: &[&str] = &[
+    "boot.img",
+    "init_boot.img",
+    "vendor_boot.img",
+    "super.img",
+    "userdata.img",
+    "vbmeta.img",
+];
+const BUNDLED_IMAGE_RESOURCE_DIR: &str = "miko simulator.app/Contents/Resources/bundled-image";
 
 /// Env var with the Developer ID identity, e.g.
 /// `Developer ID Application: Name (TEAMID)` (Phase 12b).
@@ -37,6 +76,43 @@ const GRAPHICS_LIBRARIES: &[(&str, &str)] = &[
 ];
 const GRAPHICS_RESOURCES: &[&str] = &["lib64/vulkan/MoltenVK_icd.json", "source.properties"];
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Edition {
+    #[default]
+    Standard,
+    WithImage,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetEdition {
+    Standard,
+    WithImage,
+}
+
+impl TargetEdition {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::WithImage => "android15",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard (no bundled image)",
+            Self::WithImage => "Offline (bundled Android 15 image)",
+        }
+    }
+
+    fn dmg_name(self, version: &str) -> String {
+        match self {
+            Self::Standard => format!("miko-simulator-{version}-arm64.dmg"),
+            Self::WithImage => format!("miko-simulator-{version}-android15-arm64.dmg"),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Options {
     preflight: bool,
@@ -44,11 +120,15 @@ struct Options {
     scan: bool,
     out: Option<PathBuf>,
     rehearsal: bool,
+    edition: Edition,
+    image_source: Option<PathBuf>,
     help: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Options> {
     let mut opts = Options::default();
+    let mut saw_with_image = false;
+    let mut saw_all_editions = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -60,11 +140,38 @@ fn parse_args(args: &[String]) -> Result<Options> {
                 opts.out = Some(PathBuf::from(dir));
             }
             "--rehearsal" => opts.rehearsal = true,
+            "--with-image" => {
+                saw_with_image = true;
+                opts.edition = Edition::WithImage;
+            }
+            "--all-editions" => {
+                saw_all_editions = true;
+                opts.edition = Edition::All;
+            }
+            "--image-source" => {
+                let path = it
+                    .next()
+                    .context("--image-source needs a directory or zip")?;
+                opts.image_source = Some(PathBuf::from(path));
+            }
             "-h" | "--help" => opts.help = true,
             other => bail!("unknown argument `{other}`\n{USAGE}"),
         }
     }
-    if opts.preflight && (opts.dry_run || opts.scan || opts.out.is_some() || opts.rehearsal) {
+    if saw_with_image && saw_all_editions {
+        bail!("--with-image and --all-editions cannot be used together");
+    }
+    if opts.image_source.is_some() && opts.edition == Edition::Standard {
+        bail!("--image-source requires --with-image or --all-editions");
+    }
+    if opts.preflight
+        && (opts.dry_run
+            || opts.scan
+            || opts.out.is_some()
+            || opts.rehearsal
+            || opts.edition != Edition::Standard
+            || opts.image_source.is_some())
+    {
         bail!("--preflight cannot be combined with build options");
     }
     Ok(opts)
@@ -81,7 +188,7 @@ pub fn run(args: &[String]) -> Result<()> {
             bail!("Miko's packaged client requires Apple Silicon macOS");
         }
         let version = workspace_version()?;
-        if version != "0.14.0" {
+        if version != "0.15.0" {
             bail!("bundled runtime distribution has not been approved for {version}");
         }
         return Ok(());
@@ -149,68 +256,436 @@ fn run_swiftui(
     if out.exists() {
         std::fs::remove_dir_all(out).with_context(|| format!("clearing {}", out.display()))?;
     }
-    let staging = out.join("staging");
-    let app = staging.join("miko simulator.app");
-    assemble_swiftui_app(root, &bin, &center, &app, version)?;
-    assemble_avo_runtime(root, target, &app)?;
+    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+
+    let bundled = if opts.edition != Edition::Standard {
+        Some(prepare_bundled_image(target, opts.image_source.as_deref())?)
+    } else {
+        None
+    };
+
+    let editions: &[TargetEdition] = match opts.edition {
+        Edition::Standard => &[TargetEdition::Standard],
+        Edition::WithImage => &[TargetEdition::WithImage],
+        Edition::All => &[TargetEdition::Standard, TargetEdition::WithImage],
+    };
+
     let identity = std::env::var(SIGNING_IDENTITY_ENV).ok();
     let signing = signing_mode(identity.as_deref(), opts.dry_run, opts.rehearsal);
-    sign_swiftui(root, &app, &signing)?;
 
     let mcpb_name = format!("miko-mcp-{version}-darwin-arm64.mcpb");
     let mcpb_dir = out.join("mcpb");
     pack_mcpb(
         root,
-        &app.join("Contents/Helpers/miko"),
+        &bin.join("miko"),
         &mcpb_dir,
         &out.join(&mcpb_name),
         version,
     )?;
-    std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
-        .context("linking /Applications into the DMG")?;
-    let dmg_name = format!("miko-simulator-{version}-arm64.dmg");
-    let dmg = out.join(&dmg_name);
-    create_dmg(&dmg, &staging, version)?;
-
-    let mut findings = Vec::new();
+    let mut mcpb_findings = Vec::new();
     if opts.scan {
-        findings.extend(scan_tree(&app)?);
-        findings.extend(scan_tree(&mcpb_dir)?);
+        mcpb_findings.extend(scan_tree(&mcpb_dir)?);
     }
-    // The mounted image is the artifact a user installs; check it there, and
-    // in rehearsal also install/launch/uninstall it from an isolated home.
-    let mountpoint = PathBuf::from("/tmp").join(format!("miko-release-mnt-{}", std::process::id()));
-    let evidence = verify_swiftui_dmg(&dmg, &mountpoint, version, opts.scan, opts.rehearsal)?;
-    if !findings.is_empty() {
-        for f in &findings {
+    std::fs::remove_dir_all(&mcpb_dir).ok();
+    if !mcpb_findings.is_empty() {
+        for f in &mcpb_findings {
             println!("xtask: scan: {}: {}", f.path.display(), f.reason);
         }
         bail!(
-            "{} forbidden file(s) in the release artifacts",
-            findings.len()
+            "{} forbidden file(s) in the MCP bundle",
+            mcpb_findings.len()
         );
     }
-    std::fs::remove_dir_all(&staging).ok();
-    std::fs::remove_dir_all(&mcpb_dir).ok();
 
-    let sums = tool_output("shasum", &["-a", "256", &dmg_name, &mcpb_name], out)?;
+    let mut sum_files = Vec::new();
+    let mut dmg_paths = Vec::new();
+    let mut combined_evidence = Evidence::default();
+
+    for &edition in editions {
+        let staging = out.join(format!("staging-{}", edition.tag()));
+        let app = staging.join("miko simulator.app");
+        assemble_swiftui_app(root, &bin, &center, &app, version)?;
+        assemble_avo_runtime(root, target, &app)?;
+        if edition == TargetEdition::WithImage {
+            let image = bundled.as_ref().context("bundled image metadata missing")?;
+            assemble_bundled_image(&app, image)?;
+        }
+        sign_swiftui(root, &app, &signing)?;
+        std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
+            .context("linking /Applications into the DMG")?;
+
+        let dmg_name = edition.dmg_name(version);
+        let dmg = out.join(&dmg_name);
+        create_dmg(&dmg, &staging, version)?;
+
+        let mut findings = Vec::new();
+        let allow_bundled = edition == TargetEdition::WithImage;
+        if opts.scan {
+            findings.extend(scan_tree_with_options(&app, allow_bundled)?);
+        }
+        let mountpoint = PathBuf::from("/tmp").join(format!(
+            "miko-release-mnt-{}-{}",
+            std::process::id(),
+            edition.tag()
+        ));
+        let evidence = verify_swiftui_dmg(
+            &dmg,
+            &mountpoint,
+            version,
+            opts.scan,
+            opts.rehearsal,
+            allow_bundled,
+        )?;
+        if !findings.is_empty() {
+            for f in &findings {
+                println!("xtask: scan: {}: {}", f.path.display(), f.reason);
+            }
+            bail!(
+                "{} forbidden file(s) in the {} release artifacts",
+                findings.len(),
+                edition.tag()
+            );
+        }
+        std::fs::remove_dir_all(&staging).ok();
+
+        combined_evidence.line("Edition", format!("### {} (`{dmg_name}`)", edition.label()));
+        for (title, lines) in evidence.blocks {
+            for line in lines {
+                combined_evidence.line(title, line);
+            }
+        }
+        for line in evidence.unverified {
+            if !combined_evidence.unverified.contains(&line) {
+                combined_evidence.unverified(line);
+            }
+        }
+        sum_files.push(dmg_name);
+        dmg_paths.push(dmg);
+    }
+
+    sum_files.push(mcpb_name);
+    let mut shasum_args = vec!["-a", "256"];
+    shasum_args.extend(sum_files.iter().map(String::as_str));
+    let sums = tool_output("shasum", &shasum_args, out)?;
     std::fs::write(out.join("SHA256SUMS.txt"), &sums)?;
     std::fs::write(out.join("VERSION"), format!("{version}\n"))?;
     print!("{sums}");
     if opts.scan {
-        println!("xtask: scan ok: no Android system image, APK or unexpected SDK files");
+        println!("xtask: scan ok ({} edition(s) verified)", editions.len());
     }
     if opts.rehearsal {
         let artifacts = artifacts_from_sums(out, &sums)?;
         let report = out.join("report.md");
-        write_rehearsal_report(out, version, &artifacts, &evidence)?;
+        write_rehearsal_report(out, version, &artifacts, &combined_evidence)?;
         println!("xtask: rehearsal ok: report {}", report.display());
     } else {
-        for (title, lines) in &evidence.blocks {
+        for (title, lines) in &combined_evidence.blocks {
             println!("xtask: {title}: {} check(s) passed", lines.len());
         }
     }
-    println!("xtask: release ok: {}", dmg.display());
+    for dmg in dmg_paths {
+        println!("xtask: release ok: {}", dmg.display());
+    }
+    Ok(())
+}
+
+struct BundledImage {
+    zip: PathBuf,
+    manifest: PathBuf,
+    build_prop: Option<PathBuf>,
+}
+
+fn verify_zip_contains_cuttlefish_images(zip_path: &Path) -> Result<()> {
+    let file =
+        std::fs::File::open(zip_path).with_context(|| format!("opening {}", zip_path.display()))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .with_context(|| format!("reading zip {}", zip_path.display()))?;
+    for required in REQUIRED_IMAGE_FILES {
+        if zip.by_name(required).is_err() {
+            bail!(
+                "image archive {} is missing required partition `{required}`",
+                zip_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_image_metadata(dir: &Path) -> Result<(String, String, u64)> {
+    let manifest_path = dir.join("manifest.json");
+    if manifest_path.is_file() {
+        let raw = std::fs::read(&manifest_path)
+            .with_context(|| format!("reading {}", manifest_path.display()))?;
+        let val: Value = serde_json::from_slice(&raw)
+            .with_context(|| format!("parsing {}", manifest_path.display()))?;
+        if let (Some(build), Some(version), Some(api)) = (
+            val.get("build").and_then(Value::as_str),
+            val.get("version").and_then(Value::as_str),
+            val.get("api").and_then(Value::as_u64),
+        ) {
+            return Ok((build.to_owned(), version.to_owned(), api));
+        }
+    }
+    let prop_path = dir.join("build.prop");
+    if prop_path.is_file() {
+        let props = std::fs::read_to_string(&prop_path)?;
+        let prop = |key: &str| props.lines().find_map(|line| line.strip_prefix(key));
+        let version = prop("ro.build.version.release=")
+            .unwrap_or(IMAGE_VERSION)
+            .trim()
+            .to_owned();
+        let api = prop("ro.build.version.sdk=")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(IMAGE_API_LEVEL);
+        let build = prop("ro.build.version.incremental=")
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_else(|| IMAGE_BUILD.to_owned());
+        return Ok((build, version, api));
+    }
+    Ok((
+        IMAGE_BUILD.to_owned(),
+        IMAGE_VERSION.to_owned(),
+        IMAGE_API_LEVEL,
+    ))
+}
+
+fn prepare_bundled_image(target: &Path, source: Option<&Path>) -> Result<BundledImage> {
+    let cache = target.join(format!(
+        "release-image-cache/android-{IMAGE_VERSION}-{IMAGE_BUILD}"
+    ));
+    std::fs::create_dir_all(&cache)?;
+
+    if let Some(src) = source {
+        if src.is_dir() {
+            for required in REQUIRED_IMAGE_FILES {
+                if !src.join(required).is_file() {
+                    bail!(
+                        "image directory {} is missing required file `{required}`",
+                        src.display()
+                    );
+                }
+            }
+            let (build, version, api) = read_image_metadata(src)?;
+            if api != IMAGE_API_LEVEL {
+                bail!("bundled image must be Android 15 (API {IMAGE_API_LEVEL}), found API {api}");
+            }
+            let cached_zip = target.join(format!(
+                "release-image-cache/android-{version}-{build}/image.zip"
+            ));
+            let cached_manifest = target.join(format!(
+                "release-image-cache/android-{version}-{build}/manifest.json"
+            ));
+            let cached_prop = target.join(format!(
+                "release-image-cache/android-{version}-{build}/build.prop"
+            ));
+            std::fs::create_dir_all(cached_zip.parent().context("invalid cache dir")?)?;
+            if !cached_zip.is_file() || verify_zip_contains_cuttlefish_images(&cached_zip).is_err()
+            {
+                println!(
+                    "xtask: packing bundled Android {version} image from {}",
+                    src.display()
+                );
+                let tmp_zip = cached_zip.with_extension("zip.part");
+                let _ = std::fs::remove_file(&tmp_zip);
+                let mut cmd = Command::new("/usr/bin/zip");
+                cmd.arg("-q").arg("-j").arg(&tmp_zip);
+                let mut any_file = false;
+                for name in IMAGE_FILES {
+                    let path = src.join(name);
+                    if path.is_file() {
+                        cmd.arg(path);
+                        any_file = true;
+                    }
+                }
+                if !any_file {
+                    bail!("no Cuttlefish image files found in {}", src.display());
+                }
+                let status = cmd
+                    .status()
+                    .context("running /usr/bin/zip for bundled image")?;
+                if !status.success() {
+                    let _ = std::fs::remove_file(&tmp_zip);
+                    bail!("/usr/bin/zip failed with {status}");
+                }
+                verify_zip_contains_cuttlefish_images(&tmp_zip)?;
+                std::fs::rename(&tmp_zip, &cached_zip)?;
+            }
+            let manifest_json = serde_json::json!({
+                "build": build,
+                "version": version,
+                "api": api,
+                "source": "AOSP Android Build"
+            });
+            std::fs::write(&cached_manifest, serde_json::to_vec_pretty(&manifest_json)?)?;
+            let build_prop = if src.join("build.prop").is_file() {
+                copy(&src.join("build.prop"), &cached_prop)?;
+                Some(cached_prop)
+            } else {
+                None
+            };
+            return Ok(BundledImage {
+                zip: cached_zip,
+                manifest: cached_manifest,
+                build_prop,
+            });
+        }
+        if src.is_file() {
+            verify_zip_contains_cuttlefish_images(src)?;
+            let parent = src.parent().unwrap_or(src);
+            let (build, version, api) = read_image_metadata(parent)?;
+            if api != IMAGE_API_LEVEL {
+                bail!("bundled image must be Android 15 (API {IMAGE_API_LEVEL}), found API {api}");
+            }
+            let cached_manifest = cache.join("manifest.json");
+            let manifest_json = serde_json::json!({
+                "build": build,
+                "version": version,
+                "api": api,
+                "source": "AOSP Android Build"
+            });
+            std::fs::write(&cached_manifest, serde_json::to_vec_pretty(&manifest_json)?)?;
+            let build_prop = if parent.join("build.prop").is_file() {
+                Some(parent.join("build.prop"))
+            } else {
+                None
+            };
+            return Ok(BundledImage {
+                zip: src.to_path_buf(),
+                manifest: cached_manifest,
+                build_prop,
+            });
+        }
+        bail!("--image-source `{}` does not exist", src.display());
+    }
+
+    let cached_zip = cache.join("image.zip");
+    let cached_manifest = cache.join("manifest.json");
+    let cached_prop = cache.join("build.prop");
+    let already_cached = cached_zip.is_file()
+        && std::fs::metadata(&cached_zip).is_ok_and(|m| m.len() == IMAGE_SIZE_BYTES)
+        && tool_output("/sbin/md5", &["-q", &path_str(&cached_zip)?], &cache)
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case(IMAGE_MD5))
+        && cached_manifest.is_file();
+
+    if !already_cached {
+        println!(
+            "xtask: downloading official Android {IMAGE_VERSION} Cuttlefish image ({IMAGE_BUILD})"
+        );
+        let prop_url = fetch_signed_artifact_url(IMAGE_BUILD, "build.prop")?;
+        let tmp_prop = cache.join("build.prop.part");
+        download_https(&prop_url, &tmp_prop)?;
+        std::fs::rename(&tmp_prop, &cached_prop)?;
+
+        let artifact = format!("aosp_cf_arm64_only_phone-img-{IMAGE_BUILD}.zip");
+        let zip_url = fetch_signed_artifact_url(IMAGE_BUILD, &artifact)?;
+        let tmp_zip = cache.join("image.zip.part");
+        download_https(&zip_url, &tmp_zip)?;
+        let actual_size = std::fs::metadata(&tmp_zip)?.len();
+        if actual_size != IMAGE_SIZE_BYTES {
+            let _ = std::fs::remove_file(&tmp_zip);
+            bail!("downloaded image size {actual_size} != expected {IMAGE_SIZE_BYTES}");
+        }
+        let md5 = tool_output("/sbin/md5", &["-q", &path_str(&tmp_zip)?], &cache)?;
+        if !md5.trim().eq_ignore_ascii_case(IMAGE_MD5) {
+            let _ = std::fs::remove_file(&tmp_zip);
+            bail!(
+                "downloaded image md5 {} != expected {IMAGE_MD5}",
+                md5.trim()
+            );
+        }
+        verify_zip_contains_cuttlefish_images(&tmp_zip)?;
+        std::fs::rename(&tmp_zip, &cached_zip)?;
+        let manifest_json = serde_json::json!({
+            "build": IMAGE_BUILD,
+            "version": IMAGE_VERSION,
+            "api": IMAGE_API_LEVEL,
+            "source": "AOSP Android Build"
+        });
+        std::fs::write(&cached_manifest, serde_json::to_vec_pretty(&manifest_json)?)?;
+    }
+
+    Ok(BundledImage {
+        zip: cached_zip,
+        manifest: cached_manifest,
+        build_prop: cached_prop.is_file().then_some(cached_prop),
+    })
+}
+
+fn fetch_signed_artifact_url(build: &str, artifact: &str) -> Result<String> {
+    let url = format!(
+        "{IMAGE_API}/builds/{build}/{IMAGE_TARGET}/attempts/latest/artifacts/{artifact}/url"
+    );
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "45",
+            "-H",
+            &format!("X-goog-api-key: {IMAGE_KEY}"),
+            &url,
+        ])
+        .output()
+        .context("running curl for Android Build API")?;
+    if !out.status.success() {
+        bail!(
+            "Android Build API request failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let body: Value = serde_json::from_slice(&out.stdout)
+        .context("parsing Android Build API signedUrl response")?;
+    body["signedUrl"]
+        .as_str()
+        .filter(|s| s.starts_with("https://"))
+        .map(str::to_owned)
+        .context("Android Build API response missing HTTPS signedUrl")
+}
+
+fn download_https(url: &str, dest: &Path) -> Result<()> {
+    let status = Command::new("/usr/bin/curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "20",
+            "--retry",
+            "2",
+            "--output",
+        ])
+        .arg(dest)
+        .arg(url)
+        .status()
+        .context("running curl download")?;
+    if !status.success() {
+        let _ = std::fs::remove_file(dest);
+        bail!("curl download failed with {status}");
+    }
+    Ok(())
+}
+
+fn assemble_bundled_image(app: &Path, image: &BundledImage) -> Result<()> {
+    let dir = app.join("Contents/Resources/bundled-image");
+    std::fs::create_dir_all(&dir)?;
+    copy(&image.zip, &dir.join("image.zip"))?;
+    copy(&image.manifest, &dir.join("manifest.json"))?;
+    if let Some(prop) = &image.build_prop {
+        copy(prop, &dir.join("build.prop"))?;
+    }
     Ok(())
 }
 
@@ -737,6 +1212,7 @@ fn verify_swiftui_dmg(
     version: &str,
     scan: bool,
     rehearsal: bool,
+    allow_bundled_image: bool,
 ) -> Result<Evidence> {
     std::fs::create_dir_all(mountpoint)?;
     let mut evidence = Evidence::default();
@@ -766,8 +1242,27 @@ fn verify_swiftui_dmg(
         check_swiftui_bundle(&app, version, &mut evidence)?;
         check_swiftui_signature(&app, &mut evidence)?;
         check_cli_from_dmg(&app, version, &mut evidence)?;
+        if allow_bundled_image {
+            let bundled_dir = app.join("Contents/Resources/bundled-image");
+            let zip = bundled_dir.join("image.zip");
+            let manifest = bundled_dir.join("manifest.json");
+            require_file(&zip, "bundled Android 15 image archive")?;
+            require_file(&manifest, "bundled Android 15 image manifest")?;
+            verify_zip_contains_cuttlefish_images(&zip)?;
+            let (_, image_version, api) = read_image_metadata(&bundled_dir)?;
+            if api != IMAGE_API_LEVEL {
+                bail!("expected bundled image API {IMAGE_API_LEVEL}, found {api}");
+            }
+            evidence.line(
+                "Bundled image",
+                format!(
+                    "- PASS verified bundled Android {image_version} (API {api}) archive `{}`",
+                    zip.display()
+                ),
+            );
+        }
         if scan {
-            let found = scan_tree(mountpoint)?;
+            let found = scan_tree_with_options(mountpoint, allow_bundled_image)?;
             if !found.is_empty() {
                 for finding in &found {
                     eprintln!(
@@ -782,8 +1277,13 @@ fn verify_swiftui_dmg(
             evidence.line(
                 "Forbidden-content scan",
                 format!(
-                    "- PASS {files} files / {directories} directories: no forbidden system image or unapproved APK. The rules are the same `classify_name`/\
-                     `classify_content` set that `cargo xtask release --scan` uses."
+                    "- PASS {files} files / {directories} directories: {} The rules are the same `classify_name`/\
+                     `classify_content` set that `cargo xtask release --scan` uses.",
+                    if allow_bundled_image {
+                        "only the expected bundled Android 15 image archive and no unexpected system image or APK."
+                    } else {
+                        "no forbidden system image or unapproved APK."
+                    }
                 ),
             );
         } else {
@@ -793,7 +1293,7 @@ fn verify_swiftui_dmg(
             );
         }
         if rehearsal {
-            rehearse_install(&app, version, &mut evidence)?;
+            rehearse_install(&app, version, allow_bundled_image, &mut evidence)?;
             add_unverified(&mut evidence);
         }
         Ok(())
@@ -1049,12 +1549,17 @@ fn check_cli_from_dmg(app: &Path, version: &str, evidence: &mut Evidence) -> Res
 /// verifies the real user home and `/Applications` were untouched, then runs
 /// `miko uninstall --purge` in the isolated environment. Everything is
 /// best-effort cleaned up; the checks themselves are hard requirements.
-fn rehearse_install(mounted_app: &Path, version: &str, evidence: &mut Evidence) -> Result<()> {
+fn rehearse_install(
+    mounted_app: &Path,
+    version: &str,
+    allow_bundled_image: bool,
+    evidence: &mut Evidence,
+) -> Result<()> {
     // `/tmp` (not `temp_dir()`, which is `/var/folders/...` on macOS): the
     // daemon Unix socket path must stay below SUN_LEN, and the isolated home
     // lives under this directory.
     let root = PathBuf::from("/tmp").join(format!("miko-release-rehearsal-{}", std::process::id()));
-    let result = rehearse_install_inner(mounted_app, version, evidence, &root);
+    let result = rehearse_install_inner(mounted_app, version, allow_bundled_image, evidence, &root);
     kill_leftovers(&root).ok();
     let _ = std::fs::remove_dir_all(&root);
     result
@@ -1063,6 +1568,7 @@ fn rehearse_install(mounted_app: &Path, version: &str, evidence: &mut Evidence) 
 fn rehearse_install_inner(
     mounted_app: &Path,
     version: &str,
+    allow_bundled_image: bool,
     evidence: &mut Evidence,
     root: &Path,
 ) -> Result<()> {
@@ -1255,6 +1761,34 @@ fn rehearse_install_inner(
         "Isolated launch (rehearsal)",
         "- PASS the bundled CLI and daemon opened an empty Avo device registry",
     );
+
+    if allow_bundled_image {
+        let images = capture_env(
+            &path_str(&cli)?,
+            &["--json", "call", "image.list"],
+            &[("MIKO_HOME", &home)],
+            &["MIKO_DAEMON_BIN"],
+        )?;
+        let img_json: Value =
+            serde_json::from_str(&images.stdout).context("image.list is not JSON")?;
+        let has_api35 = img_json
+            .get("result")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.get("api").and_then(Value::as_u64) == Some(IMAGE_API_LEVEL))
+            });
+        if !images.success || !has_api35 {
+            bail!(
+                "bundled Android 15 image did not unpack cleanly during isolated launch: {}",
+                images.output
+            );
+        }
+        evidence.line(
+            "Bundled image (rehearsal)",
+            "- PASS offline `miko --json call image.list` auto-unpacked Android 15 (API 35) into the isolated home",
+        );
+    }
 
     launched.stop();
     drop(launched);
@@ -1632,6 +2166,10 @@ struct Finding {
 
 /// Walks `root` without following symlinks and classifies every file.
 fn scan_tree(root: &Path) -> Result<Vec<Finding>> {
+    scan_tree_with_options(root, false)
+}
+
+fn scan_tree_with_options(root: &Path, allow_bundled_image: bool) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1642,6 +2180,27 @@ fn scan_tree(root: &Path) -> Result<Vec<Finding>> {
             let path = entry.path();
             let kind = entry.file_type()?;
             let name = entry.file_name().to_string_lossy().to_lowercase();
+            let is_bundled_image_entry = allow_bundled_image
+                && ((kind.is_dir() && path.ends_with(BUNDLED_IMAGE_RESOURCE_DIR))
+                    || (kind.is_file()
+                        && (path.ends_with(format!("{BUNDLED_IMAGE_RESOURCE_DIR}/image.zip"))
+                            || path.ends_with(format!(
+                                "{BUNDLED_IMAGE_RESOURCE_DIR}/manifest.json"
+                            ))
+                            || path
+                                .ends_with(format!("{BUNDLED_IMAGE_RESOURCE_DIR}/build.prop")))));
+            if !allow_bundled_image && path.ends_with(BUNDLED_IMAGE_RESOURCE_DIR) {
+                findings.push(Finding {
+                    path: path.clone(),
+                    reason: "bundled Android system image is not allowed in the standard edition",
+                });
+            }
+            if is_bundled_image_entry {
+                if kind.is_dir() {
+                    stack.push(path);
+                }
+                continue;
+            }
             let is_bundled_runtime_file = path.ends_with("miko simulator.app/Contents/Helpers/adb")
                 || path
                     .ends_with("miko simulator.app/Contents/Resources/gfxstream/source.properties");
@@ -1874,9 +2433,27 @@ mod tests {
                 scan: true,
                 out: Some(PathBuf::from("dist")),
                 rehearsal: false,
+                edition: Edition::Standard,
+                image_source: None,
                 help: false,
             }
         );
+        let with_img = parse_args(&args(&[
+            "--with-image",
+            "--image-source",
+            "/tmp/img.zip",
+            "--scan",
+        ]))
+        .unwrap();
+        assert_eq!(with_img.edition, Edition::WithImage);
+        assert_eq!(with_img.image_source, Some(PathBuf::from("/tmp/img.zip")));
+        assert_eq!(
+            parse_args(&args(&["--all-editions"])).unwrap().edition,
+            Edition::All
+        );
+        assert!(parse_args(&args(&["--image-source", "/tmp/img.zip"])).is_err());
+        assert!(parse_args(&args(&["--with-image", "--all-editions"])).is_err());
+        assert!(parse_args(&args(&["--preflight", "--with-image"])).is_err());
         assert!(parse_args(&args(&["--preflight"])).unwrap().preflight);
         assert!(parse_args(&args(&["--preflight", "--dry-run"])).is_err());
         assert!(parse_args(&args(&["--out"])).is_err());

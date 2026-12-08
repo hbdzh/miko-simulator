@@ -34,6 +34,7 @@ jobs:
     outputs:
       version: ${{ steps.sums.outputs.version }}
       dmg_sha256: ${{ steps.sums.outputs.dmg_sha256 }}
+      bundled_dmg_sha256: ${{ steps.sums.outputs.bundled_dmg_sha256 }}
       mcpb_sha256: ${{ steps.sums.outputs.mcpb_sha256 }}
     steps:
       - name: Validate release tag
@@ -52,8 +53,8 @@ jobs:
       - name: Check formal release policy before preparing inputs
         run: cargo xtask release --preflight
       - uses: ./.github/actions/prepare-avo-runtime
-      - name: Build, package and scan
-        run: cargo xtask release --scan --out dist
+      - name: Build, package and scan both editions
+        run: cargo xtask release --all-editions --scan --out dist
 
       - name: Check the version matches the tag
         id: sums
@@ -64,7 +65,8 @@ jobs:
           [ "v${version}" = "$RELEASE_TAG" ] || { echo "::error::built ${version}, tag is $RELEASE_TAG"; exit 1; }
           {
             echo "version=${version}"
-            echo "dmg_sha256=$(awk '/\.dmg$/ {print $1}' dist/SHA256SUMS.txt)"
+            echo "dmg_sha256=$(awk '/miko-simulator-.*-arm64\.dmg$/ && !/android15-arm64\.dmg$/ {print $1}' dist/SHA256SUMS.txt)"
+            echo "bundled_dmg_sha256=$(awk '/android15-arm64\.dmg$/ {print $1}' dist/SHA256SUMS.txt)"
             echo "mcpb_sha256=$(awk '/\.mcpb$/ {print $1}' dist/SHA256SUMS.txt)"
           } >> "$GITHUB_OUTPUT"
 

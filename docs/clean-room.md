@@ -19,7 +19,7 @@
 
 - 反编译、反汇编、提取字符串或以其他方式检查 Genymotion 的二进制文件、安装包、镜像或网络流量。
 - 向 Apache-2.0 crate 复制或逐行翻译 GPL 代码（Magisk、rootAVD）。
-- 捆绑或再发行 Android 系统镜像。可以将固定哈希的官方 Magisk APK 作为独立 GPL 组件捆绑，附上许可证、署名以及获取对应源码的说明；不得将 GPL 代码复制进 Apache 许可的 crate。只有在核实并记录模拟器和 platform-tools 二进制文件的准确来源、适用的组件许可证、对应源码义务和声明后，才能捆绑它们；未经审核的运行时不得公开再发行。
+- 在未履行源码与许可证记录义务前，不得擅自捆绑或再发行未审核的系统镜像、运行时或闭源 SDK。标准轻量版仍严格禁止打包 Android 系统镜像（`cargo xtask release --scan` 检查）；内置镜像离线版仅允许打包经过校验的官方 AOSP Android 15 Cuttlefish arm64 构建 `13455678`（`BP1A.250505.005`，API 35），须在 `NOTICE` 与下表记录其构建出处及 AOSP / GKI 内核源码获取方式。可以将固定哈希的官方 Magisk APK 作为独立 GPL 组件捆绑，附上许可证、署名以及获取对应源码的说明；不得将 GPL 代码复制进 Apache 许可的 crate。只有在核实并记录模拟器和 platform-tools 二进制文件的准确来源、适用的组件许可证、对应源码义务和声明后，才能捆绑它们；未经审核的运行时不得公开再发行。
 - 在产品或网站的任何位置使用 Google、Android 或 Genymotion 标志。
 
 <a id="log"></a>
@@ -30,6 +30,7 @@ Record any non-obvious source you used, so provenance can be audited later.
 
 | Date | Stream | Source | What it informed |
 |---|---|---|---|
+| 2026-12-05 | 内置镜像离线版 | 官方 AOSP Android Build (`androidbuild-pa.googleapis.com/v4`) `aosp_cf_arm64_only_phone-userdebug` 构建 `13455678`（`BP1A.250505.005`、Android 15、API 35、`aosp_cf_arm64_only_phone-img-13455678.zip`、MD5 `73780ffc96bc2419ead14a21c3682974`），AOSP 与 Linux/GKI 内核源码见 `https://android.googlesource.com` / `https://source.android.com`。 | 由维护者授权随内置镜像离线版（`miko-simulator-<ver>-android15-arm64.dmg`）附带于 `Contents/Resources/bundled-image/`，首次启动离线释放到用户镜像目录；标准版继续由 `cargo xtask release --scan` 禁止携带任何系统镜像。 |
 | 2026-11-25 | Avo 独立打包 | [Avo v1.1.0](https://github.com/nizwar/avo/releases/tag/v1.1.0) `23fbb0d22dec815c84d704d91c76b6a4406d7bbc` 的源码和发行版图形库。[Android SDK Platform-Tools 37.0.0](https://developer.android.com/tools/releases/platform-tools) 的 macOS 归档。 | 从源码构建 VMM，保留上游图形库许可证以及 platform-tools NOTICE。自动打包输入和归档哈希见 `.github/actions/prepare-avo-runtime/action.yml`。 |
 | 2026-11-25 | Avo 设备 Root | Avo Apache-2.0 的 `MagiskRoot.swift`、`HostAgent.swift`，以及 BSD-3-Clause 的 `avo-vmm --init-boot` 接口。 | 在设备内调用经校验的 Magisk 官方 APK 的修补脚本，并从设备专属 `init_boot` 启动。 |
 | 2026-11-24 | Avo M1 | Avo 的 Apache-2.0 宿主实现 `FrameBridge.swift`、`SharedMemory.swift`、`ADBAuthGate.swift`，以及 `avo-vmm` 的公开控制与共享帧协议 | 移植共享帧读取、IOSurface 布局和 ADB 握手，使用本机安装的 Avo 运行时。 |

@@ -106,7 +106,7 @@ struct RootDevToolsView: View {
                 VStack(alignment: .leading, spacing: 20) { sections }
                     .frame(maxWidth: 430, alignment: .leading).padding(24)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            }.background(WbColor.raised)
+            }.wbWindowSurface()
         }
     }
 
@@ -392,7 +392,7 @@ struct RootDevToolsView: View {
                             TextField(propLabel(field), text: Binding(
                                 get: { draft.fields[field] ?? "" },
                                 set: { draft.fields[field] = $0 }), prompt: Text(propPlaceholder(field)))
-                                .textFieldStyle(.roundedBorder)
+                                .textFieldStyle(WbTextFieldStyle())
                                 .accessibilityLabel(propLabel(field))
                                 .disabled(propsSaving)
                         }

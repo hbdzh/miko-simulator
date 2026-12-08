@@ -57,9 +57,13 @@ struct SystemStatusView: View {
                   Picker(t("引擎", "Engine"), selection: $selected) {
                       if running.isEmpty { Text(t("没有运行中的引擎", "No running engines")).tag("") }
                       ForEach(running) { device in Text(model.engineDisplayName(device)).tag(device.id) }
-                  }.frame(maxWidth: 230).fixedSize(horizontal: true, vertical: false)
+                  }
+                  .labelsHidden()
+                  .wbDropdownStyle()
+                  .frame(maxWidth: 230)
+                  .fixedSize(horizontal: true, vertical: false)
               }
-          }.frame(height: 0)
+          }
           VStack(alignment: .leading, spacing: 14) {
             if let budget = hostBudget {
                 HStack(spacing: 12) {
@@ -93,8 +97,8 @@ struct SystemStatusView: View {
                     List(selection: $selectedPID) {
                         HStack {
                             Text(t("应用 / 进程", "App / Process")).frame(maxWidth: .infinity, alignment: .leading)
-                            Button("CPU" + (sortCPU ? (descending ? " ↓" : " ↑") : "")) { sort(byCPU: true) }.buttonStyle(.plain).frame(width: 70, alignment: .trailing)
-                            Button(t("内存", "Memory") + (sortCPU ? "" : (descending ? " ↓" : " ↑"))) { sort(byCPU: false) }.buttonStyle(.plain).frame(width: 90, alignment: .trailing)
+                            sortHeader("CPU" + (sortCPU ? (descending ? " ↓" : " ↑") : ""), width: 70) { sort(byCPU: true) }
+                            sortHeader(t("内存", "Memory") + (sortCPU ? "" : (descending ? " ↓" : " ↑")), width: 90) { sort(byCPU: false) }
                         }.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         ForEach(sortedProcesses(activity.processes)) { process in
                             HStack {
@@ -109,6 +113,7 @@ struct SystemStatusView: View {
                             }
                         }
                     }
+                    .scrollContentBackground(.hidden)
                 }
             } else if busy { ProgressView() }
             else if running.isEmpty {
@@ -126,12 +131,18 @@ struct SystemStatusView: View {
           }
           .padding(20)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-          Divider()
-          HStack { Spacer(); Button(t("关闭", "Close")) { if let onClose { onClose() } else { dismiss() } }.keyboardShortcut(.cancelAction) }
+          WbDivider()
+          HStack {
+              Spacer()
+              Button(t("关闭", "Close")) { if let onClose { onClose() } else { dismiss() } }
+                  .buttonStyle(WbPillButtonStyle())
+                  .keyboardShortcut(.cancelAction)
+          }
               .padding(.horizontal, 20).padding(.vertical, 12)
         }
         .frame(minWidth: 600, minHeight: 440)
-        .background(WbColor.surface)
+        .wbWindowSurface(ignoreSafeArea: false)
+        .ignoresSafeArea(.container, edges: .top)
         .tint(WbColor.accent)
         .onAppear { selected = running.first { $0.id == model.systemStatusDevice }?.id ?? running.first?.id ?? ""; refresh(); refreshHostBudget() }
         .onChange(of: model.systemStatusDevice) { id in
@@ -156,6 +167,15 @@ struct SystemStatusView: View {
             hostBudgetLoading = false
             if case .success(let value) = result { hostBudget = try? model.decode(value, as: DeviceBudget.self) }
         }
+    }
+
+    private func sortHeader(_ title: String, width: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .frame(width: width, height: 22, alignment: .trailing)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func refresh() {
@@ -193,7 +213,7 @@ final class SystemStatusWindowController: NSWindowController, NSWindowDelegate {
     init(model: CenterModel) {
         self.model = model
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 520),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.title = model.text("系统状态", "System Status")
         window.titleVisibility = .hidden

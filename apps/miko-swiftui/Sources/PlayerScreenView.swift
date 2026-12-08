@@ -867,7 +867,7 @@ final class ScreenView: NSView, NSTextInputClient {
             scheduleRepeat(code, interval: binding.repeatIntervalMs, token: token)
         } else if binding.action == .swipe || binding.action == .gesture {
             let token = UUID(); mappingTokens[code] = token
-            scheduleSwipe(code, binding: binding, started: ProcessInfo.processInfo.systemUptime, token: token)
+            scheduleSwipe(code, path: binding.runtimePath, started: ProcessInfo.processInfo.systemUptime, token: token)
         }
         if gamepad && (binding.action == .fpsView || binding.action == .skillAim) { scheduleGamepadAim() }
     }
@@ -885,11 +885,11 @@ final class ScreenView: NSView, NSTextInputClient {
         mappingTimers[keyCode] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(20, interval / 2)), execute: work)
     }
-    private func scheduleSwipe(_ keyCode: UInt16, binding: MappingBinding, started: TimeInterval, token: UUID) {
+    private func scheduleSwipe(_ keyCode: UInt16, path: MappingPath, started: TimeInterval, token: UUID) {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.mappingTokens[keyCode] == token, let current = self.mappedKeys[keyCode] else { return }
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
-            let point = MappingPathStep(binding: binding, elapsedMs: elapsed * 1000, previousX: current.x, previousY: current.y)
+            let point = MappingPathStep(path: path, elapsedMs: elapsed * 1000, previousX: current.x, previousY: current.y)
             let x = point.x, y = point.y
             self.mappedKeys[keyCode] = (current.id, x, y)
             if point.sendMove {
@@ -898,7 +898,7 @@ final class ScreenView: NSView, NSTextInputClient {
             if point.finished {
                 self.stopMappedControl(keyCode)
             } else {
-                self.scheduleSwipe(keyCode, binding: binding, started: started, token: token)
+                self.scheduleSwipe(keyCode, path: path, started: started, token: token)
             }
         }
         mappingTimers[keyCode] = work

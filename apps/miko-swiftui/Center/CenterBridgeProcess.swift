@@ -21,6 +21,10 @@ final class CenterBridgeProcess {
     }
 
     var isRunning: Bool { process?.isRunning == true }
+    var incompatibleDaemon: Bool {
+        guard let process, !process.isRunning else { return false }
+        return process.terminationReason == .exit && process.terminationStatus == 76
+    }
     var canWrite: Bool { writer != nil }
 
     func start(session: Int) throws {

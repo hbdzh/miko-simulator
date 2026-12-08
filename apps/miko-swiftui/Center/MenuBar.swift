@@ -151,7 +151,7 @@ private struct CenterStatusPanel: View {
 
 /// Builds and validates the native menus. Owned by the app delegate; retained
 /// for the life of the process.
-final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation {
+final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation, NSPopoverDelegate {
     private weak var model: CenterModel?
     private weak var presenter: CenterWindowPresenting?
     private var cancellables = Set<AnyCancellable>()
@@ -161,6 +161,9 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     private weak var appearanceMenu: NSMenu?
     private var statusItem: NSStatusItem?
     private let statusPopover = NSPopover()
+    private var statusGlobalMouseMonitor: Any?
+    private var statusLocalMouseMonitor: Any?
+    private var statusDeactivateObserver: NSObjectProtocol?
     private var loadingStatusApps = Set<String>()
 
     private enum DeviceCommand: Int {
@@ -191,6 +194,10 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
             .store(in: &cancellables)
     }
 
+    deinit {
+        removeStatusPopoverMonitors()
+    }
+
     private func t(_ chinese: String, _ english: String) -> String {
         model?.text(chinese, english) ?? english
     }
@@ -207,6 +214,7 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         item.button?.action = #selector(statusItemClicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusPopover.behavior = .transient
+        statusPopover.delegate = self
         if let model {
             let controller = NSHostingController(rootView: CenterStatusPanel(model: model, appWindows: model.avoAppWindows, syncHub: model.syncHub,
                 openCenter: { [weak self] in self?.statusPopover.performClose(nil); self?.model?.appLibrarySection = .home; self?.model?.appCenterRequest += 1; self?.showCenter() },
@@ -229,16 +237,63 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
-        if statusPopover.isShown { statusPopover.performClose(nil); return }
+        if statusPopover.isShown { closeStatusPopover(); return }
         model?.refresh()
         for device in model?.devices.filter({ $0.running && $0.paused != true }) ?? [] { loadStatusApps(device: device.id) }
+        installStatusPopoverMonitors()
         statusPopover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
     }
 
     func removeStatusItem() {
-        statusPopover.performClose(nil)
+        closeStatusPopover()
+        removeStatusPopoverMonitors()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
         statusItem = nil
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        removeStatusPopoverMonitors()
+    }
+
+    private func closeStatusPopover() {
+        removeStatusPopoverMonitors()
+        guard statusPopover.isShown else { return }
+        statusPopover.performClose(nil)
+        if statusPopover.isShown { statusPopover.close() }
+    }
+
+    private func installStatusPopoverMonitors() {
+        removeStatusPopoverMonitors()
+        statusGlobalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            self?.closeStatusPopover()
+        }
+        statusLocalMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            guard let self, self.statusPopover.isShown else { return event }
+            let popoverWindow = self.statusPopover.contentViewController?.view.window
+            let buttonWindow = self.statusItem?.button?.window
+            if event.window !== popoverWindow && event.window !== buttonWindow {
+                self.closeStatusPopover()
+            }
+            return event
+        }
+        statusDeactivateObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            self?.closeStatusPopover()
+        }
+    }
+
+    private func removeStatusPopoverMonitors() {
+        if let statusGlobalMouseMonitor {
+            NSEvent.removeMonitor(statusGlobalMouseMonitor)
+            self.statusGlobalMouseMonitor = nil
+        }
+        if let statusLocalMouseMonitor {
+            NSEvent.removeMonitor(statusLocalMouseMonitor)
+            self.statusLocalMouseMonitor = nil
+        }
+        if let statusDeactivateObserver {
+            NotificationCenter.default.removeObserver(statusDeactivateObserver)
+            self.statusDeactivateObserver = nil
+        }
     }
 
     private func loadStatusApps(device id: String) {

@@ -29,7 +29,8 @@ center_sources=()
 while IFS= read -r file; do
   [[ "$file" == Center/main.swift ]] || center_sources+=("$root/apps/miko-swiftui/$file")
 done < "$root/apps/miko-swiftui/production-sources.txt"
-swiftc -D MIKO_TEST_PLAYER -target "$miko_swift_target" -module-cache-path "$out/module-cache" \
+miko_prepare_input
+swiftc "${miko_input_flags[@]}" -D MIKO_TEST_PLAYER -target "$miko_swift_target" -module-cache-path "$out/module-cache" \
   "${center_sources[@]}" \
   "$root"/apps/miko-swiftui/Tests/Snapshot/main.swift \
   -o "$out/miko-snapshot"

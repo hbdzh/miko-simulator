@@ -61,7 +61,7 @@ struct AppLibraryView: View {
     var body: some View {
         let apps = entries
         VStack(spacing: 0) {
-            WorkspaceTitlebar { libraryHeader(count: apps.count) }.frame(height: 0)
+            WorkspaceTitlebar { libraryHeader(count: apps.count) }
             VStack(alignment: .leading, spacing: 0) {
                 libraryTabs.padding(.bottom, 20)
                 if let progress = model.appInstallation {
@@ -96,7 +96,7 @@ struct AppLibraryView: View {
         .sheet(item: $selectedApp) { entry in
             AppLibraryDetail(model: model, entry: entry) { selectedApp = nil }
                 .frame(minWidth: 600, minHeight: 480)
-                .background(WbColor.surface)
+                .wbWindowSurface()
                 .tint(WbColor.accent)
         }
         .onChange(of: section) { _ in selectedApp = nil }

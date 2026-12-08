@@ -11,6 +11,7 @@ struct DeviceToolNavigationItem: Equatable {
 /// Native table selection, type-to-select and keyboard navigation, with the
 /// compact integrated layout and the shared selected-row appearance.
 struct CompactDeviceToolsSidebar: NSViewRepresentable {
+    @ObservedObject private var blur = MikoWindowBlur.shared
     var items: [DeviceToolNavigationItem]
     @Binding var selection: Int
     let label: String
@@ -58,6 +59,8 @@ struct CompactDeviceToolsSidebar: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let table = scroll.documentView as? CompactDeviceToolsTableView else { return }
         context.coordinator.update(self, table: table)
+        let _ = blur.isEnabled
+        table.enumerateAvailableRowViews { rowView, _ in rowView.needsDisplay = true }
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
@@ -123,7 +126,11 @@ final class CompactDeviceToolsTableView: NSTableView {}
 private final class CompactDeviceToolRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         guard isSelected else { return }
-        NSColor(WbColor.raised).setFill()
+        if MikoWindowBlur.shared.isEnabled {
+            NSColor.labelColor.withAlphaComponent(0.09).setFill()
+        } else {
+            NSColor(WbColor.raised).setFill()
+        }
         NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 6, yRadius: 6).fill()
     }
 }

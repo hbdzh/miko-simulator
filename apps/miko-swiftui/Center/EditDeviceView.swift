@@ -102,7 +102,7 @@ struct EditDeviceView: View {
                     }
                     FullRootView(model: model, target: RootPresentation(id: details.device.id, name: details.device.name),
                                  onClose: { showingRootStatus = false })
-                }.background(WbColor.surface).ignoresSafeArea(.container, edges: .top)
+                }.wbWindowSurface(ignoreSafeArea: false).ignoresSafeArea(.container, edges: .top)
             } else if showingFolderSync {
                 VStack(spacing: 0) {
                     WbWindowHeader(title: model.text("共享文件夹", "Shared folder"), detail: model.engineDisplayName(details.device)) {
@@ -110,7 +110,7 @@ struct EditDeviceView: View {
                             .keyboardShortcut(.cancelAction)
                     }
                     FolderSyncView(model: model, device: details.device)
-                }.background(WbColor.surface).ignoresSafeArea(.container, edges: .top)
+                }.wbWindowSurface(ignoreSafeArea: false).ignoresSafeArea(.container, edges: .top)
             }
         }
         .onAppear {
@@ -150,7 +150,7 @@ struct EditDeviceView: View {
                 LabeledContent(model.text("引擎名称", "Engine name")) {
                     TextField("", text: $name)
                         .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(WbTextFieldStyle())
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: 280)
                         .disabled(!details.device.stopped || saving)
@@ -319,7 +319,7 @@ struct EditDeviceView: View {
 
     private func numberField(_ value: Binding<String>, label: String) -> some View {
         TextField("", text: value)
-            .textFieldStyle(.roundedBorder)
+            .textFieldStyle(WbTextFieldStyle())
             .multilineTextAlignment(.trailing)
             .frame(width: 110)
             .accessibilityLabel(label)

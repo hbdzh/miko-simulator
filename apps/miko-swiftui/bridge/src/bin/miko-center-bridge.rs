@@ -109,11 +109,13 @@ fn apply_gui_prefs_update(
         }
         prefs.insert("tile_url".into(), json!(tile));
     }
-    if let Some(value) = params.get("record_audio") {
-        let enabled = value.as_bool().ok_or_else(|| {
-            DiagnosticError::new("prefs.invalid_setting", "The interface setting is invalid")
-        })?;
-        prefs.insert("record_audio".into(), json!(enabled));
+    for field in ["record_audio", "frosted_windows"] {
+        if let Some(value) = params.get(field) {
+            let enabled = value.as_bool().ok_or_else(|| {
+                DiagnosticError::new("prefs.invalid_setting", "The interface setting is invalid")
+            })?;
+            prefs.insert(field.into(), json!(enabled));
+        }
     }
     Ok(())
 }
@@ -214,7 +216,7 @@ fn fixture_result(request: &Request, case: &str) -> Value {
     };
     match request.method.as_str() {
         "center.prefs.get" => {
-            json!({"id":id,"type":"result","result":{"language":1,"appearance":0,"tile_url":"","record_audio":true}})
+            json!({"id":id,"type":"result","result":{"language":1,"appearance":0,"tile_url":"","record_audio":true,"frosted_windows":false}})
         }
         "center.paths" => json!({"id":id,"type":"result","result":{
             "data":"/tmp/miko-fixture/data","cache":"/tmp/miko-fixture/cache","logs":"/tmp/miko-fixture/logs"
@@ -345,18 +347,35 @@ async fn main() -> Result<()> {
         )?;
         return follow_logcat(&paths, device, filters).await;
     }
-    let client = Arc::new(
-        miko_client::Client::connect_or_spawn(
-            &paths,
-            "swiftui-center",
-            &miko_client::SpawnOptions::default(),
-        )
-        .await?,
-    );
-    if let Ok(mut events) = client.subscribe(&["device."]).await {
+    let client = match miko_client::Client::connect_or_spawn(
+        &paths,
+        "swiftui-center",
+        &miko_client::SpawnOptions::default(),
+    )
+    .await
+    {
+        Ok(client) => Arc::new(client),
+        Err(error) if error.code == miko_core::ErrorCode::DaemonStale => {
+            eprintln!("{error}");
+            std::process::exit(76); // EX_PROTOCOL, handled by the device center.
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Ok(mut events) = client
+        .subscribe(&["device.", "job.started", "job.finished"])
+        .await
+    {
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
+                    Ok(event) if matches!(event.topic.as_str(), "job.started" | "job.finished") => {
+                        if matches!(
+                            event.data["kind"].as_str(),
+                            Some("batch.submit" | "batch.retry")
+                        ) {
+                            send(json!({"type":"batch_changed"}));
+                        }
+                    }
                     Ok(event) => send(json!({"type":"device_event", "event":event})),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => send(
                         json!({"type":"device_event","event":{"topic":"events.lagged","data":{}}}),

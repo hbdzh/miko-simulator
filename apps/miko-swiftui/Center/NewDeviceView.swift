@@ -66,13 +66,13 @@ struct CustomResolutionView: View {
             }
         }
         .padding(24).frame(width: 420)
-        .background(WbColor.raised)
+        .wbWindowSurface()
     }
 
     private func resolutionField(_ label: String, value: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             Text(label).font(.system(size: 12, weight: .medium))
-            TextField(label, text: value).labelsHidden().textFieldStyle(.roundedBorder)
+            TextField(label, text: value).labelsHidden().textFieldStyle(WbTextFieldStyle())
                 .accessibilityLabel(label)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -279,7 +279,7 @@ struct NewDeviceView: View {
         }
         .frame(width: inline ? nil : 650, height: inline ? nil : 580)
         .frame(maxWidth: inline ? 1100 : nil, maxHeight: inline ? .infinity : nil)
-        .background { if !inline { WbColor.surface } }
+        .background { if !inline { WbWindowSurface() } }
         .alert(model.text("切换硬件配置？", "Switch hardware profile?"),
                isPresented: Binding(get: { pendingProfile != nil }, set: { if !$0 { pendingProfile = nil } }),
                presenting: pendingProfile) { id in
@@ -445,7 +445,7 @@ struct NewDeviceView: View {
                 GridRow {
                     Text(model.text("引擎名称", "Engine name"))
                     TextField(model.text("例如：默认引擎", "e.g. Default Engine"), text: $name)
-                        .textFieldStyle(.roundedBorder).disabled(saving)
+                        .textFieldStyle(WbTextFieldStyle()).disabled(saving)
                         .accessibilityLabel(model.text("引擎名称", "Engine name"))
                 }
                 GridRow(alignment: .firstTextBaseline) {
@@ -494,18 +494,18 @@ struct NewDeviceView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     WbRowDivider(inset: 0)
                     WbFormRow(label: model.text("内存 (MB)", "Memory (MB)")) {
-                        TextField("", text: $ram).textFieldStyle(.roundedBorder).frame(width: 200).disabled(saving)
+                        TextField("", text: $ram).textFieldStyle(WbTextFieldStyle()).frame(width: 200).disabled(saving)
                             .accessibilityLabel(model.text("内存 (MB)", "Memory (MB)"))
                     }
                     WbRowDivider(inset: 0)
                     WbFormRow(label: model.text("CPU 核心数", "CPU cores")) {
-                        TextField("", text: $cpus).textFieldStyle(.roundedBorder).frame(width: 200).disabled(saving)
+                        TextField("", text: $cpus).textFieldStyle(WbTextFieldStyle()).frame(width: 200).disabled(saving)
                             .accessibilityLabel(model.text("CPU 核心数", "CPU cores"))
                     }
                     WbRowDivider(inset: 0)
                     WbFormRow(label: model.text("数据盘 (GiB)", "Data disk (GiB)"),
                               detail: model.text("创建后不能直接调整容量。", "Cannot be resized directly after creation.")) {
-                        TextField("", text: $storage).textFieldStyle(.roundedBorder).frame(width: 200).disabled(saving)
+                        TextField("", text: $storage).textFieldStyle(WbTextFieldStyle()).frame(width: 200).disabled(saving)
                             .accessibilityLabel(model.text("数据盘 (GiB)", "Data disk (GiB)"))
                     }
                     Text(model.text("其他", "Other"))

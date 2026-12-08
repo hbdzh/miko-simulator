@@ -25,11 +25,14 @@ struct CuttlefishOffer: Decodable, Identifiable {
     let version: String
     let api: Int
     let size_bytes: Int64
+    let recommended: Bool?
+    let bundled: Bool?
     var id: String { build }
 }
 
 final class ImageDownloadState: ObservableObject {
-    @Published var offer: CuttlefishOffer?
+    @Published var offers: [CuttlefishOffer] = []
+    @Published var showingPicker = false
     @Published private(set) var checkingOffer = false
     @Published private(set) var downloading = false
     @Published private(set) var downloadJob: String?
@@ -39,15 +42,23 @@ final class ImageDownloadState: ObservableObject {
     @Published private(set) var cancelling = false
     @Published private(set) var cancelError: String?
 
-    func checkOffer(model: CenterModel) {
+    func checkOffers(model: CenterModel) {
         guard !checkingOffer, !downloading else { return }
         checkingOffer = true
         error = ""
-        model.call("image.offer") { [self, weak model] result in
+        model.call("image.offers") { [self, weak model] result in
             checkingOffer = false
             guard let model else { return }
-            do { offer = try model.decode(result.get(), as: CuttlefishOffer.self) }
-            catch { self.error = model.text("无法获取官方镜像：", "Unable to find the official image: ") + model.readable(error) }
+            do {
+                offers = try model.decode(result.get(), as: [CuttlefishOffer].self)
+                if offers.isEmpty {
+                    error = model.text("未找到可下载的官方镜像。", "No official images are available right now.")
+                } else {
+                    showingPicker = true
+                }
+            } catch {
+                self.error = model.text("无法获取官方镜像：", "Unable to find official images: ") + model.readable(error)
+            }
         }
     }
 
@@ -208,7 +219,7 @@ struct ImageManagementView: View {
                 } else {
                     Button(model.text("导入镜像…", "Import image…")) { model.chooseAvoImage { added in if added { load() } } }
                         .disabled(loading || removing || download.downloading || download.checkingOffer)
-                    Button(model.text("下载最新镜像…", "Download latest…"), action: { download.checkOffer(model: model) })
+                    Button(model.text("下载镜像…", "Download image…"), action: { download.checkOffers(model: model) })
                         .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
                         .disabled(loading || removing || download.downloading || download.checkingOffer)
                 }
@@ -274,12 +285,15 @@ struct ImageManagementView: View {
             NewDeviceView(model: model, initialImageInstall: true, standaloneImageInstall: true)
                 .environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
         }
-        .alert(model.text("下载官方系统镜像？", "Download the official system image?"),
-               isPresented: Binding(get: { download.offer != nil }, set: { if !$0 { download.offer = nil } }), presenting: download.offer) { candidate in
-            Button(model.text("取消", "Cancel"), role: .cancel) { download.offer = nil }
-            Button(model.text("下载", "Download")) { download.offer = nil; download.download(candidate, model: model) }
-        } message: { candidate in
-            Text(model.text("从 Google 下载 Android ", "Download Android ") + "\(candidate.version) · API \(candidate.api) · \(candidate.build)\n" + ByteCountFormatter.string(fromByteCount: candidate.size_bytes, countStyle: .file) + model.text("\n解压还需要额外磁盘空间。", "\nAdditional disk space is needed to unpack it."))
+        .sheet(isPresented: $download.showingPicker) {
+            ImageOfferPickerSheet(model: model,
+                                  offers: download.offers,
+                                  installedNames: Set(images.map { URL(fileURLWithPath: $0.root).lastPathComponent }),
+                                  onSelect: { candidate in
+                                      download.showingPicker = false
+                                      download.download(candidate, model: model)
+                                  },
+                                  onCancel: { download.showingPicker = false })
         }
         .alert(model.text("删除系统镜像？", "Remove system image?"),
                isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }),
@@ -291,5 +305,101 @@ struct ImageManagementView: View {
                  + "\n\(Device.apiLabel(image.api)) · \(Device.imageTagLabel(image.tag)) · \(image.abi)\n\(image.root)\n\n"
                  + model.text("miko 只检查自身引擎的使用情况。", "miko only checks usage by its own engines."))
         }
+    }
+}
+
+private struct ImageOfferPickerSheet: View {
+    @ObservedObject var model: CenterModel
+    let offers: [CuttlefishOffer]
+    let installedNames: Set<String>
+    let onSelect: (CuttlefishOffer) -> Void
+    let onCancel: () -> Void
+
+    private func isInstalled(_ offer: CuttlefishOffer) -> Bool {
+        installedNames.contains("android-\(offer.version)-\(offer.build)")
+            || installedNames.contains { $0.hasSuffix("-\(offer.build)") }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(model.text("下载官方系统镜像", "Download official system images")).font(.windowHeading)
+                Text(model.text("选择一个 Android 版本下载并安装；不同版本之间彼此隔离。", "Choose an Android version to download and install. Installed versions stay isolated."))
+                    .font(.system(size: 12)).foregroundStyle(WbColor.textSecondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24).padding(.vertical, 18)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(offers) { candidate in
+                        let installed = isInstalled(candidate)
+                        let recommended = candidate.recommended == true
+                        let bundled = candidate.bundled == true
+                        HStack(alignment: .center, spacing: 14) {
+                            Image(systemName: "square.3.layers.3d")
+                                .font(.system(size: 16, weight: .medium)).foregroundStyle(WbColor.accentText)
+                                .frame(width: 36, height: 36)
+                                .background(WbColor.accentContainer.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text("Android \(candidate.version) · API \(candidate.api)")
+                                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(WbColor.textPrimary)
+                                    if recommended {
+                                        Text(model.text("推荐", "Recommended"))
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(WbColor.accentText)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(WbColor.accentContainer.opacity(0.9), in: Capsule())
+                                    }
+                                    if bundled {
+                                        Text(model.text("已内置", "Bundled"))
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(WbColor.textSecondary)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(Color.primary.opacity(0.06), in: Capsule())
+                                    }
+                                }
+                                Text("Cuttlefish arm64 · \(candidate.build) · \(ByteCountFormatter.string(fromByteCount: candidate.size_bytes, countStyle: .file))")
+                                    .font(.system(size: 11)).foregroundStyle(WbColor.textSecondary)
+                                if recommended {
+                                    Text(model.text("兼容性最好，建议日常与游戏优先选用；解压另需约 1.5 GB 空间。", "Recommended for broad app and game compatibility; requires extra disk space to unpack."))
+                                        .font(.system(size: 11)).foregroundStyle(WbColor.textSecondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if installed {
+                                Button(model.text("已安装", "Installed")) {}
+                                    .buttonStyle(WbPillButtonStyle()).controlSize(.small).disabled(true)
+                            } else if recommended {
+                                Button(bundled ? model.text("安装内置", "Install bundled") : model.text("下载", "Download")) {
+                                    onSelect(candidate)
+                                }
+                                .buttonStyle(.borderedProminent).controlSize(.small).tint(WbColor.accent)
+                            } else {
+                                Button(bundled ? model.text("安装内置", "Install bundled") : model.text("下载", "Download")) {
+                                    onSelect(candidate)
+                                }
+                                .buttonStyle(WbPillButtonStyle()).controlSize(.small)
+                            }
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .wbDivider()
+                    }
+                }.padding(20)
+            }
+            Divider()
+            HStack {
+                Text(model.text("从 Google 官方构建服务拉取镜像；无代理网络可使用「导入镜像…」。", "Downloads from Google's build service, or use Import image… for local packages."))
+                    .font(.system(size: 11)).foregroundStyle(WbColor.textSecondary)
+                Spacer()
+                Button(model.text("关闭", "Close"), action: onCancel)
+                    .buttonStyle(WbPillButtonStyle()).keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 24).padding(.vertical, 14)
+        }
+        .frame(width: 540, height: 390)
+        .wbWindowSurface()
     }
 }

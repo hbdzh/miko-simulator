@@ -467,22 +467,33 @@ impl MikoMcp {
         if !spec.destructive || self.opts.allow_destructive {
             return Ok(());
         }
-        let selector = params.get("device").and_then(Value::as_str);
-        if let Some(sel) = selector
-            && self
-                .client
-                .call("device.details", json!({"device":sel}))
-                .await?["agent_owned"]
-                == true
-        {
-            return Ok(());
+        let denied = |target: &str| {
+            MikoError::usage(format!(
+                "{} is destructive and {} isn't agent-owned; ask the user to run it, or start `miko mcp --allow-destructive`",
+                spec.id, target
+            ))
+            .with_data(json!({ "policy": "D5", "command": spec.id }))
+        };
+        let targets: Vec<&Value> = if spec.id == "batch.submit" {
+            params["devices"].as_array().into_iter().flatten().collect()
+        } else {
+            vec![&params["device"]]
+        };
+        if targets.is_empty() {
+            return Err(denied("the target"));
         }
-        Err(MikoError::usage(format!(
-            "{} is destructive and {} isn't agent-owned; ask the user to run it, to start `miko mcp --allow-destructive`",
-            spec.id,
-            selector.unwrap_or("the target")
-        ))
-        .with_data(json!({ "policy": "D5", "command": spec.id })))
+        for target in targets {
+            let device = target.as_str().ok_or_else(|| denied("the target"))?;
+            if self
+                .client
+                .call("device.details", json!({"device":device}))
+                .await?["agent_owned"]
+                != true
+            {
+                return Err(denied(device));
+            }
+        }
+        Ok(())
     }
 
     async fn command_run(&self, args: CommandRunArgs) -> MikoResult<Value> {
@@ -501,8 +512,10 @@ impl MikoMcp {
         })?;
         let mut params = args.params.unwrap_or_else(|| json!({}));
         // Devices an agent creates are its own (D5), unless it says otherwise.
-        if spec.id == "device.create"
-            && let Some(o) = params.as_object_mut()
+        if matches!(
+            spec.id.as_str(),
+            "device.create" | "device.create_from_profile"
+        ) && let Some(o) = params.as_object_mut()
         {
             o.entry("agent_owned").or_insert(json!(true));
         }

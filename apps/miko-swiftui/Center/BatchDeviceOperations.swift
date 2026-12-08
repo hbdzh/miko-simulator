@@ -62,6 +62,34 @@ final class BatchDeviceOperations: ObservableObject {
     private var generation = UUID()
     private let maxConcurrent = 2
 
+    private(set) var remoteID: String?
+    private(set) var remoteOperation: String?
+    var cancelRemote: ((String) -> Void)?
+    var retryRemote: ((String, String) -> Void)?
+
+    func applyRemote(_ value: Any) {
+        let snapshot = value as? [String: Any]
+        remoteID = snapshot?["id"] as? String
+        remoteOperation = snapshot?["operation"] as? String
+        running = snapshot?["running"] as? Bool ?? false
+        cancelling = running && snapshot?["cancelling"] as? Bool == true
+        let rows = snapshot?["rows"] as? [[String: Any]] ?? []
+        results = rows.compactMap { row in
+            guard let device = row["device"] as? String else { return nil }
+            let message = row["message"] as? String ?? ""
+            let status: BatchDeviceStatus
+            switch row["state"] as? String {
+            case "running": status = .running(message: message, fraction: row["fraction"] as? Double)
+            case "failed": status = .failed(message)
+            case "succeeded": status = .succeeded
+            case "cancelled": status = .cancelled
+            default: status = .queued
+            }
+            return BatchDeviceResult(id: device, name: device, status: status)
+        }
+    }
+
+    // The embedded center fixture runs without a daemon.
     func begin(_ operation: BatchDeviceOperation, devices: [(String, String)], execute: @escaping Execute, cancelJob: @escaping (String) -> Void) {
         guard !running, !devices.isEmpty else { return }
         var seen = Set<String>()
@@ -75,6 +103,7 @@ final class BatchDeviceOperations: ObservableObject {
 
     func cancel() {
         guard running, !cancelling else { return }
+        if let remoteID { cancelRemote?(remoteID); return }
         cancelling = true
         scheduled?.cancel(); scheduled = nil
         for id in pending { update(id, .cancelled) }
@@ -84,6 +113,7 @@ final class BatchDeviceOperations: ObservableObject {
     }
 
     func retry(_ id: String) {
+        if let remoteID { retryRemote?(remoteID, id); return }
         guard !running, operation != nil, execute != nil, cancelJob != nil,
               let result = results.first(where: { $0.id == id }) else { return }
         switch result.status {

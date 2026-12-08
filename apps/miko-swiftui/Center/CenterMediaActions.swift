@@ -15,6 +15,16 @@ extension CenterModel {
             }
         }
     }
+    func setFrostedWindows(_ enabled: Bool) {
+        let previous = frostedWindows
+        frostedWindows = enabled
+        call("center.prefs.set", ["frosted_windows": enabled]) { [weak self] result in
+            if case .failure(let error) = result {
+                self?.frostedWindows = previous
+                self?.showError(self?.readable(error) ?? error.localizedDescription)
+            }
+        }
+    }
     func setRecordAudio(_ enabled: Bool) {
         call("center.prefs.set", ["record_audio": enabled]) { [weak self] result in
             switch result {

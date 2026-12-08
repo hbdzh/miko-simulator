@@ -6,6 +6,10 @@ license = "Apache-2.0"
 publish = false
 autobins = false
 
+[lib]
+name = "miko_input"
+crate-type = ["staticlib"]
+
 [[bin]]
 name = "miko-center-bridge"
 path = "src/bin/miko-center-bridge.rs"

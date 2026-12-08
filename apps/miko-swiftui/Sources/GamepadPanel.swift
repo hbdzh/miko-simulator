@@ -106,7 +106,7 @@ struct GamepadPanel: View {
         }
         .padding(16)
         .frame(width: 300, alignment: .leading)
-        .background(WbColor.surface)
+        .wbWindowSurface()
         .tint(WbColor.accent)
         .onAppear {
             transport.gamepadPanelOpen = true

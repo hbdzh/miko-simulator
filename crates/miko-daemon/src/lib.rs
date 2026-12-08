@@ -2,6 +2,7 @@
 
 mod avo;
 mod avo_images;
+mod batch;
 mod flow;
 mod flow_device;
 mod folder_sync;
@@ -93,12 +94,22 @@ impl DaemonBuilder {
         for p in self.providers {
             registry.register(p)?;
         }
+        let locks = locks::DeviceLocks::default();
+        let installer = registry
+            .get("file.install")
+            .map(|(provider, _)| provider.clone());
+        registry.register(Arc::new(batch::BatchProvider::new(
+            avo.clone(),
+            installer,
+            locks.clone(),
+            jobs.clone(),
+        )))?;
         Ok(Arc::new(Daemon {
             state,
             avo,
             jobs,
             folder_sync,
-            locks: locks::DeviceLocks::default(),
+            locks,
             idle_timeout,
             stop: tokio::sync::Notify::new(),
             closing: tokio::sync::watch::channel(false).0,

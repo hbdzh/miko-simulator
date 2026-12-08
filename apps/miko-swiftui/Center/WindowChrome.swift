@@ -31,31 +31,56 @@ extension NSWindow {
         configureWorkspaceHeader(toolbar: toolbar)
     }
 
-    /// Reserve the native title bar for its accessory and keep document content below it.
+    /// Keep the full-size surface under the transparent titlebar while document views stay below the header.
     func configureWorkspaceHeader(toolbar: NSToolbar? = nil) {
-        self.toolbar = toolbar
+        workspaceHeaderToolbar = toolbar
+        let frosted = MikoWindowBlur.shared.isEnabled
+        self.toolbar = frosted ? nil : toolbar
         toolbarStyle = .unified
-        styleMask.remove(.fullSizeContentView)
+        styleMask.insert(.fullSizeContentView)
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         titlebarSeparatorStyle = .none
-        backgroundColor = NSColor(WbColor.surface)
+        isOpaque = !frosted
+        backgroundColor = frosted ? .clear : NSColor(WbColor.surface)
+        (contentView as? WindowSurfaceView)?.updateSurface()
     }
 }
 
-/// Host workspace controls in the native title bar so AppKit routes clicks
-/// and text input to them as well as to the standard window buttons.
-struct WorkspaceTitlebar<Content: View>: NSViewRepresentable {
+/// Host workspace controls in the native title bar when opaque, or inline at the top of the
+/// frosted full-window surface when blur is enabled (avoiding macOS Tahoe's toolbar blur cutout).
+struct WorkspaceTitlebar<Content: View>: View {
+    @ObservedObject private var blur = MikoWindowBlur.shared
     @ViewBuilder var content: () -> Content
-    @Environment(\.locale) private var locale
 
     init(@ViewBuilder content: @escaping () -> Content) { self.content = content }
+
+    var body: some View {
+        if blur.isEnabled {
+            content()
+                .padding(.leading, 78)
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .background(Color.clear.contentShape(Rectangle()).gesture(WindowDragGesture()))
+        } else {
+            NativeWorkspaceTitlebar(content: content)
+                .frame(height: 0)
+        }
+    }
+}
+
+private struct NativeWorkspaceTitlebar<Content: View>: NSViewRepresentable {
+    @ViewBuilder var content: () -> Content
+    @Environment(\.locale) private var locale
 
     func makeNSView(context: Context) -> Attachment {
         Attachment(root: content().environment(\.locale, locale).tint(WbColor.accent))
     }
     func updateNSView(_ view: Attachment, context: Context) {
         view.host.rootView = AnyView(content().environment(\.locale, locale).tint(WbColor.accent))
+    }
+    static func dismantleNSView(_ view: Attachment, coordinator: ()) {
+        view.detach()
     }
 
     final class Attachment: NSView {
@@ -72,12 +97,17 @@ struct WorkspaceTitlebar<Content: View>: NSViewRepresentable {
         }
         required init?(coder: NSCoder) { nil }
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard owner !== window else { return }
+        func detach() {
             if let owner, let index = owner.titlebarAccessoryViewControllers.firstIndex(of: accessory) {
                 owner.removeTitlebarAccessoryViewController(at: index)
             }
+            owner = nil
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard owner !== window else { return }
+            detach()
             owner = window.flatMap { $0.styleMask.contains(.titled) ? $0 : nil }
             if let window = owner {
                 sizeHeader()
@@ -105,29 +135,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let model: CenterModel
     private var subscriptions = Set<AnyCancellable>()
 
-    private var measuredHeight: CGFloat = 0
-    private var resizePending = false
-
     init(model: CenterModel) {
         self.model = model
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 385),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 540),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
-        window.minSize = NSSize(width: 510, height: 1)
+        window.minSize = NSSize(width: 620, height: 420)
         window.collectionBehavior.insert(.fullScreenNone)
         window.isReleasedWhenClosed = false
         window.configureWorkspaceHeader(identifier: "miko.preferences")
         super.init(window: window)
         window.delegate = self
-        let host = NSHostingView(rootView: SettingsView(model: model, onContentHeightChange: { [weak self] height in
-            self?.measuredHeight = height
-            self?.scheduleResize()
-        }, onClose: { [weak self] in self?.close() }))
+        let host = NSHostingView(rootView: SettingsView(model: model, onClose: { [weak self] in self?.close() }))
         host.sizingOptions = []
-        window.contentView = host
+        window.installFrostedContent(host)
         for event in [NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification, object: window),
                       NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)] {
-            event.sink { [weak self] _ in self?.scheduleResize() }.store(in: &subscriptions)
+            event.sink { [weak self] _ in self?.fitToScreenIfNeeded() }.store(in: &subscriptions)
         }
         model.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async { self?.updateChrome() }
@@ -140,24 +164,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         if model.settingsShowsImages { model.finishImageManagement() }
     }
 
-    private func scheduleResize() {
-        guard !resizePending else { return }
-        resizePending = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            resizePending = false
-            guard measuredHeight > 0, let window, let screen = window.screen ?? NSScreen.main else { return }
-            let available = screen.visibleFrame
-            let frame = window.frame
-            let content = NSRect(x: 0, y: 0, width: frame.width, height: ceil(measuredHeight))
-            let height = min(window.frameRect(forContentRect: content).height, available.height)
-            let y = min(max(frame.maxY - height, available.minY), available.maxY - height)
-            if height > window.maxSize.height { window.maxSize.height = height }
-            if height != window.minSize.height { window.minSize.height = height }
-            if height != window.maxSize.height { window.maxSize.height = height }
-            let fitted = NSRect(x: frame.minX, y: y, width: frame.width, height: height)
-            if window.frame != fitted { window.setFrame(fitted, display: true) }
-        }
+    private func fitToScreenIfNeeded() {
+        guard let window, let screen = window.screen ?? NSScreen.main else { return }
+        let available = screen.visibleFrame
+        let frame = window.frame
+        let width = min(frame.width, available.width)
+        let height = min(frame.height, available.height)
+        let x = min(max(frame.minX, available.minX), available.maxX - width)
+        let y = min(max(frame.minY, available.minY), available.maxY - height)
+        let fitted = NSRect(x: x, y: y, width: width, height: height)
+        if frame != fitted { window.setFrame(fitted, display: true) }
     }
 
     private func updateChrome() {
@@ -171,15 +187,11 @@ final class CenterToolbarController: NSObject, NSToolbarDelegate {
     private weak var window: NSWindow?
     private var subscriptions = Set<AnyCancellable>()
     private let toolbar = NSToolbar(identifier: "miko.library")
-    private let normalBackground: NSColor
-    private let normalOpaque: Bool
     private var toolbarObserver: NSKeyValueObservation?
 
     init(model: CenterModel, window: NSWindow) {
         self.model = model
         self.window = window
-        self.normalBackground = window.backgroundColor
-        self.normalOpaque = window.isOpaque
         model.centerWindow = window
         super.init()
         toolbar.delegate = self
@@ -193,9 +205,9 @@ final class CenterToolbarController: NSObject, NSToolbarDelegate {
         update()
         // NavigationSplitView may install its own toolbar after attaching.
         toolbarObserver = window.observe(\.toolbar, options: [.new]) { [weak self] observed, _ in
-            guard let self, observed.toolbar !== self.toolbar else { return }
+            guard let self, !MikoWindowBlur.shared.isEnabled, observed.toolbar !== self.toolbar else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, let window = self.window, window.toolbar !== self.toolbar else { return }
+                guard let self, !MikoWindowBlur.shared.isEnabled, let window = self.window, window.toolbar !== self.toolbar else { return }
                 window.toolbar = self.toolbar
             }
         }
@@ -203,12 +215,13 @@ final class CenterToolbarController: NSObject, NSToolbarDelegate {
     private func update() {
         window?.appearance = model.windowAppearance
         window?.title = model.text("miko 模拟器 · 应用中心", "miko simulator · App Center")
-        if let window, window.toolbar !== toolbar { window.toolbar = toolbar }
+        let frosted = MikoWindowBlur.shared.isEnabled
+        if let window, !frosted, window.toolbar !== toolbar { window.toolbar = toolbar }
         if let window {
-            window.isOpaque = normalOpaque
-            window.backgroundColor = normalBackground
+            window.isOpaque = !frosted
+            window.backgroundColor = frosted ? .clear : NSColor(WbColor.surface)
         }
-        toolbar.isVisible = !model.isEmptyDeviceLibrary
+        toolbar.isVisible = !frosted && !model.isEmptyDeviceLibrary
     }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         return [.flexibleSpace]

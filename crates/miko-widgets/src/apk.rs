@@ -352,9 +352,14 @@ fn resource_entry(chunk: &[u8], index: usize) -> Option<(u8, u32)> {
     let offsets = chunk.get(header..entries)?;
     let offset = if flags & 1 != 0 {
         // Sparse entries store a resource index and an offset divided by four.
-        offsets.chunks_exact(4).take(count).find_map(|pair| {
-            (u16_at(pair, 0)? as usize == index).then_some(u16_at(pair, 2)? as usize * 4)
-        })?
+        offsets
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(count)
+            .find_map(|pair| {
+                (u16_at(pair, 0)? as usize == index).then_some(u16_at(pair, 2)? as usize * 4)
+            })?
     } else {
         if index >= count {
             return None;

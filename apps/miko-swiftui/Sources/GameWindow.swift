@@ -367,7 +367,7 @@ final class GameWindowController: NSObject, NSWindowDelegate {
         let initialHeight: CGFloat = 740
         occlusionBaseline = nil
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: initialHeight * aspect + side, height: initialHeight),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "\(displayName ?? device) — miko simulator"

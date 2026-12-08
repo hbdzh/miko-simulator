@@ -2,9 +2,11 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
+source "$root/apps/miko-swiftui/swift-target.sh"
+miko_prepare_input
 out="$root/target/swiftui-tests"
 mkdir -p "$out/module-cache"
-swiftc -module-cache-path "$out/module-cache" \
+swiftc "${miko_input_flags[@]}" -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Sources/GamepadState.swift \
   apps/miko-swiftui/Tests/GamepadState/main.swift -o "$out/gamepad-state-tests"
 "$out/gamepad-state-tests"
@@ -28,7 +30,7 @@ swiftc -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Sources/FrameDecoder.swift \
   apps/miko-swiftui/Tests/main.swift -o "$out/frame-decoder-tests"
 "$out/frame-decoder-tests"
-swiftc -module-cache-path "$out/module-cache" \
+swiftc "${miko_input_flags[@]}" -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Sources/KeyMapping.swift \
   apps/miko-swiftui/Tests/Mapping/main.swift -o "$out/key-mapping-tests"
 "$out/key-mapping-tests"
@@ -129,7 +131,7 @@ swiftc -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Center/PanelCoordinator.swift \
   apps/miko-swiftui/Tests/PanelCoordinator/main.swift -o "$out/panel-coordinator-tests"
 "$out/panel-coordinator-tests"
-swiftc -module-cache-path "$out/module-cache" \
+swiftc "${miko_input_flags[@]}" -module-cache-path "$out/module-cache" \
   apps/miko-swiftui/Sources/OperationMessages.swift \
   apps/miko-swiftui/Sources/PlayerSession.swift \
   apps/miko-swiftui/Sources/WindowQuality.swift \

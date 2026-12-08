@@ -133,9 +133,23 @@ class LightweightPanel: NSPanel {
 }
 
 struct LightweightPanelSurface: ViewModifier {
+    @ObservedObject private var blur = MikoWindowBlur.shared
+
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        content.background(WbColor.surface).clipShape(shape)
+        content
+            .background {
+                if blur.isEnabled {
+                    ZStack {
+                        FrostedSheetBackdrop(forceEffect: true)
+                        WbColor.surface.opacity(0.24)
+                    }
+                    .clipShape(shape)
+                } else {
+                    shape.fill(WbColor.surface)
+                }
+            }
+            .clipShape(shape)
             .overlay(shape.strokeBorder(WbColor.borderDefault).allowsHitTesting(false))
     }
 }
@@ -151,10 +165,10 @@ final class DeviceSheetPanelController: NSWindowController, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
-        panel.contentView = NSHostingView(rootView: NewDeviceView(model: model, startAtDeviceSetup: true) { [weak model] completion in
+        panel.installFrostedContent(NSHostingView(rootView: NewDeviceView(model: model, startAtDeviceSetup: true) { [weak model] completion in
             model?.dismissDevicePanel(after: completion)
         }.environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
-         .preferredColorScheme(model.colorScheme))
+         .preferredColorScheme(model.colorScheme)))
         super.init(window: panel)
     }
     required init?(coder: NSCoder) { nil }

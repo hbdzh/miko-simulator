@@ -828,10 +828,11 @@ impl Instance {
         let result = replay
             .request(&serde_json::json!({"op": op, "sensor": sensor, "values": values}))
             .await;
-        if result.is_err() && started {
-            if let Some(replay) = self.sensors.take() {
-                replay.stop().await;
-            }
+        if result.is_err()
+            && started
+            && let Some(replay) = self.sensors.take()
+        {
+            replay.stop().await;
         }
         result
     }

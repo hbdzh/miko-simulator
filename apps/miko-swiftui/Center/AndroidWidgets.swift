@@ -339,7 +339,7 @@ struct AndroidWidgetLibrary: View {
             HStack { Spacer(); Button(t("完成", "Done")) { dismiss() }.keyboardShortcut(.cancelAction) }.padding(16)
         }
         .frame(width: 600, height: 480)
-        .background(WbColor.surface)
+        .wbWindowSurface()
         .tint(WbColor.accent)
         .sheet(isPresented: $creatingEngine) { NewDeviceView(model: model, startAtDeviceSetup: true) }
         .onAppear { selectEngineIfNeeded(); load() }

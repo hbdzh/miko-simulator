@@ -38,30 +38,15 @@ extension CenterModel {
                     "shared_guest_path": item["shared_guest_path"] ?? NSNull(), "shared_mount": item["shared_mount"] ?? NSNull()]
             }
         case "device.create":
-            guard let title = params["name"] as? String, let image = params["image"] as? String,
-                  let adb = avoAdb(), let runtime = avoRuntime() else {
-                done(.failure(CenterMessageError(message: text("请选择已安装的 Avo.app、ADB 和 Cuttlefish 镜像。", "Select an installed Avo.app, ADB and Cuttlefish image."))))
-                return true
-            }
-            let profile = params["profile"] as? String ?? "cuttlefish"
-            let size = Self.avoProfiles.first { $0.0 == profile } ?? Self.avoProfiles[0]
-            let hardware: [String: Any] = [
-                "cpus": params["cpus"] ?? 4, "memory_mib": params["ram_mb"] ?? 3072,
-                "width": params["width"] ?? size.2, "height": params["height"] ?? size.3,
-                "density": params["density"] ?? 320,
-                "data_mib": params["data_mb"] ?? 8192,
-                "audio_enabled": params["audio"] ?? true,
-                "profile": profile,
-            ]
-            send("device.create", ["device": Self.avoID(title), "display_name": title, "image_dir": image,
-                                   "adb_path": adb, "runtime_app": runtime, "hardware": hardware,
-                                   "root_enabled": params["root_mode"] as? String == "magisk",
-                                   "shell_root": params["root_mode"] as? String == "adb"]) { value in
+            var request = params
+            request["adb_path"] = avoAdb()
+            request["runtime_app"] = avoRuntime()
+            send("device.create_from_profile", request) { value in
                 (value as? [String: Any]).map(Self.avoDevice) ?? value
             }
         case "device.clone_task", "device.clone":
             guard let name = params["name"] as? String, let device = params["device"] else { return false }
-            send("device.clone", ["device": device, "name": Self.avoID(name), "display_name": name]) { value in
+            send("device.clone", ["device": device, "display_name": name]) { value in
                 (value as? [String: Any]).map(Self.avoDevice) ?? value
             }
         case "device.stop_task":
@@ -72,12 +57,8 @@ extension CenterModel {
             send(method, params.filter { $0.key == "device" })
         case "app.copy_install":
             send(method, params)
-        case "profile.list":
-            done(.success(Self.avoProfiles.map { profile -> [String: Any] in
-                ["id": profile.0, "name": profile.1, "width": profile.2, "height": profile.3,
-                 "ram_mb": 3072, "cpus": 4, "data_mb": 8192, "audio": true,
-                 "form_factor": profile.0 == "pixel_tablet" ? "tablet" : "phone"]
-            }))
+        case "profile.list", "diagnostics.export":
+            return false
         case "image.list":
             if params["available"] as? Bool == true { done(.success([] as [Any])) }
             else {
@@ -111,7 +92,7 @@ extension CenterModel {
             routeAvoSync(method, params, done: done)
         case "center.paths", "center.about", "center.prefs.get", "center.prefs.set", "center.quit", "center.storage.estimate", "center.storage.migrate", "cache.list", "cache.prune",
              "device.stop", "device.edit", "device.reset", "device.delete", "device.connect_info", "app.list", "app.inspect", "app.launch", "app.uninstall",
-             "image.remove", "image.offer", "image.install", "file.install", "file.push", "file.pull", "file.sync.start", "file.sync.stop", "file.sync.list", "file.sync.resolve", "logcat.dump", "logcat.clear", "logcat.follow",
+             "image.remove", "image.offer", "image.offers", "image.install", "file.install", "file.push", "file.pull", "file.sync.start", "file.sync.stop", "file.sync.list", "file.sync.resolve", "logcat.dump", "logcat.clear", "logcat.follow",
              "media.screenshot", "clipboard.get", "clipboard.set", "flow.validate", "flow.run", "flow.status", "flow.control",
              "host.budget", "memory_budget.get", "memory_budget.set", "root.status", "root.set", "root.verify", "root.system_write", "root.auto_grant", "root.module.install", "root.cacert.install", "root.cacert.list", "root.cacert.verify", "root.cacert.remove", "device.props.get", "device.props.set", "phone.gsm", "phone.sms", "phone.call", "identity.get", "identity.set", "gps.get", "gps.set", "gps.reset", "camera.get", "camera.set", "microphone.get", "microphone.set", "audio.output.get", "audio.output.set", "system.activity", "widget.list", "widget.open", "widget.close", "dev.get", "dev.set",
              "battery.get", "battery.set", "battery.reset", "sensor.shake", "sensor.get", "sensor.set", "sensor.reset", "audio.inject", "audio.stop", "fingerprint.enable", "fingerprint.touch", "notification.action", "media.control", "auto_pause.get", "auto_pause.set",
@@ -128,12 +109,6 @@ extension CenterModel {
         return true
     }
 
-    private static let avoProfiles = [
-        ("cuttlefish", "Cuttlefish", 720, 1280),
-        ("pixel7", "Pixel 7", 1080, 1920),
-        ("pixel_tablet", "Pixel Tablet", 1600, 1000),
-    ]
-
     private static func avoDevice(_ item: [String: Any]) -> [String: Any] {
         let id = item["device"] as? String ?? ""
         let image = item["image_dir"] as? String ?? ""
@@ -149,15 +124,6 @@ extension CenterModel {
                 "disk_full": item["disk_full"] as? Bool ?? false,
                 "status": ["state": running ? "running" : (item["starting"] as? Bool == true ? "starting" : "stopped")],
                 "image": ["api": item["api"] as? Int ?? 0, "tag": "cuttlefish", "path": image]]
-    }
-
-    private static func avoID(_ title: String) -> String {
-        let name = title.lowercased().map { char in
-            char.isASCII && (char.isLetter || char.isNumber || char == "-" || char == "_") ? char : "-"
-        }
-        let slug = String(name.prefix(48)).trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
-        if title.unicodeScalars.allSatisfy(\.isASCII), !slug.isEmpty { return slug }
-        return "device-" + UUID().uuidString.prefix(8).lowercased()
     }
 
     func avoRuntime() -> String? {

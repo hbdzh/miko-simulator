@@ -13,6 +13,7 @@ import SwiftUI
 /// Shared pill treatment for text actions across the centre and its panels.
 struct WbPillButtonStyle: ButtonStyle {
     var prominent = false
+    @ObservedObject private var blur = MikoWindowBlur.shared
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.controlSize) private var controlSize
 
@@ -20,20 +21,25 @@ struct WbPillButtonStyle: ButtonStyle {
         let compact = controlSize == .small || controlSize == .mini
         let foreground = prominent ? WbColor.accentOnAccent
             : (configuration.role == .destructive ? WbColor.negative : WbColor.textPrimary)
+        let background: AnyShapeStyle = if prominent {
+            AnyShapeStyle(WbColor.accent)
+        } else if blur.isEnabled {
+            AnyShapeStyle(Color.primary.opacity(configuration.isPressed ? 0.14 : 0.08))
+        } else {
+            AnyShapeStyle(WbColor.control)
+        }
+        let border = prominent ? Color.clear : (blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderSubtle)
         configuration.label
             .font(.system(size: compact ? 11 : 12, weight: .medium))
             .foregroundStyle(foreground)
             .padding(.horizontal, compact ? 10 : 14)
             .padding(.vertical, compact ? 4 : 6)
-            .background(
-                prominent ? WbColor.accent : WbColor.control,
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
+            .background(background, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(prominent ? .clear : WbColor.borderSubtle, lineWidth: 0.5)
+                    .strokeBorder(border, lineWidth: 0.5)
             )
-            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1.0) : 0.45)
+            .opacity(isEnabled ? (configuration.isPressed && prominent ? 0.8 : 1.0) : 0.45)
             .contentShape(RoundedRectangle(cornerRadius: 7))
     }
 }
@@ -54,6 +60,7 @@ struct WbSegmentedControl<Value: Hashable>: View {
     var segmentHeight: CGFloat = 28
     var fontSize: CGFloat = 12
     var inset: CGFloat = 3
+    @ObservedObject private var blur = MikoWindowBlur.shared
     @Environment(\.isEnabled) private var isEnabled
 
     @ViewBuilder var body: some View {
@@ -92,7 +99,13 @@ struct WbSegmentedControl<Value: Hashable>: View {
             default: break
             }
         }
-        segments.background(WbColor.control, in: shape)
+        segments
+            .background(blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.08)) : AnyShapeStyle(WbColor.control), in: shape)
+            .overlay {
+                if blur.isEnabled {
+                    shape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5).allowsHitTesting(false)
+                }
+            }
     }
 }
 
@@ -101,15 +114,16 @@ struct WbSegmentedControl<Value: Hashable>: View {
 /// Shared opaque card used throughout the app.
 struct WbCardMaterial: ViewModifier {
     var radius: CGFloat = 16
+    @ObservedObject private var blur = MikoWindowBlur.shared
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
             .background {
-                shape.fill(WbColor.raised)
+                shape.fill(blur.isEnabled ? AnyShapeStyle(WbColor.raised.opacity(0.28)) : AnyShapeStyle(WbColor.raised))
                     .allowsHitTesting(false)
             }
-            .overlay(shape.strokeBorder(WbColor.borderDefault).allowsHitTesting(false))
+            .overlay(shape.strokeBorder(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderDefault).allowsHitTesting(false))
     }
 }
 
@@ -128,15 +142,15 @@ extension View {
     }
 
     func wbDivider() -> some View {
-        overlay(alignment: .bottom) {
-            Rectangle().fill(WbColor.borderSubtle).frame(height: 1)
-        }
+        overlay(alignment: .bottom) { WbDivider() }
     }
 }
 
 struct WbDivider: View {
+    @ObservedObject private var blur = MikoWindowBlur.shared
+
     var body: some View {
-        Rectangle().fill(WbColor.borderSubtle).frame(height: 1)
+        Rectangle().fill(blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.12)) : AnyShapeStyle(WbColor.borderSubtle)).frame(height: 1)
     }
 }
 
@@ -366,11 +380,11 @@ struct WbWindowHeader<Actions: View>: View {
             Spacer(minLength: 16)
             actions()
         }
-        .padding(.leading, 24)
+        .padding(.leading, 20)
         .padding(.trailing, 28)
         .frame(height: 50)
         .background {
-            WbColor.surface
+            WbWindowSurface(ignoreSafeArea: false)
                 .gesture(WindowDragGesture())
                 .accessibilityHidden(true)
         }
@@ -424,18 +438,24 @@ struct WbWorkspace<Header: View, Navigation: View, Detail: View>: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(WbColor.surface)
+        .wbWindowSurface(ignoreSafeArea: false)
         .ignoresSafeArea(.container, edges: .top)
     }
 }
 
 struct WbNavigationButton: View {
+    @ObservedObject private var blur = MikoWindowBlur.shared
     let title: String
     let icon: String
     var selected = false
     let action: () -> Void
 
     var body: some View {
+        let fill: AnyShapeStyle = if selected {
+            blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.09)) : AnyShapeStyle(WbColor.raised)
+        } else {
+            AnyShapeStyle(.clear)
+        }
         Button(action: action) {
             Label {
                 Text(title).lineLimit(1).minimumScaleFactor(0.9)
@@ -446,7 +466,7 @@ struct WbNavigationButton: View {
             .foregroundStyle(selected ? WbColor.accentText : WbColor.textPrimary)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-            .background(selected ? WbColor.raised : .clear,
+            .background(fill,
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .contentShape(Rectangle())
         }

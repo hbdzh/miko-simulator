@@ -55,7 +55,7 @@ struct DeviceMoreButton: NSViewRepresentable {
             func add(_ zh: String, _ en: String, _ tag: Int, enabled: Bool = true, destructive: Bool = false) {
                 let item = NSMenuItem(title: model.text(zh, en), action: #selector(performAction(_:)), keyEquivalent: "")
                 item.target = self; item.tag = tag; item.isEnabled = enabled
-                let symbols = [18: "wrench.and.screwdriver", 19: "stop", 17: "waveform.path.ecg", 6: "shield", 12: "arrow.clockwise", 13: "trash", 14: "moon.zzz", 15: "doc.on.doc", 16: "arrow.counterclockwise"]
+                let symbols = [19: "stop", 17: "waveform.path.ecg", 6: "shield", 12: "arrow.clockwise", 13: "trash", 14: "moon.zzz", 15: "doc.on.doc", 16: "arrow.counterclockwise"]
                 if let symbol = symbols[tag], let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
                     if destructive && enabled,
                        let redImage = image.withSymbolConfiguration(.init(paletteColors: [.systemRed])) {
@@ -76,7 +76,6 @@ struct DeviceMoreButton: NSViewRepresentable {
                 }
                 menu.addItem(item)
             }
-            add("工具箱…", "Toolbox…", 18)
             if device.running { add("停止", "Stop", 19, enabled: !model.busy.contains(device.id)) }
             if !device.stopped && model.fullRoot[device.id] != nil { add("查看 Root 配置", "View root setup", 6) }
             if !device.stopped {
@@ -92,7 +91,6 @@ struct DeviceMoreButton: NSViewRepresentable {
         @objc func performAction(_ item: NSMenuItem) {
             let model = parent.model, device = parent.device
             switch item.tag {
-            case 18: model.openAdvanced(device.id, name: device.name, relativeTo: button?.window)
             case 19: model.stop(device.id)
             case 6: parent.showRoot?(RootPresentation(id: device.id, name: device.name))
             case 12: model.restart(device.id)
@@ -211,8 +209,7 @@ struct CenterView: View {
             NewDeviceView(model: model, inline: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background {
-                    WbColor.surface
-                    .ignoresSafeArea()
+                    WbWindowSurface()
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                 }
@@ -226,7 +223,7 @@ struct CenterView: View {
             AppLibraryView(model: model, section: $librarySection, query: $appQuery, openEngines: openEngines)
             CenterFooter(model: model)
         }
-        .background(WbColor.surface)
+        .wbWindowSurface(ignoreSafeArea: false)
         .ignoresSafeArea(.container, edges: .top)
         .overlay(alignment: .bottom) { libraryToast }
     }
@@ -311,7 +308,7 @@ private struct EngineManagementView: View {
                 Button(action: back) { Label(model.text("返回", "Back"), systemImage: "chevron.backward") }
                     .buttonStyle(WbPillButtonStyle())
             }
-        }.frame(height: 0)
+        }
     }
 
 }
@@ -324,7 +321,7 @@ final class EngineManagementWindowController: NSWindowController, NSWindowDelega
     init(model: CenterModel) {
         self.model = model
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         languageUpdate = model.$language.sink { [weak window] language in
             window?.title = t("引擎管理", "Engine Management", language)
@@ -334,8 +331,8 @@ final class EngineManagementWindowController: NSWindowController, NSWindowDelega
         appearanceUpdate = model.$appearance.removeDuplicates().sink { [weak window] mode in
             window?.appearance = CenterModel.appearanceOverride(for: mode)
         }
-        window.contentView = NSHostingView(rootView: EngineManagementView(model: model)
-            .frame(minWidth: 800, minHeight: 500))
+        window.installFrostedContent(NSHostingView(rootView: EngineManagementView(model: model)
+            .frame(minWidth: 800, minHeight: 500)))
         super.init(window: window)
         window.delegate = self
         _ = window.setFrameUsingName("miko.engine-management")
@@ -380,6 +377,6 @@ private struct CenterFooter: View {
         .font(.system(size: 13)).foregroundStyle(WbColor.textSecondary)
         .padding(.horizontal, 24).frame(height: 46)
         .overlay(alignment: .top) { WbDivider() }
-        .background(WbColor.surface)
+        .wbWindowSurface(ignoreSafeArea: false)
     }
 }

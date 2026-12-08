@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
+import MikoInput
 
 enum GamepadInputMode: String, CaseIterable {
     case native, touch
@@ -46,10 +47,7 @@ struct GamepadStickTuning: Codable, Equatable {
     var invertY = false
 
     func axis(_ value: Float, inverted: Bool) -> Double {
-        let value = Double(value)
-        let magnitude = min(1, max(0, (abs(value) - deadzone) / (1 - deadzone)) * sensitivity)
-        let reverse = (value < 0) != inverted
-        return reverse ? -magnitude : magnitude
+        miko_pad_axis(Double(value), deadzone, sensitivity, inverted)
     }
 
     var parameters: [String: Any] {
@@ -63,7 +61,7 @@ struct GamepadTuning: Codable, Equatable {
     var triggerThreshold = 0.0
 
     func trigger(_ value: Float) -> Double {
-        min(1, max(0, (Double(value) - triggerThreshold) / (1 - triggerThreshold)))
+        miko_pad_axis(Double(max(0, value)), triggerThreshold, 1, false)
     }
 
     var parameters: [String: Any] {

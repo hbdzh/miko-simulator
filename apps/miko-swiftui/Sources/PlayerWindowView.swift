@@ -15,6 +15,7 @@ final class PlayerWindowBackgroundView: WindowSurfaceView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        managesWindowBackground = false
         setAccessibilityIdentifier("player-chrome-material")
     }
 
@@ -136,6 +137,7 @@ struct PlayerToolsSidebar<MoreContent: View>: View {
     let groups: [[PlayerSidebarTool]]
     let language: Int
     @ViewBuilder var moreContent: () -> MoreContent
+    @ObservedObject private var blur = MikoWindowBlur.shared
 
     private let topPadding = WbSpace.sm - 2
     private let bottomPadding = WbSpace.sm
@@ -186,7 +188,7 @@ struct PlayerToolsSidebar<MoreContent: View>: View {
             .frame(maxWidth: .infinity)
         }
         .frame(width: WbLayout.windowDeviceToolbarWidth)
-        .background(WbColor.chrome)
+        .background(blur.isEnabled ? Color.clear : WbColor.chrome)
         .overlay(alignment: .leading) {
             Rectangle().fill(PlayerChromePalette.hairline)
                 .frame(width: PlayerChromeMetrics.hairline)
@@ -353,6 +355,7 @@ struct ContentView: View {
     @ObservedObject var mapping: KeyMappingStore
     @ObservedObject var sidebar: SidebarState
     @ObservedObject var chrome: PlayerChromeState
+    @ObservedObject private var blur = MikoWindowBlur.shared
     @State private var notice: String?
     @State private var noticeGeneration = 0
     @State private var gamepadPanelShown = false
@@ -678,6 +681,8 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(WbColor.textSecondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(t("取消选点 (Esc)", "Cancel placement (Esc)", language))
@@ -707,6 +712,8 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "trash")
                             .foregroundStyle(WbColor.negative)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(t("删除键位 (Delete)", "Delete binding (Delete)", language))
@@ -734,6 +741,7 @@ struct ContentView: View {
                                 .wbFont(WbType.caption.weighted(.semibold))
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(WbColor.control, in: RoundedRectangle(cornerRadius: 5))
+                                .contentShape(RoundedRectangle(cornerRadius: 5))
                         }
                         .buttonStyle(.plain)
                         .help(t("切换 WASD / 方向键", "Switch WASD / Arrow keys", language))
@@ -748,6 +756,8 @@ struct ContentView: View {
                         } label: {
                             Image(systemName: "trash")
                                 .foregroundStyle(WbColor.negative)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(t("删除摇杆 (Delete)", "Delete joystick (Delete)", language))
@@ -757,6 +767,8 @@ struct ContentView: View {
                             _ = mapping.resizeJoystick(at: idx, radius: joystick.radius - 0.02)
                         } label: {
                             Image(systemName: "minus.circle")
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(joystick.radius <= 0.055)
@@ -769,6 +781,8 @@ struct ContentView: View {
                             _ = mapping.resizeJoystick(at: idx, radius: joystick.radius + 0.02)
                         } label: {
                             Image(systemName: "plus.circle")
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(joystick.radius >= 0.345)
@@ -1038,7 +1052,7 @@ struct ContentView: View {
             PlayerMoreMenuContent(transport: transport, chrome: chrome, compact: false, includesSidebarTools: false)
         }
         .background {
-            if !chrome.nativeTitlebar || chrome.fullscreen {
+            if !blur.isEnabled && (!chrome.nativeTitlebar || chrome.fullscreen) {
                 PlayerChromeMaterial(blendingMode: chrome.fullscreen ? .withinWindow : .behindWindow)
                     .allowsHitTesting(false)
             }
@@ -1425,6 +1439,7 @@ private struct SchemeActionStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 12))
+            .contentShape(Rectangle())
             .background(Color.primary.opacity(configuration.isPressed ? 0.10 : (hovered ? 0.05 : 0)))
             .onHover { hovered = $0 }
     }
@@ -1434,6 +1449,7 @@ struct KeyMappingSidePanel: View {
     @ObservedObject var transport: PlayerTransport
     @ObservedObject var mapping: KeyMappingStore
     @ObservedObject var chrome: PlayerChromeState
+    @ObservedObject private var blur = MikoWindowBlur.shared
     @State private var appliedTemplate: MappingTemplate?
     @AppStorage("miko.keymap.autoSwitch") private var globalAutoSwitch = false
 
@@ -1466,7 +1482,15 @@ struct KeyMappingSidePanel: View {
         }
         .frame(width: mappingConfigPanelWidth)
         .onAppear { transport.scriptList() }
-        .background(WbColor.chrome)
+        .background {
+            if blur.isEnabled {
+                if chrome.fullscreen {
+                    Rectangle().fill(.ultraThinMaterial)
+                }
+            } else {
+                WbColor.chrome
+            }
+        }
         .tint(WbColor.accent)
         .overlay(alignment: .leading) {
             Rectangle()

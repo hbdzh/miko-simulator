@@ -7,14 +7,19 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 
 const API: &str = "https://androidbuild-pa.googleapis.com/v4";
 // Public Android Build API key used by Google's Cuttlefish tool.
 const KEY: &str = "AIzaSyBIelMvbjtNkpa5O96eqbm_IuSUA5WsO14";
+// Latest submitted Android 15 (BP1A.250505.005, API 35) and Android 16 (BP4A.251205.006, API 36)
+// Cuttlefish arm64 builds on `aosp-android-latest-release`.
 const BRANCH: &str = "aosp-android-latest-release";
+const BUILD: &str = "13455678";
+const ANDROID_16_BUILD: &str = "15581820";
+const BUNDLED_IMAGE_SUBDIR: &str = "Contents/Resources/bundled-image";
 const TARGET: &str = "aosp_cf_arm64_only_phone-userdebug";
 const PRODUCT: &str = "aosp_cf_arm64_only_phone";
 const FILES: &[&str] = &[
@@ -37,12 +42,14 @@ const FILES: &[&str] = &[
 pub(super) struct Install {
     pub build: String,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Offer {
     pub build: String,
     pub version: String,
     pub api: u32,
     pub size_bytes: u64,
+    pub recommended: bool,
+    pub bundled: bool,
 }
 
 fn sdk(error: impl std::fmt::Display) -> MikoError {
@@ -63,9 +70,9 @@ async fn fetch(url: &str, api: bool) -> MikoResult<Vec<u8>> {
         "--proto-redir",
         "=https",
         "--connect-timeout",
-        "20",
+        "2",
         "--max-time",
-        "45",
+        "3",
     ]);
     if api {
         command.args(["-H", &format!("X-goog-api-key: {KEY}")]);
@@ -125,14 +132,10 @@ async fn metadata(build: &str) -> MikoResult<(u64, String)> {
         .to_ascii_lowercase();
     Ok((size, md5))
 }
-pub(super) async fn offer() -> MikoResult<Offer> {
-    let builds = json_api(&format!("builds?buildAttemptStatus=complete&buildType=submitted&pageSize=1&successful=true&branches={BRANCH}&targets={TARGET}")).await?;
-    let build = builds["builds"][0]["buildId"]
-        .as_str()
-        .ok_or_else(|| sdk("no current Cuttlefish build"))?;
+async fn probe_build(build: &str, recommended: bool) -> MikoResult<Offer> {
     checked_build(build)?;
-    let (size_bytes, _) = metadata(build).await?;
-    let prop_url = signed(build, "build.prop").await?;
+    let ((size_bytes, _), prop_url) =
+        tokio::try_join!(metadata(build), signed(build, "build.prop"))?;
     let properties = String::from_utf8(fetch(&prop_url, false).await?).map_err(sdk)?;
     let prop = |name: &str| properties.lines().find_map(|line| line.strip_prefix(name));
     let version = prop("ro.build.version.release=")
@@ -141,14 +144,92 @@ pub(super) async fn offer() -> MikoResult<Offer> {
         .to_string();
     let api = prop("ro.build.version.sdk=")
         .and_then(|s| s.parse::<u32>().ok())
-        .filter(|n| *n >= 36)
+        .filter(|n| *n >= 35)
         .ok_or_else(|| sdk("unsupported Android API version"))?;
     Ok(Offer {
         build: build.to_string(),
         version,
         api,
         size_bytes,
+        recommended,
+        bundled: false,
     })
+}
+
+async fn latest_branch_build() -> MikoResult<String> {
+    let builds = json_api(&format!(
+        "builds?buildAttemptStatus=complete&buildType=submitted&pageSize=1&successful=true&branches={BRANCH}&targets={TARGET}"
+    ))
+    .await?;
+    builds["builds"][0]["buildId"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| sdk("no current Cuttlefish build"))
+}
+
+pub(super) async fn offer() -> MikoResult<Offer> {
+    if let Some(offer) = bundled_offer() {
+        return Ok(offer);
+    }
+    let list = offers().await?;
+    list.into_iter()
+        .find(|item| item.recommended)
+        .ok_or_else(|| sdk("unsupported Android API version"))
+}
+
+pub(super) async fn offers() -> MikoResult<Vec<Offer>> {
+    static CACHE: tokio::sync::Mutex<Option<(Instant, Vec<Offer>)>> =
+        tokio::sync::Mutex::const_new(None);
+    const TTL: Duration = Duration::from_secs(300);
+
+    let mut guard = CACHE.lock().await;
+    if let Some((fetched_at, cached)) = guard.as_ref()
+        && fetched_at.elapsed() < TTL
+    {
+        return Ok(cached.clone());
+    }
+
+    let bundled = bundled_offer();
+    let latest_fut = async {
+        let build = latest_branch_build().await?;
+        if build == BUILD || build == ANDROID_16_BUILD {
+            return Err(MikoError::usage("duplicate build"));
+        }
+        probe_build(&build, false).await
+    };
+    let (res15, res16, res_latest) = tokio::join!(
+        async {
+            if let Some(local) = bundled.clone() {
+                Ok(local)
+            } else {
+                probe_build(BUILD, true).await
+            }
+        },
+        probe_build(ANDROID_16_BUILD, false),
+        latest_fut,
+    );
+
+    let mut items = Vec::new();
+    let mut first_err = None;
+    for res in [res15, res16, res_latest] {
+        match res {
+            Ok(item)
+                if !items
+                    .iter()
+                    .any(|existing: &Offer| existing.build == item.build) =>
+            {
+                items.push(item);
+            }
+            Ok(_) => {}
+            Err(err) if first_err.is_none() => first_err = Some(err),
+            Err(_) => {}
+        }
+    }
+    if items.is_empty() {
+        return Err(first_err.unwrap_or_else(|| sdk("no downloadable Android images found")));
+    }
+    *guard = Some((Instant::now(), items.clone()));
+    Ok(items)
 }
 
 async fn download(ctx: &CallCtx, url: &str, path: &Path, size: u64) -> MikoResult<()> {
@@ -223,7 +304,15 @@ fn require_space(path: &Path, needed: u64) -> MikoResult<()> {
     Ok(())
 }
 
-fn unpack(ctx: &CallCtx, zip_path: &Path, dest: &Path) -> MikoResult<()> {
+fn unpack_archive<F>(
+    zip_path: &Path,
+    dest: &Path,
+    ctx: Option<&CallCtx>,
+    mut on_chunk: F,
+) -> MikoResult<()>
+where
+    F: FnMut(u64, u64),
+{
     let file = std::fs::File::open(zip_path).map_err(sdk)?;
     let mut zip = zip::ZipArchive::new(file).map_err(sdk)?;
     let total: u64 = FILES
@@ -234,7 +323,9 @@ fn unpack(ctx: &CallCtx, zip_path: &Path, dest: &Path) -> MikoResult<()> {
     let mut done = 0u64;
     let mut reported = 0u64;
     for name in FILES {
-        ctx.cancel.check()?;
+        if let Some(ctx) = ctx {
+            ctx.cancel.check()?;
+        }
         let mut entry = match zip.by_name(name) {
             Ok(e) => e,
             Err(_) => continue,
@@ -245,7 +336,9 @@ fn unpack(ctx: &CallCtx, zip_path: &Path, dest: &Path) -> MikoResult<()> {
         let mut out = std::fs::File::create(dest.join(name)).map_err(sdk)?;
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
-            ctx.cancel.check()?;
+            if let Some(ctx) = ctx {
+                ctx.cancel.check()?;
+            }
             let n = entry.read(&mut buf).map_err(sdk)?;
             if n == 0 {
                 break;
@@ -254,15 +347,120 @@ fn unpack(ctx: &CallCtx, zip_path: &Path, dest: &Path) -> MikoResult<()> {
             done += n as u64;
             if total > 0 && (done.saturating_sub(reported) >= 32 * 1024 * 1024 || done == total) {
                 reported = done;
-                ctx.report(
-                    Some(0.80 + (done as f64 / total as f64 * 0.19) as f32),
-                    "Unpacking the Android image",
-                );
+                on_chunk(done, total);
             }
         }
     }
     miko_sdk::cuttlefish::validate_image(dest)?;
     Ok(())
+}
+
+fn unpack(ctx: &CallCtx, zip_path: &Path, dest: &Path) -> MikoResult<()> {
+    unpack_archive(zip_path, dest, Some(ctx), |done, total| {
+        ctx.report(
+            Some(0.80 + (done as f64 / total as f64 * 0.19) as f32),
+            "Unpacking the Android image",
+        );
+    })
+}
+
+fn bundled_dir() -> Option<PathBuf> {
+    let dir = miko_core::paths::current_app_bundle()?.join(BUNDLED_IMAGE_SUBDIR);
+    (dir.join("image.zip").is_file() && dir.join("manifest.json").is_file()).then_some(dir)
+}
+
+fn bundled_offer_from(dir: &Path) -> Option<Offer> {
+    let raw = std::fs::read(dir.join("manifest.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let build = manifest.get("build")?.as_str()?.to_owned();
+    checked_build(&build).ok()?;
+    let version = manifest.get("version")?.as_str()?.to_owned();
+    let api = u32::try_from(manifest.get("api")?.as_u64()?).ok()?;
+    if api != 35 {
+        return None;
+    }
+    let size_bytes = std::fs::metadata(dir.join("image.zip")).ok()?.len();
+    Some(Offer {
+        build: build.clone(),
+        version,
+        api,
+        size_bytes,
+        recommended: build == BUILD,
+        bundled: true,
+    })
+}
+
+fn bundled_offer() -> Option<Offer> {
+    bundled_offer_from(&bundled_dir()?)
+}
+
+fn stage_bundled_into(
+    bundled: &Path,
+    offer: &Offer,
+    root: &Path,
+    destination: &Path,
+    marker: &Path,
+    ctx: Option<&CallCtx>,
+) -> MikoResult<()> {
+    std::fs::create_dir_all(root).map_err(sdk)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".miko-bundled-image-")
+        .tempdir_in(root)
+        .map_err(sdk)?;
+    let archive = bundled.join("image.zip");
+    unpack_archive(&archive, stage.path(), ctx, |done, total| {
+        if let Some(ctx) = ctx {
+            ctx.report(
+                Some(0.10 + (done as f64 / total as f64 * 0.85) as f32),
+                "Unpacking the Android image",
+            );
+        }
+    })?;
+    std::fs::copy(
+        bundled.join("manifest.json"),
+        stage.path().join("manifest.json"),
+    )
+    .map_err(sdk)?;
+    let prop = bundled.join("build.prop");
+    if prop.is_file() {
+        std::fs::copy(prop, stage.path().join("build.prop")).map_err(sdk)?;
+    }
+    std::fs::rename(stage.path(), destination).map_err(sdk)?;
+    let _ = std::fs::write(marker, format!("{}\n", offer.build));
+    Ok(())
+}
+
+/// Unpacks an app-bundled Android 15 image once per managed root without network access.
+pub(crate) async fn ensure_bundled(ctx: &CallCtx) -> MikoResult<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Some(bundled) = bundled_dir() else {
+        return Ok(());
+    };
+    let Some(offer) = bundled_offer_from(&bundled) else {
+        return Ok(());
+    };
+    let Some(root) = crate::avo_images::managed_root(ctx) else {
+        return Ok(());
+    };
+    let destination = root.join(format!("android-{}-{}", offer.version, offer.build));
+    let marker = root.join(format!(".seeded-{}", offer.build));
+    if marker.is_file() {
+        return Ok(());
+    }
+    let _guard = LOCK.lock().await;
+    if marker.is_file() {
+        return Ok(());
+    }
+    if miko_sdk::cuttlefish::validate_image(&destination).is_ok() {
+        let _ = std::fs::create_dir_all(&root);
+        let _ = std::fs::write(&marker, format!("{}\n", offer.build));
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        stage_bundled_into(&bundled, &offer, &root, &destination, &marker, None)
+    })
+    .await
+    .map_err(sdk)?
 }
 
 pub(super) async fn install(
@@ -271,11 +469,31 @@ pub(super) async fn install(
     root: PathBuf,
 ) -> MikoResult<serde_json::Value> {
     checked_build(build)?;
-    let current = offer().await?;
-    if current.build != build {
-        return Err(MikoError::usage(
-            "the available image changed; refresh the image list",
-        ));
+    if let Some(bundled) = bundled_dir()
+        && let Some(offer_copy) = bundled_offer_from(&bundled).filter(|o| o.build == build)
+    {
+        let destination = root.join(format!("android-{}-{build}", offer_copy.version));
+        if destination.exists() {
+            return Err(MikoError::busy("this image is already installed"));
+        }
+        let context = ctx.clone();
+        let dest = destination.clone();
+        let marker = root.join(format!(".seeded-{build}"));
+        let version = offer_copy.version.clone();
+        let api = offer_copy.api;
+        tokio::task::spawn_blocking(move || {
+            stage_bundled_into(&bundled, &offer_copy, &root, &dest, &marker, Some(&context))
+        })
+        .await
+        .map_err(sdk)??;
+        return Ok(
+            serde_json::json!({"path":destination,"build":build,"version":version,"api":api}),
+        );
+    }
+    let current = probe_build(build, build == BUILD).await?;
+    let destination = root.join(format!("android-{}-{build}", current.version));
+    if destination.exists() {
+        return Err(MikoError::busy("this image is already installed"));
     }
     let (size, expected) = metadata(build).await?;
     tokio::fs::create_dir_all(&root).await.map_err(sdk)?;
@@ -283,10 +501,6 @@ pub(super) async fn install(
         &root,
         size.saturating_mul(3).saturating_add(1024 * 1024 * 1024),
     )?;
-    let destination = root.join(format!("android-{}-{build}", current.version));
-    if destination.exists() {
-        return Err(MikoError::busy("this image is already installed"));
-    }
     let stage = tempfile::Builder::new()
         .prefix(".miko-image-")
         .tempdir_in(&root)

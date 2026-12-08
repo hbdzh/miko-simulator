@@ -45,7 +45,7 @@ private struct AgentRobotBadge: View {
     }
 }
 
-private struct SettingsSection<Content: View>: View {
+private struct SettingsCard<Content: View>: View {
     private let title: String?
     private let content: Content
 
@@ -55,35 +55,50 @@ private struct SettingsSection<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             if let title {
-                Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(WbColor.textSecondary)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(WbColor.textSecondary)
+                    .padding(.leading, 4)
             }
-            VStack(alignment: .leading, spacing: 10) { content }
+            VStack(alignment: .leading, spacing: 0) { content }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .wbCardSurface(radius: 12)
         }
-        .padding(.bottom, 16)
-        .wbDivider()
     }
 }
 
-private struct SettingsHeight: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value += nextValue() }
-}
+private struct SettingsRow<Control: View>: View {
+    let title: String
+    var detail: String? = nil
+    @ViewBuilder var control: () -> Control
 
-private extension View {
-    func measureSettingsHeight() -> some View {
-        background {
-            GeometryReader { geometry in
-                Color.clear.preference(key: SettingsHeight.self, value: geometry.size.height)
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(WbColor.textPrimary)
+                if let detail {
+                    Text(detail)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(WbColor.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            Spacer(minLength: 8)
+            control()
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 46)
     }
 }
 
 struct SettingsView: View {
     @ObservedObject var model: CenterModel
+    @ObservedObject private var blur = MikoWindowBlur.shared
     var onContentHeightChange: (CGFloat) -> Void = { _ in }
     let onClose: () -> Void
     private var category: Int { model.settingsCategory }
@@ -262,35 +277,44 @@ struct SettingsView: View {
         }.resume()
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        WbWorkspace {
             WorkspaceTitlebar {
-                GeometryReader { geometry in
-                    HStack(spacing: 8) {
-                        if geometry.size.width >= 490 {
-                            Text(model.text("设置", "Settings")).font(.system(size: 20, weight: .semibold))
-                                .accessibilityAddTraits(.isHeader)
+                WbWindowHeader(title: model.text("设置", "Settings")) {
+                    if category == 3 && model.settingsShowsImages {
+                        Button {
+                            model.finishImageManagement()
+                        } label: {
+                            Label(model.text("返回存储设置", "Back to Storage"), systemImage: "chevron.left")
                         }
-                        Spacer(minLength: 0)
-                        settingsNavigation
-                        Spacer(minLength: 0)
+                        .buttonStyle(WbPillButtonStyle())
                     }
-                    .padding(.horizontal, 10)
-                    .frame(maxHeight: .infinity)
                 }
-            }.frame(height: 0)
+            }
+        } navigation: {
+            settingsNavigation
+        } detail: {
             if category == 3 && model.settingsShowsImages {
-                ImageManagementView(model: model).frame(height: 400).measureSettingsHeight()
+                ImageManagementView(model: model)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                settingsContent
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(settingsTitles[category])
+                        .font(.windowHeading)
+                        .foregroundStyle(WbColor.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 10)
+                        .padding(.bottom, 6)
+                    settingsContent
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .background(WbColor.surface)
-        .ignoresSafeArea(.container, edges: .top)
         .tint(WbColor.accent)
         .preferredColorScheme(model.colorScheme)
         .environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
         .onExitCommand { if model.settingsShowsImages { model.finishImageManagement() } else if !saving { onClose() } }
-        .onPreferenceChange(SettingsHeight.self, perform: onContentHeightChange)
         .onAppear(perform:load)
         .onChange(of: model.imageInventoryRevision) { _ in loadImageCount() }
         .alert(model.text("配置 Codex？", "Configure Codex?"),isPresented:$confirmCodexConfig) {
@@ -369,23 +393,19 @@ struct SettingsView: View {
 
     private var settingsNavigation: some View {
         let titles = [model.text("通用", "General"), model.text("窗口", "Windows"),
-                      model.text("引擎", "Engines"), model.text("存储与镜像", "Storage"),
+                      model.text("引擎", "Engines"), model.text("存储与镜像", "Storage & Images"),
                       model.text("智能体", "Agents"), model.text("地图", "Maps"),
                       model.text("关于", "About")]
-        let selection = Binding(get: { category }, set: { index in
-            model.settingsShowsImages = false
-            model.settingsCategory = index
-        })
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 2) {
-                ForEach(titles.indices, id: \.self) { index in
-                    WbTextTab(title: titles[index], selected: category == index) { selection.wrappedValue = index }
-                        .help(settingsTitles[index]).accessibilityLabel(settingsTitles[index])
+        let symbols = ["gearshape", "macwindow", "cpu", "externaldrive", "sparkles", "map", "info.circle"]
+        return VStack(alignment: .leading, spacing: 3) {
+            ForEach(titles.indices, id: \.self) { index in
+                WbNavigationButton(title: titles[index], icon: symbols[index], selected: category == index) {
+                    model.settingsShowsImages = false
+                    model.settingsCategory = index
                 }
-            }.fixedSize()
-            Picker(model.text("设置分类", "Settings category"), selection: selection) {
-                ForEach(titles.indices, id: \.self) { index in Text(settingsTitles[index]).tag(index) }
-            }.labelsHidden().fixedSize()
+                .help(settingsTitles[index])
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -393,7 +413,7 @@ struct SettingsView: View {
 
     private var settingsContent: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: category == 2 ? 32 : 24) {
+            VStack(alignment: .leading, spacing: 18) {
                 switch category {
                 case 0: generalSettings
                 case 5: mapSettings
@@ -406,14 +426,21 @@ struct SettingsView: View {
                     diagnosticsPage
                 }
                 if category != 5, let message = messages[category], !message.isEmpty {
-                    SettingsSection { Text(message).font(.system(size: 12)).foregroundStyle(WbColor.textSecondary).textSelection(.enabled) }
+                    SettingsCard {
+                        Text(message)
+                            .font(.system(size: 12))
+                            .foregroundStyle(WbColor.textSecondary)
+                            .textSelection(.enabled)
+                            .padding(14)
+                    }
                 }
             }
             .disabled(saving)
             .frame(maxWidth: 640, alignment: .leading)
-            .padding(.horizontal, 28).padding(.vertical, 24)
+            .padding(.horizontal, 24)
+            .padding(.top, 10)
+            .padding(.bottom, 24)
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .measureSettingsHeight()
         }
         .id(category)
         .scrollBounceBehavior(.basedOnSize)
@@ -422,68 +449,82 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var generalSettings: some View {
-        AppearancePreviewCard(model: model)
-        VStack(alignment: .leading, spacing: 0) {
-            Divider()
-            HStack {
-                Text(model.text("语言", "Language"))
-                Spacer()
+        SettingsCard(model.text("外观", "Appearance")) {
+            AppearancePreviewCard(model: model)
+                .padding(14)
+        }
+        SettingsCard {
+            SettingsRow(title: model.text("语言", "Language")) {
                 Picker(model.text("语言", "Language"), selection: Binding(get: { model.language }, set: { model.setPreference("language", $0) })) {
                     Text(model.text("简体中文", "Simplified Chinese")).tag(1)
                     Text("English").tag(0)
-                }.labelsHidden().fixedSize()
-            }.frame(minHeight: 44)
-            Divider()
-            HStack {
-                Text(model.text("通知", "Notifications"))
-                Spacer()
+                }
+                .labelsHidden()
+                .wbDropdownStyle()
+                .frame(width: 160)
+            }
+            WbDivider().padding(.horizontal, 16)
+            SettingsRow(
+                title: model.text("窗口模糊透明", "Frosted translucent windows"),
+                detail: model.text("开启后所有窗口与面板呈现毛玻璃透明效果。", "Give all windows and panels a frosted translucent glass effect.")
+            ) {
+                Toggle(model.text("窗口模糊透明", "Frosted translucent windows"), isOn: Binding(
+                    get: { model.frostedWindows },
+                    set: { model.setFrostedWindows($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+            }
+            WbDivider().padding(.horizontal, 16)
+            SettingsRow(title: model.text("通知", "Notifications")) {
                 Button {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") { NSWorkspace.shared.open(url) }
                 } label: {
                     Label(model.text("系统设置", "System Settings"), systemImage: "arrow.up.right")
-                }.buttonStyle(.plain)
-                    .help(model.text("打开系统通知设置…", "Open Notification Settings…"))
-            }.frame(minHeight: 44)
-            Divider()
+                }
+                .buttonStyle(WbPillButtonStyle())
+                .help(model.text("打开系统通知设置…", "Open Notification Settings…"))
+            }
         }
     }
 
     private var windowSettings: some View {
-        VStack(spacing: 0) {
+        SettingsCard {
             let title = model.text("默认窗口标题栏", "Default window title bar")
-            preferenceRow(title, detail: model.text("对之后打开的引擎窗口及跟随全局默认的应用生效。", "Applies to new engine windows and apps using the global default.")) {
+            SettingsRow(
+                title: title,
+                detail: model.text("对之后打开的引擎窗口及跟随全局默认的应用生效。", "Applies to new engine windows and apps using the global default.")
+            ) {
                 Picker(title, selection: $nativeTitlebar) {
                     Text(model.text("悬浮标题栏", "Floating title bar")).tag(false)
                     Text(model.text("系统标题栏", "System title bar")).tag(true)
-                }.labelsHidden().wbDropdownStyle().frame(width: 158)
+                }
+                .labelsHidden()
+                .wbDropdownStyle()
+                .frame(width: 158)
             }
-
         }
-    }
-
-    private func preferenceRow<Control: View>(_ title: String, detail: String, @ViewBuilder control: () -> Control) -> some View {
-        HStack(spacing: 18) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                Text(detail).font(.caption).foregroundStyle(WbColor.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-            control()
-        }
-        .padding(.vertical, 12)
-        .wbDivider()
     }
 
     @ViewBuilder private func policyStatus(_ error: String) -> some View {
         if error.isEmpty { ProgressView().controlSize(.small) }
-        else { Text(error).font(.caption); Button(model.text("重试", "Retry"), action: loadPolicies) }
+        else {
+            HStack(spacing: 8) {
+                Text(error).font(.caption).foregroundStyle(WbColor.textSecondary)
+                Button(model.text("重试", "Retry"), action: loadPolicies)
+                    .buttonStyle(WbPillButtonStyle())
+                    .controlSize(.small)
+            }
+        }
     }
     @ViewBuilder private var deviceSettings: some View {
-        SettingsSection {
+        SettingsCard {
             if !model.devices.isEmpty {
                 let title = model.text("默认安装引擎", "Default installation engine")
-                preferenceRow(title, detail: model.text("安装应用时预选此引擎，可在安装时更改。", "Preselected when installing an app. You can choose another engine during installation.")) {
+                SettingsRow(
+                    title: title,
+                    detail: model.text("安装应用时预选此引擎，可在安装时更改。", "Preselected when installing an app. You can choose another engine during installation.")
+                ) {
                     Picker(title, selection: Binding(
                         get: { model.sharedAppEngineID ?? "" },
                         set: { model.setSharedAppEngine($0) }
@@ -493,46 +534,60 @@ struct SettingsView: View {
                             Text(model.text("原引擎不可用", "Engine unavailable")).tag(model.sharedAppEngineID ?? "")
                         }
                         ForEach(model.devices) { engine in Text(engine.name).tag(engine.id) }
-                    }.labelsHidden().wbDropdownStyle().frame(width: 158)
+                    }
+                    .labelsHidden()
+                    .wbDropdownStyle()
+                    .frame(width: 158)
+                }
+                WbDivider().padding(.horizontal, 16)
+            }
+            SettingsRow(
+                title: model.text("空闲时暂停引擎", "Pause idle engines"),
+                detail: model.text("暂停期间应用、后台任务和通知会暂时停止；使用引擎时自动恢复。", "Apps, background work, and notifications pause until the engine is used again.")
+            ) {
+                if pauseLoaded && pauseReadError.isEmpty {
+                    Picker(model.text("空闲时暂停引擎", "Pause idle engines"), selection: Binding(get: { autoPauseMinutes }, set: { minutes in
+                        savingAutoPause = true
+                        autoPauseMessage = model.text("正在保存…", "Saving…")
+                        model.call("auto_pause.set", ["minutes": minutes]) { result in
+                            savingAutoPause = false
+                            switch result {
+                            case .success:
+                                autoPauseMinutes = minutes
+                                autoPauseMessage = model.text("空闲暂停已保存。", "Idle pause saved.")
+                            case .failure(let error): autoPauseMessage = model.readable(error)
+                            }
+                        }
+                    })) {
+                        Text(model.text("从不", "Never")).tag(0)
+                        Text(model.text("1 分钟", "1 minute")).tag(1)
+                        Text(model.text("5 分钟", "5 minutes")).tag(5)
+                        Text(model.text("15 分钟", "15 minutes")).tag(15)
+                        Text(model.text("30 分钟", "30 minutes")).tag(30)
+                    }
+                    .labelsHidden()
+                    .wbDropdownStyle()
+                    .frame(width: 140)
+                    .disabled(savingAutoPause)
+                } else {
+                    policyStatus(pauseReadError)
                 }
             }
-        }
-        SettingsSection {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.text("空闲时暂停引擎", "Pause idle engines"))
-                    Text(model.text("暂停期间应用、后台任务和通知会暂时停止；使用引擎时自动恢复。", "Apps, background work, and notifications pause until the engine is used again."))
-                        .font(.system(size: 11)).foregroundStyle(WbColor.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-                if pauseLoaded && pauseReadError.isEmpty { Picker(model.text("空闲时暂停引擎", "Pause idle engines"), selection: Binding(get: { autoPauseMinutes }, set: { minutes in
-                    savingAutoPause = true
-                    autoPauseMessage = model.text("正在保存…", "Saving…")
-                    model.call("auto_pause.set", ["minutes": minutes]) { result in
-                        savingAutoPause = false
-                        switch result {
-                        case .success:
-                            autoPauseMinutes = minutes
-                            autoPauseMessage = model.text("空闲暂停已保存。", "Idle pause saved.")
-                        case .failure(let error): autoPauseMessage = model.readable(error)
-                        }
-                    }
-                })) {
-                    Text(model.text("从不", "Never")).tag(0)
-                    Text(model.text("1 分钟", "1 minute")).tag(1)
-                    Text(model.text("5 分钟", "5 minutes")).tag(5)
-                    Text(model.text("15 分钟", "15 minutes")).tag(15)
-                    Text(model.text("30 分钟", "30 minutes")).tag(30)
-                }.labelsHidden().wbDropdownStyle().frame(width: 140).disabled(savingAutoPause) } else { policyStatus(pauseReadError) }
-            }.padding(.vertical, 4)
-            if !autoPauseMessage.isEmpty { Text(autoPauseMessage).font(.caption).foregroundStyle(.secondary) }
+            if !autoPauseMessage.isEmpty {
+                WbDivider().padding(.horizontal, 16)
+                Text(autoPauseMessage)
+                    .font(.caption)
+                    .foregroundStyle(WbColor.textSecondary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+            }
         }
         defaultsPage
     }
 
     struct AppearancePreviewCard: View {
         @ObservedObject var model: CenterModel
+        @ObservedObject private var blur = MikoWindowBlur.shared
 
         var body: some View {
             HStack(alignment: .top, spacing: 16) {
@@ -577,7 +632,10 @@ struct SettingsView: View {
                             }.padding(8)
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(model.appearance == mode ? WbColor.accent : WbColor.borderDefault, lineWidth: model.appearance == mode ? 2 : 1))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(
+                            model.appearance == mode ? WbColor.accent : (blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderDefault),
+                            lineWidth: model.appearance == mode ? 2 : 1
+                        ))
                     }.frame(height: 82)
                     Text(title).foregroundStyle(WbColor.textPrimary).font(.system(size: 13))
                 }
@@ -593,10 +651,11 @@ struct SettingsView: View {
     // MARK: - Device defaults
 
     @ViewBuilder private var defaultsPage: some View {
-        SettingsSection(model.text("新引擎默认值", "Defaults for new engines")) {
-            HStack {
-                Text(model.text("默认 Root 模式", "Default root mode"))
-                Spacer(minLength: 12)
+        SettingsCard(model.text("新引擎默认值", "Defaults for new engines")) {
+            SettingsRow(
+                title: model.text("默认 Root 模式", "Default root mode"),
+                detail: model.text("更改立即保存，作为之后创建引擎时的默认值。", "Changes save immediately as the default for new engines.")
+            ) {
                 Picker(model.text("默认 Root 模式", "Default root mode"), selection: Binding(
                     get: { defaultRootMode.isEmpty ? (UserDefaults.standard.bool(forKey: "defaultRootEnabled") ? "magisk" : "none") : defaultRootMode },
                     set: { defaultRootMode = $0 }
@@ -604,43 +663,70 @@ struct SettingsView: View {
                     Text(model.text("不启用", "None")).tag("none")
                     Text("Shell Root").tag("adb")
                     Text(model.text("完整 Root（Magisk）", "Full Root (Magisk)")).tag("magisk")
-                }.labelsHidden().wbDropdownStyle().frame(width: 180)
-            }
-            Text(model.text("更改立即保存，作为之后创建引擎时的默认值。", "Changes save immediately as the default for new engines."))
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        SettingsSection(model.text("全局运行策略", "Global engine policies")) {
-            if !memoryBudgetLoaded || !budgetReadError.isEmpty { policyStatus(budgetReadError) } else {
-            Toggle(model.text("限制引擎总内存", "Limit total engine memory"), isOn: $memoryBudgetEnabled)
-            HStack {
-                Text(model.text("Mac 物理内存的百分比", "Percentage of Mac physical memory"))
-                Spacer()
-                TextField("10–100", text: $memoryBudget).frame(width: 55)
-                    .disabled(!memoryBudgetEnabled)
-                Text("%")
-            }
-            Text(model.text("按各引擎配置的内存计算；更改只影响之后的引擎启动，不会停止已运行的引擎。", "Based on configured engine memory; changes apply to future starts and do not stop running engines."))
-                .font(.caption).foregroundStyle(.secondary)
-            if memoryBudgetValue != savedMemoryBudget {
-                Text(model.text("内存策略有未保存的更改", "Unsaved memory policy changes")).font(.caption).foregroundStyle(WbColor.warning)
-            }
-            Button(model.text("保存内存策略", "Save memory policy")) {
-                guard let percent = memoryBudgetValue, !memoryBudgetEnabled || (10...100).contains(percent) else {
-                    budgetMessage = model.text("内存预算必须为 10–100%。", "Memory budget must be 10–100%."); return
                 }
-                saving = true
-                budgetMessage = model.text("正在保存内存策略…", "Saving memory policy…")
-                model.call("memory_budget.set", ["percent": percent]) { result in
-                    saving = false
-                    switch result {
-                    case .success:
-                        savedMemoryBudget = percent
-                        budgetMessage = model.text("内存策略已保存。", "Memory policy saved.")
-                    case .failure(let error): budgetMessage = model.readable(error)
+                .labelsHidden()
+                .wbDropdownStyle()
+                .frame(width: 180)
+            }
+        }
+        SettingsCard(model.text("全局运行策略", "Global engine policies")) {
+            if !memoryBudgetLoaded || !budgetReadError.isEmpty {
+                policyStatus(budgetReadError)
+                    .padding(16)
+            } else {
+                SettingsRow(title: model.text("限制引擎总内存", "Limit total engine memory")) {
+                    Toggle(model.text("限制引擎总内存", "Limit total engine memory"), isOn: $memoryBudgetEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+                WbDivider().padding(.horizontal, 16)
+                SettingsRow(
+                    title: model.text("Mac 物理内存的百分比", "Percentage of Mac physical memory"),
+                    detail: model.text("按各引擎配置的内存计算；更改只影响之后的引擎启动，不会停止已运行的引擎。", "Based on configured engine memory; changes apply to future starts and do not stop running engines.")
+                ) {
+                    HStack(spacing: 6) {
+                        TextField("10–100", text: $memoryBudget)
+                            .textFieldStyle(WbTextFieldStyle())
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 60)
+                            .disabled(!memoryBudgetEnabled)
+                        Text("%")
+                            .foregroundStyle(WbColor.textSecondary)
                     }
                 }
-            }.disabled(!memoryBudgetLoaded || saving || memoryBudgetValue == savedMemoryBudget)
-            if !budgetMessage.isEmpty { Text(budgetMessage).font(.caption).foregroundStyle(.secondary) }
+                WbDivider().padding(.horizontal, 16)
+                HStack(spacing: 12) {
+                    if memoryBudgetValue != savedMemoryBudget {
+                        Text(model.text("内存策略有未保存的更改", "Unsaved memory policy changes"))
+                            .font(.caption)
+                            .foregroundStyle(WbColor.warning)
+                    } else if !budgetMessage.isEmpty {
+                        Text(budgetMessage)
+                            .font(.caption)
+                            .foregroundStyle(WbColor.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button(model.text("保存内存策略", "Save memory policy")) {
+                        guard let percent = memoryBudgetValue, !memoryBudgetEnabled || (10...100).contains(percent) else {
+                            budgetMessage = model.text("内存预算必须为 10–100%。", "Memory budget must be 10–100%."); return
+                        }
+                        saving = true
+                        budgetMessage = model.text("正在保存内存策略…", "Saving memory policy…")
+                        model.call("memory_budget.set", ["percent": percent]) { result in
+                            saving = false
+                            switch result {
+                            case .success:
+                                savedMemoryBudget = percent
+                                budgetMessage = model.text("内存策略已保存。", "Memory policy saved.")
+                            case .failure(let error): budgetMessage = model.readable(error)
+                            }
+                        }
+                    }
+                    .buttonStyle(WbPillButtonStyle(prominent: memoryBudgetValue != savedMemoryBudget))
+                    .disabled(!memoryBudgetLoaded || saving || memoryBudgetValue == savedMemoryBudget)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
         }
     }
@@ -648,48 +734,52 @@ struct SettingsView: View {
     // MARK: - Data and tools
 
     @ViewBuilder private var dataPage: some View {
-        SettingsSection(model.text("数据目录", "Data Location")) {
-            SettingsPathRow(title: model.text("路径", "Path"),
-                            path: paths.map { MikoStorageRoot.root(forData: $0.data) } ?? model.text("读取中…", "Loading…")) {
-                Button(model.text("更改位置…", "Change location…"), action: chooseDataLocation)
-                    .modifier(SettingsPanelButtonStyle())
-                    .disabled(paths == nil || saving || model.migratingStorage)
-                Button(model.text("显示目录", "Show folder")) { showFolder(paths.map { MikoStorageRoot.root(forData: $0.data) }) }
-                    .modifier(SettingsPanelButtonStyle())
-                    .disabled(paths == nil)
-            }
-            if let data = paths?.data, let imageRoot = sdkStatus?.custom_sdk,
-               !MikoStorageRoot.contains(root: MikoStorageRoot.root(forData: data), path: imageRoot) {
-                Text(model.text("位于其他位置的镜像会继续使用原路径。", "Images stored elsewhere keep their existing paths."))
-                    .wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
-            } else {
-                Text(model.text("引擎、系统镜像和缓存统一存放在此目录。", "Engines, system images and cache are stored in this folder."))
-                    .wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
-            }
-            if let migrationProgressMessage {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(migrationProgressMessage)
-                        .wbFont(WbType.caption)
-                        .foregroundStyle(WbColor.textSecondary)
-                    if let migrationProgressValue {
-                        ProgressView(value: min(1, max(0, migrationProgressValue)))
-                    } else {
-                        ProgressView()
+        SettingsCard(model.text("数据目录", "Data Location")) {
+            VStack(alignment: .leading, spacing: 10) {
+                SettingsPathRow(title: model.text("路径", "Path"),
+                                path: paths.map { MikoStorageRoot.root(forData: $0.data) } ?? model.text("读取中…", "Loading…")) {
+                    Button(model.text("更改位置…", "Change location…"), action: chooseDataLocation)
+                        .modifier(SettingsPanelButtonStyle())
+                        .disabled(paths == nil || saving || model.migratingStorage)
+                    Button(model.text("显示目录", "Show folder")) { showFolder(paths.map { MikoStorageRoot.root(forData: $0.data) }) }
+                        .modifier(SettingsPanelButtonStyle())
+                        .disabled(paths == nil)
+                }
+                if let data = paths?.data, let imageRoot = sdkStatus?.custom_sdk,
+                   !MikoStorageRoot.contains(root: MikoStorageRoot.root(forData: data), path: imageRoot) {
+                    Text(model.text("位于其他位置的镜像会继续使用原路径。", "Images stored elsewhere keep their existing paths."))
+                        .wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
+                } else {
+                    Text(model.text("引擎、系统镜像和缓存统一存放在此目录。", "Engines, system images and cache are stored in this folder."))
+                        .wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
+                }
+                if let migrationProgressMessage {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(migrationProgressMessage)
+                            .wbFont(WbType.caption)
+                            .foregroundStyle(WbColor.textSecondary)
+                        if let migrationProgressValue {
+                            ProgressView(value: min(1, max(0, migrationProgressValue)))
+                        } else {
+                            ProgressView()
+                        }
                     }
                 }
             }
-            HStack(alignment: .center, spacing: WbSpace.md) {
+            .padding(16)
+        }
+        SettingsCard(model.text("存储与镜像", "Storage & Images")) {
+            SettingsRow(
+                title: model.text("系统镜像", "System images"),
+                detail: storageSummary
+            ) {
                 Button(model.text("管理系统镜像…", "Manage System Images…")) {
                     model.present(.imageManagement, relativeTo: model.settingsWindow?.window)
-                }.modifier(SettingsPanelButtonStyle())
-                Spacer()
+                }
+                .modifier(SettingsPanelButtonStyle())
             }
-            HStack(alignment: .center, spacing: WbSpace.md) {
-                Text(storageSummary)
-                    .wbFont(WbType.body)
-                    .foregroundStyle(WbColor.textSecondary)
-                    .lineLimit(2)
-                Spacer(minLength: WbSpace.sm)
+            WbDivider().padding(.horizontal, 16)
+            SettingsRow(title: model.text("下载缓存", "Download cache")) {
                 Button(model.text("清理下载缓存…", "Clear download cache…")) { confirmCacheClear = true }
                     .modifier(SettingsPanelButtonStyle())
                     .disabled(saving || cacheBytes == nil || cacheBytes == 0 || model.jobs.contains { $0.kind == "image.install" && $0.isActive })
@@ -713,18 +803,15 @@ struct SettingsView: View {
     // MARK: - Agents
 
     @ViewBuilder private var agentsPage: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: WbSpace.md) {
-                Text(model.text("连接 AI 编程工具，通过 miko 控制 Android 引擎", "Connect AI coding tools to control Android engines through miko"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(WbColor.textSecondary)
-                Spacer(minLength: WbSpace.sm)
-                AgentRobotBadge()
-            }
-            .padding(.bottom, 24)
+        HStack(alignment: .center, spacing: WbSpace.md) {
+            Text(model.text("连接 AI 编程工具，通过 miko 控制 Android 引擎", "Connect AI coding tools to control Android engines through miko"))
+                .font(.system(size: 12))
+                .foregroundStyle(WbColor.textSecondary)
+            Spacer(minLength: WbSpace.sm)
+            AgentRobotBadge()
+        }
 
-            Divider().opacity(0.65)
-
+        SettingsCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(model.text("MCP 服务", "MCP server"))
@@ -740,13 +827,8 @@ struct SettingsView: View {
                     .foregroundStyle(WbColor.textSecondary)
                 HStack(spacing: 8) {
                     TextField("", text: $mcpBinary, prompt: Text("miko"))
-                        .textFieldStyle(.plain)
+                        .textFieldStyle(WbTextFieldStyle())
                         .font(.system(size: 12.5))
-                        .foregroundStyle(WbColor.textPrimary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(WbColor.borderDefault.opacity(0.8), lineWidth: 1))
                         .accessibilityLabel(model.text("MCP 命令路径", "MCP command path"))
                     Button {
                         NSPasteboard.general.clearContents()
@@ -755,12 +837,8 @@ struct SettingsView: View {
                     } label: {
                         Image(systemName: WbIcon.copy)
                             .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(WbColor.textSecondary)
-                            .frame(width: 40, height: 32)
-                            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(WbColor.borderDefault.opacity(0.8), lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WbPillButtonStyle())
                     .disabled(mcpBinary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .help(model.text("复制命令路径", "Copy command path"))
                     .accessibilityLabel(model.text("复制命令路径", "Copy command path"))
@@ -770,48 +848,45 @@ struct SettingsView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(WbColor.textSecondary)
             }
-            .padding(.vertical, 24)
+            .padding(16)
+        }
 
-            Divider().opacity(0.65)
+        SettingsCard(model.text("客户端配置", "Client configuration")) {
+            agentClientRow(
+                icon: "terminal",
+                title: "Codex",
+                subtitle: model.text("OpenAI 编程工具", "OpenAI coding tool"),
+                onCopy: {
+                    guard let text = try? MCPConfiguration.configuration(command: mcpBinary) else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    messages[4] = model.text("MCP 配置已复制。", "MCP configuration copied.")
+                },
+                onConfigure: { confirmCodexConfig = true }
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
 
-            VStack(alignment: .leading, spacing: 12) {
-                Text(model.text("客户端配置", "Client configuration"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(WbColor.textPrimary)
+            WbDivider().padding(.horizontal, 16)
 
-                agentClientRow(
-                    icon: "terminal",
-                    title: "Codex",
-                    subtitle: model.text("OpenAI 编程工具", "OpenAI coding tool"),
-                    onCopy: {
-                        guard let text = try? MCPConfiguration.configuration(command: mcpBinary) else { return }
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                        messages[4] = model.text("MCP 配置已复制。", "MCP configuration copied.")
-                    },
-                    onConfigure: { confirmCodexConfig = true }
-                )
+            agentClientRow(
+                icon: "desktopcomputer",
+                title: "WorkBuddy",
+                subtitle: model.text("AI 工作助手", "AI work assistant"),
+                onCopy: {
+                    guard let data = try? MCPConfiguration.workBuddyConfiguration(command: mcpBinary),
+                          let text = String(data: data, encoding: .utf8) else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    messages[4] = model.text("MCP 配置已复制。", "MCP configuration copied.")
+                },
+                onConfigure: { confirmWorkBuddyConfig = true }
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
 
-                Divider().opacity(0.65)
-
-                agentClientRow(
-                    icon: "desktopcomputer",
-                    title: "WorkBuddy",
-                    subtitle: model.text("AI 工作助手", "AI work assistant"),
-                    onCopy: {
-                        guard let data = try? MCPConfiguration.workBuddyConfiguration(command: mcpBinary),
-                              let text = String(data: data, encoding: .utf8) else { return }
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                        messages[4] = model.text("MCP 配置已复制。", "MCP configuration copied.")
-                    },
-                    onConfigure: { confirmWorkBuddyConfig = true }
-                )
-            }
-            .padding(.vertical, 24)
-
-            Divider().opacity(0.65)
-
+        SettingsCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: WbIcon.deviceEmpty)
@@ -827,10 +902,8 @@ struct SettingsView: View {
                     .foregroundStyle(WbColor.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.vertical, 24)
+            .padding(16)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(alignment: .bottom) { WbDivider() }
     }
 
     private func agentClientRow(
@@ -842,11 +915,11 @@ struct SettingsView: View {
     ) -> some View {
         HStack(spacing: 12) {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.primary.opacity(0.035))
+                .fill(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.035))
                 .frame(width: 36, height: 36)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(WbColor.borderDefault.opacity(0.8), lineWidth: 1)
+                        .strokeBorder(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderDefault.opacity(0.8), lineWidth: 1)
                 )
                 .overlay(
                     Image(systemName: icon)
@@ -868,32 +941,36 @@ struct SettingsView: View {
                 .buttonStyle(WbPillButtonStyle(prominent: true))
                 .disabled(saving)
         }
-        .padding(.vertical, 2)
     }
 
     // MARK: - Map service
 
     @ViewBuilder private var mapSettings: some View {
-        SettingsSection {
-            LabeledContent {
+        SettingsCard {
+            SettingsRow(
+                title: model.text("地图瓦片地址", "Map tile URL"),
+                detail: model.text("留空使用默认服务商。须使用 HTTPS 并包含 {z}、{x}、{y}。打开地图时，服务商会收到请求。",
+                                   "Empty uses the default provider. Use HTTPS and include {z}, {x}, {y}; the provider receives requests when the map is opened.")
+            ) {
                 TextField("", text: $tileURL, prompt: Text(model.text("默认地图服务", "Default map provider")))
                     .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WbTextFieldStyle())
                     .multilineTextAlignment(.leading)
-                    .frame(width: 260)
+                    .frame(width: 220)
                     .accessibilityLabel(model.text("地图瓦片地址", "Map tile URL"))
-            } label: {
-                Text(model.text("地图瓦片地址", "Map tile URL"))
             }
-            Text(model.text("留空使用默认服务商。须使用 HTTPS 并包含 {z}、{x}、{y}。打开地图时，服务商会收到请求。",
-                            "Empty uses the default provider. Use HTTPS and include {z}, {x}, {y}; the provider receives requests when the map is opened."))
-                .wbFont(WbType.caption)
-                .foregroundStyle(WbColor.textSecondary)
+            WbDivider().padding(.horizontal, 16)
             HStack(spacing: WbSpace.sm) {
+                if let message = messages[5], !message.isEmpty {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(WbColor.textSecondary)
+                        .textSelection(.enabled)
+                }
                 Spacer(minLength: 0)
                 Button(model.text("保存地图设置", "Save map settings")) {
                     saving = true
-                    model.call("center.prefs.set",["tile_url":tileURL]) { result in
+                    model.call("center.prefs.set", ["tile_url": tileURL]) { result in
                         saving = false
                         switch result {
                         case .success: model.tileURL = tileURL; messages[5] = model.text("地图设置已保存。", "Map settings saved.")
@@ -901,68 +978,78 @@ struct SettingsView: View {
                         }
                     }
                 }
-                .modifier(SettingsPanelButtonStyle())
+                .buttonStyle(WbPillButtonStyle(prominent: tileURL != model.tileURL))
                 .disabled(saving || tileURL == model.tileURL)
             }
-            if let message = messages[5] {
-                Text(message).font(.caption).foregroundStyle(WbColor.textSecondary).textSelection(.enabled)
-            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
     }
 
     // MARK: - About
 
     @ViewBuilder private var aboutPage: some View {
-        SettingsSection {
-            VStack(spacing: WbSpace.xs + 2) {
-                appIcon
-                Text(model.text("miko 模拟器", "miko simulator"))
-                    .wbFont(WbType.headline)
-                    .foregroundStyle(WbColor.textPrimary)
-                Text(model.text("安卓模拟器 · 版本 \(about?.version ?? "—")", "Android emulator · version \(about?.version ?? "—")"))
-                    .wbFont(WbType.caption)
-                    .foregroundStyle(WbColor.textSecondary)
+        SettingsCard {
+            VStack(spacing: 14) {
+                VStack(spacing: WbSpace.xs + 2) {
+                    appIcon
+                    Text(model.text("miko 模拟器", "miko simulator"))
+                        .wbFont(WbType.headline)
+                        .foregroundStyle(WbColor.textPrimary)
+                    Text(model.text("安卓模拟器 · 版本 \(about?.version ?? "—")", "Android emulator · version \(about?.version ?? "—")"))
+                        .wbFont(WbType.caption)
+                        .foregroundStyle(WbColor.textSecondary)
+                }
+                HStack(spacing: WbSpace.sm) {
+                    Button(model.text("检查更新", "Check for updates")) { checkUpdate() }
+                        .modifier(SettingsPanelButtonStyle(prominent: true)).tint(WbColor.accent)
+                        .disabled(checkingUpdate || about == nil)
+                    if let releaseURL {
+                        Button(model.text("查看新版本", "View new version")) { NSWorkspace.shared.open(releaseURL) }
+                            .modifier(SettingsPanelButtonStyle())
+                    }
+                    Button(model.text("源代码", "Source code")) {
+                        if let value = about?.repository, let url = URL(string: value) { NSWorkspace.shared.open(url) }
+                    }
+                    .modifier(SettingsPanelButtonStyle())
+                    .disabled(about == nil)
+                    Button(model.text("许可证", "Licenses")) {
+                        if let value = about?.repository, let url = URL(string: value + "/blob/master/NOTICE") { NSWorkspace.shared.open(url) }
+                    }
+                    .modifier(SettingsPanelButtonStyle())
+                    .disabled(about == nil)
+                }
+                if !updateMessage.isEmpty {
+                    Text(updateMessage)
+                        .wbFont(WbType.caption)
+                        .foregroundStyle(WbColor.textSecondary)
+                }
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, WbSpace.sm)
-            HStack(spacing: WbSpace.sm) {
-                Button(model.text("检查更新", "Check for updates")) { checkUpdate() }
-                    .modifier(SettingsPanelButtonStyle(prominent: true)).tint(WbColor.accent)
-                    .disabled(checkingUpdate || about == nil)
-                if let releaseURL {
-                    Button(model.text("查看新版本", "View new version")) { NSWorkspace.shared.open(releaseURL) }
-                        .modifier(SettingsPanelButtonStyle())
-                }
-                Button(model.text("源代码", "Source code")) {
-                    if let value = about?.repository, let url = URL(string:value) { NSWorkspace.shared.open(url) }
-                }
-                .modifier(SettingsPanelButtonStyle())
-                .disabled(about == nil)
-                Button(model.text("许可证", "Licenses")) {
-                    if let value = about?.repository, let url = URL(string:value + "/blob/master/NOTICE") { NSWorkspace.shared.open(url) }
-                }
-                .modifier(SettingsPanelButtonStyle())
-                .disabled(about == nil)
-                Spacer(minLength: 0)
-            }
-            if !updateMessage.isEmpty {
-                Text(updateMessage)
-                    .wbFont(WbType.caption)
-                    .foregroundStyle(WbColor.textSecondary)
-                    .frame(maxWidth: .infinity)
-            }
+            .padding(20)
         }
     }
 
     @ViewBuilder private var diagnosticsPage: some View {
-        SettingsSection(model.text("诊断", "Diagnostics")) {
-            Toggle(model.text("在诊断报告中包含 Android 日志", "Include Android logs in the diagnostic report"), isOn: $diagnosticsAndroidLog)
-            Text(model.text("报告包含引擎状态和已有后台日志；可选收集运行中引擎的 Android 日志。暂停或停止的引擎不会被唤醒。报告仅保存到本机，分享前请检查个人信息。", "The report includes engine status and existing background logs. Optionally collect Android logs from running engines; paused or stopped engines are not woken. The report stays on this Mac; review it before sharing."))
-                .wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
-            Button(model.text("导出诊断报告…", "Export Diagnostic Report…")) {
-                DiagnosticsExport.choose(model: model, paths: paths, includeAndroidLog: diagnosticsAndroidLog)
+        SettingsCard(model.text("诊断", "Diagnostics")) {
+            SettingsRow(
+                title: model.text("在诊断报告中包含 Android 日志", "Include Android logs in the diagnostic report"),
+                detail: model.text("报告包含引擎状态和已有后台日志；可选收集运行中引擎的 Android 日志。暂停或停止的引擎不会被唤醒。报告仅保存到本机，分享前请检查个人信息。", "The report includes engine status and existing background logs. Optionally collect Android logs from running engines; paused or stopped engines are not woken. The report stays on this Mac; review it before sharing.")
+            ) {
+                Toggle(model.text("在诊断报告中包含 Android 日志", "Include Android logs in the diagnostic report"), isOn: $diagnosticsAndroidLog)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
             }
-            .modifier(SettingsPanelButtonStyle())
+            WbDivider().padding(.horizontal, 16)
+            HStack {
+                Spacer(minLength: 0)
+                Button(model.text("导出诊断报告…", "Export Diagnostic Report…")) {
+                    DiagnosticsExport.choose(model: model, includeAndroidLog: diagnosticsAndroidLog)
+                }
+                .modifier(SettingsPanelButtonStyle())
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
     }
 

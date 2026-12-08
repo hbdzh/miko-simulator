@@ -433,6 +433,10 @@ final class AvoAppWindows: ObservableObject {
         for window in Array(windows.values) { window.window.close() }
     }
 
+    func needsAttentionBeforeStop(device: String) -> Bool {
+        windows.contains { $0.key.device == device && $0.value.needsAttentionBeforeStop }
+    }
+
     func close(device: String) -> Bool {
         for (key, window) in Array(windows) where key.device == device { window.window.performClose(nil) }
         return !windows.keys.contains { $0.device == device }
@@ -524,7 +528,8 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         videoAspect = aspect
         let size = GameWindowDefaultSize.content(visible: NSScreen.main?.visibleFrame, aspect: aspect, side: 0, decorations: 28)
         window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
         super.init()
         window.delegate = self
         window.hidesOnDeactivate = false
@@ -924,7 +929,6 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         recordingStatusView?.removeFromSuperview()
         let controls = AvoAppWindowControls(native: nativeTitlebar,
             back: { [weak self] in self?.enqueue(["key": 4]) },
-            home: { [weak self] in self?.enqueue(["key": 3]) },
             rotate: { [weak self] in self?.rotateWindow() },
             mapping: { [weak self] in self?.openMapping() },
             sync: { [weak self] in guard let self else { return }; self.model?.openSyncPanel(preselect: [self.device], app: self.app) },
@@ -1120,11 +1124,10 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         guard mappingTransport.mapping.editing else { return }
         if mappingPanel == nil {
             let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 580),
-                                styleMask: [.titled, .utilityWindow], backing: .buffered, defer: false)
+                                styleMask: [.titled, .utilityWindow, .fullSizeContentView], backing: .buffered, defer: false)
             panel.title = model?.text("键位映射", "Key Mapping") ?? "Key Mapping"
             panel.isReleasedWhenClosed = false
-            panel.useContentTitlebar()
-            panel.contentView = NSHostingView(rootView: AvoMappingPanel(transport: mappingTransport, chrome: mappingChrome).background(WbColor.surface))
+            panel.installFrostedContent(NSHostingView(rootView: AvoMappingPanel(transport: mappingTransport, chrome: mappingChrome).wbWindowSurface()))
             mappingPanel = panel
         }
         if let mappingPanel { presentGamePanel(mappingPanel) }
@@ -1132,11 +1135,10 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
 
     private func openGamepad() {
         if gamepadPanel == nil {
-            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 520), styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 520), styleMask: [.titled, .closable, .utilityWindow, .fullSizeContentView], backing: .buffered, defer: false)
             panel.title = model?.text("游戏手柄", "Game Controllers") ?? "Game Controllers"
             panel.isReleasedWhenClosed = false
-            panel.useContentTitlebar()
-            panel.contentView = NSHostingView(rootView: GamepadPanel(transport: mappingTransport))
+            panel.installFrostedContent(NSHostingView(rootView: GamepadPanel(transport: mappingTransport)))
             gamepadPanelClose = NotificationCenter.default.publisher(for: NSWindow.willCloseNotification, object: panel)
                 .sink { [weak self, weak panel] _ in
                     if let panel { panel.parent?.removeChildWindow(panel) }
@@ -1321,6 +1323,11 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    var needsAttentionBeforeStop: Bool {
+        closingWithRecording || window.attachedSheet != nil || chrome.recording ||
+            mappingTransport.scriptRecording != .idle || mappingTransport.mapping.hasUnsavedChanges
+    }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if closingWithRecording || sender.attachedSheet != nil { return false }
         if mappingTransport.scriptRecording != .idle || chrome.recording {
@@ -1411,7 +1418,6 @@ private struct AvoAppWindowControls: View {
     var language: Int { transport.language }
     let native: Bool
     let back: () -> Void
-    let home: () -> Void
     let rotate: () -> Void
     let mapping: () -> Void
     let sync: () -> Void
@@ -1522,7 +1528,7 @@ private struct AvoAppWindowControls: View {
     @ViewBuilder
     func moreMenuContent(compact: Bool, includesSidebarTools: Bool) -> some View {
         if compact {
-            if includesSidebarTools { Button(t("返回", "Back", language), action: back) }
+            Button(t("返回", "Back", language), action: back)
             Button(t("键位映射", "Key Mapping", language), action: mapping)
             Button(t("同步器", "Synchronizer", language), action: sync)
             Divider()
@@ -1620,11 +1626,6 @@ private struct AvoAppToolSidebar: View {
         let language = transport.language
         return [
             [
-                PlayerSidebarTool(symbol: WbIcon.back, label: t("返回", "Back", language), action: controls.back),
-                PlayerSidebarTool(symbol: WbIcon.circle, label: t("主页", "Home", language), action: controls.home),
-                PlayerSidebarTool(symbol: WbIcon.square, label: t("最近使用", "Recents", language)) { key(187) },
-            ],
-            [
                 PlayerSidebarTool(symbol: WbIcon.power, label: t("电源", "Power", language)) { key(26) },
                 PlayerSidebarTool(symbol: WbIcon.volumeUp, label: t("音量增大", "Volume Up", language)) { key(24) },
                 PlayerSidebarTool(symbol: WbIcon.volumeDown, label: t("音量减小", "Volume Down", language)) { key(25) },
@@ -1632,7 +1633,6 @@ private struct AvoAppToolSidebar: View {
                                   enabled: !chrome.rotating, action: controls.rotate),
             ],
             [
-                controls.videoRecording,
                 PlayerSidebarTool(symbol: WbIcon.camera, label: t("截图", "Screenshot", language), action: controls.screenshot),
                 PlayerSidebarTool(symbol: WbIcon.installAPK, label: t("安装 APK", "Install APK", language), action: controls.install),
                 PlayerSidebarTool(symbol: WbIcon.folder, label: t("发送文件", "Send File", language), action: controls.send),

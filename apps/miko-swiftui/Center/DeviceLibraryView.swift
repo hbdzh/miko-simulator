@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct DeviceOverviewView: View {
     @ObservedObject var model: CenterModel
+    @ObservedObject private var blur = MikoWindowBlur.shared
     let device: Device
     @State private var showAllApps = false
     @State private var advancedExpanded = false
@@ -70,7 +71,7 @@ struct DeviceOverviewView: View {
                                   symbol: "circle.fill", color: statusTone.color)
                     Text(device.androidVersionShort).font(.system(size: 12, weight: .medium))
                         .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Color.primary.opacity(0.05), in: Capsule())
+                        .background(Color.primary.opacity(blur.isEnabled ? 0.08 : 0.05), in: Capsule())
                     if device.root.mode != "none" {
                         overviewBadge(rootBadgeText, symbol: "checkmark.seal", color: .purple)
                     }
@@ -89,7 +90,9 @@ struct DeviceOverviewView: View {
                         model.openAdvanced(device.id, name: device.name)
                     }.buttonStyle(WbPillButtonStyle()).controlSize(.regular)
                     EngineActionsButton(model: model, device: device)
-                        .frame(width: 34, height: 32)
+                        .frame(width: 30, height: 28)
+                        .background(Color.primary.opacity(blur.isEnabled ? 0.07 : 0.045),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }.padding(.top, 4)
             }.frame(maxWidth: .infinity, alignment: .leading)
 
@@ -117,11 +120,11 @@ struct DeviceOverviewView: View {
         switch model.isStartingDevice(device.id) ? .cancelStart : DeviceOverviewPrimaryAction(state: device.status.state) {
         case .stop:
             Button(t("停止", "Stop"), systemImage: "stop") { model.stop(device.id) }
-                .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
+                .buttonStyle(WbPillButtonStyle(prominent: true)).controlSize(.regular)
                 .disabled(model.busy.contains(device.id))
         case .start:
             Button(t("启动", "Start"), systemImage: "play") { model.start(device.id) }
-                .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
+                .buttonStyle(WbPillButtonStyle(prominent: true)).controlSize(.regular)
                 .disabled(model.busy.contains(device.id))
         case .cancelStart:
             Button(t("取消启动", "Cancel start")) { model.stop(device.id) }
@@ -138,7 +141,7 @@ struct DeviceOverviewView: View {
                     Button(t("共享文件夹", "Shared folder"), systemImage: "folder") {
                         let manager = model.engineManagementWindow?.window
                         model.openSharedFolder(device.id, relativeTo: manager?.attachedSheet ?? manager)
-                    }
+                    }.buttonStyle(WbPillButtonStyle())
                     Spacer()
                 }
                 if device.running || model.recording.contains(device.id) { mediaActions }
@@ -207,8 +210,9 @@ struct DeviceOverviewView: View {
         .accessibilityIdentifier("overview-installed-apps")
     }
     private var appsGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 20)], spacing: 0) {
-            ForEach(showAllApps ? filteredApps : Array(filteredApps.prefix(6))) { app in
+        let displayed = showAllApps ? filteredApps : Array(filteredApps.prefix(6))
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 20)], spacing: 0) {
+            ForEach(Array(displayed.enumerated()), id: \.element.id) { index, app in
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         WbAppIcon(symbol: WbIcon.appEmpty, imagePath: app.icon, size: 36)
@@ -227,7 +231,7 @@ struct DeviceOverviewView: View {
                             Label(t("管理 \(app.name)", "Manage \(app.name)"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)
                         }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(model.busy.contains(device.id))
                     }.padding(.vertical, 10)
-                    Divider()
+                    if index < displayed.count - 1 { WbDivider() }
                 }
             }
         }
@@ -269,19 +273,19 @@ struct DeviceOverviewView: View {
     private var deviceInformationCard: some View {
         OverviewInfoCard(title: t("引擎信息", "Engine information"), compact: true) {
             infoRow("Android", device.androidVersion)
-            Divider()
+            WbDivider()
             infoRow("CPU", t("\(hardware.cores) 核", "\(hardware.cores) cores"))
-            Divider()
+            WbDivider()
             infoRow(t("内存", "RAM"), hardware.memoryGB)
-            Divider()
+            WbDivider()
             infoRow(t("分辨率", "Resolution"), "\(hardware.width) × \(hardware.height)")
-            Divider()
+            WbDivider()
             infoRow("DPI", hardware.density)
-            Divider()
+            WbDivider()
             infoRow(t("磁盘占用", "Disk usage"), details?.disk_usage.map {
                 ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .file)
             } ?? "—")
-            Divider()
+            WbDivider()
             DeviceAdvancedInformation(model: model, device: device, isExpanded: $advancedExpanded)
             if advancedExpanded { sessionSection }
         }
@@ -325,7 +329,9 @@ private struct OverviewInfoCard<Content: View>: View {
             if !title.isEmpty { Text(title).font(.system(size: 13, weight: .semibold)).padding(.bottom, 4) }
             content()
         }
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .topLeading)
+        .modifier(WbCardMaterial(radius: 12))
     }
 }
 

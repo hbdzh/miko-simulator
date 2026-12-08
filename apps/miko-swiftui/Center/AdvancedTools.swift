@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 
 struct AdvancedToolsView: View {
     @ObservedObject var model: CenterModel
+    @ObservedObject private var blur = MikoWindowBlur.shared
     let id: String
     @StateObject private var selection: DeviceToolsSelection
     private let onClose: () -> Void
@@ -246,10 +247,10 @@ struct AdvancedToolsView: View {
                         }
                     }
                 }
-            }.frame(height: 0)
+            }
         } navigation: {
             NativeSearchField(text: $toolSearch, placeholder: t("筛选工具", "Filter tools"), identifier: "device-tool-filter")
-                .frame(height: 26).padding(.bottom, 8)
+                .frame(height: 30).padding(.bottom, 8)
             navigation
         } detail: {
             VStack(spacing: 0) {
@@ -277,10 +278,9 @@ struct AdvancedToolsView: View {
             }
         }
         .tint(WbColor.accent)
-        .background(WbColor.surface)
         .preferredColorScheme(model.colorScheme)
         .controlSize(.regular)
-        .textFieldStyle(.roundedBorder)
+        .textFieldStyle(WbTextFieldStyle())
         .environment(\.locale,Locale(identifier:model.language == 0 ? "en" : "zh-Hans"))
         .onAppear { loadInitialState(); updateCloseAction() }
         .onChange(of: toolSearch) {
@@ -662,7 +662,7 @@ struct AdvancedToolsView: View {
                 DeviceToolPageGroup {
                     HStack(spacing: WbSpace.md) {
                         Button(t("地图选点…", "Pick on map…"), systemImage: "map", action: openMap)
-                            .buttonStyle(.bordered).disabled(reads.contains("gps.get"))
+                            .buttonStyle(WbPillButtonStyle()).disabled(reads.contains("gps.get"))
                         Button(t("地图服务设置…", "Map Service Settings…")) {
                             model.settingsCategory = 5
                             model.present(.settings)
@@ -1165,8 +1165,9 @@ struct AdvancedToolsView: View {
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .frame(minHeight: 180, maxHeight: 300)
-                .background(WbColor.raised, in: RoundedRectangle(cornerRadius: WbRadius.sm))
-                .overlay(RoundedRectangle(cornerRadius: WbRadius.sm).stroke(WbColor.borderSubtle))
+                .background(blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.06)) : AnyShapeStyle(WbColor.raised),
+                            in: RoundedRectangle(cornerRadius: WbRadius.sm))
+                .overlay(RoundedRectangle(cornerRadius: WbRadius.sm).stroke(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderSubtle))
                 .accessibilityLabel(t("引擎剪贴板内容", "Engine clipboard contents"))
             DeviceToolActions {
                 Button(t("写入引擎剪贴板", "Write engine clipboard")) { call("clipboard.set", ["text": clipboard]) }

@@ -123,6 +123,7 @@ private struct FlowDraftFile: Codable {
 
 struct FlowEditorView: View {
     @ObservedObject var model: CenterModel
+    @ObservedObject private var blur = MikoWindowBlur.shared
     let initialDevices: Set<String>
     var closeActions: FlowEditorCloseActions? = nil
     @State private var savedName: String
@@ -173,17 +174,20 @@ struct FlowEditorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspaceTitlebar { toolbar }.frame(height: 0)
+            WorkspaceTitlebar { toolbar }
+            WbDivider()
             HStack(spacing: 0) {
                 canvas.disabled(saving)
                 if showRunSidebar {
-                    Divider()
-                    runSidebar.frame(width: 258)
+                    WbDivider().frame(width: 1)
+                    runSidebar.frame(width: 272)
                 }
             }
         }
         .frame(minWidth: 780, minHeight: 620)
-        .background(WbColor.surface)
+        .wbWindowSurface(ignoreSafeArea: false)
+        .ignoresSafeArea(.container, edges: .top)
+        .textFieldStyle(WbTextFieldStyle())
         .tint(WbColor.accent)
         .onAppear { selected = initialDevices.intersection(Set(running.map(\.id))); refresh(); updateCloseAction() }
         .onChange(of: dirty) { _ in updateCloseAction() }
@@ -196,28 +200,63 @@ struct FlowEditorView: View {
 
     private var toolbar: some View {
         HStack(spacing: 10) {
+            Text(t("自动化流程", "Workflows"))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(WbColor.textPrimary)
+                .fixedSize()
             TextField(t("流程名称", "Workflow name"), text: $name)
-                .textFieldStyle(.roundedBorder).frame(minWidth: 115, idealWidth: 205, maxWidth: 240).disabled(saving)
+                .textFieldStyle(WbTextFieldStyle()).frame(minWidth: 120, idealWidth: 170, maxWidth: 210).disabled(saving)
                 .accessibilityLabel(t("流程名称", "Workflow name"))
             if fileIsDraft {
-                Text(t("草稿", "Draft")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Text(t("草稿", "Draft"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(WbColor.textSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.07), in: Capsule())
+            }
+            if dirty {
+                Text(t("未保存", "Unsaved"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(WbColor.warning)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(WbColor.warning.opacity(0.14), in: Capsule())
             }
             Spacer(minLength: 8)
-            if dirty { Text(t("未保存", "Unsaved")).font(.caption).foregroundStyle(.secondary) }
             Button(t("打开", "Open")) { confirmDraft(then: open) }.buttonStyle(WbPillButtonStyle()).disabled(saving)
             Button(t("保存", "Save")) { save() }
                 .buttonStyle(WbPillButtonStyle()).keyboardShortcut("s").disabled(saving)
             if fileIsDraft, !incomplete, !nodes.isEmpty {
                 Button(t("保存为可执行流程…", "Save as Executable Workflow…"), action: exportDraft)
-                    .buttonStyle(.bordered).disabled(saving || validating)
+                    .buttonStyle(WbPillButtonStyle()).disabled(saving || validating)
             }
-            Menu(t("文件操作", "File Actions")) {
+            Menu {
                 Button(t("另存为…", "Save As…")) { save(asCopy: true) }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                 Button(t("保存草稿…", "Save Draft…")) { save(asCopy: !fileIsDraft, draft: true) }
-            }.fixedSize().disabled(saving)
+            } label: {
+                Text(t("文件操作", "File Actions"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WbColor.textPrimary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.08)) : AnyShapeStyle(WbColor.control),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderSubtle, lineWidth: 0.5)
+                    )
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.visible)
+            .tint(WbColor.textPrimary)
+            .fixedSize()
+            .disabled(saving)
             Button {
-                showRunSidebar.toggle()
+                withAnimation(.easeInOut(duration: 0.16)) { showRunSidebar.toggle() }
             } label: {
                 Label(t("运行与调试", "Run & Debug"), systemImage: "sidebar.right").labelStyle(.iconOnly)
             }.buttonStyle(WbPillButtonStyle()).help(showRunSidebar ? t("收起运行栏", "Hide run sidebar") : t("显示运行栏", "Show run sidebar"))
@@ -228,11 +267,15 @@ struct FlowEditorView: View {
     private var canvas: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(t("流程节点", "Workflow nodes") + " (\(nodes.count))").font(.headline)
+                Text(t("流程节点", "Workflow nodes") + " (\(nodes.count))")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(WbColor.textPrimary)
                 Spacer()
-                Button { nodes.append(FlowDraftNode()) } label: {
-                    Label(t("添加节点", "Add node"), systemImage: "plus")
-                }.buttonStyle(.borderedProminent)
+                if !nodes.isEmpty {
+                    Button { nodes.append(FlowDraftNode()) } label: {
+                        Label(t("添加节点", "Add node"), systemImage: "plus")
+                    }.buttonStyle(WbPillButtonStyle(prominent: true))
+                }
             }
             if !message.isEmpty {
                 Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -242,15 +285,8 @@ struct FlowEditorView: View {
                     .font(.caption).foregroundStyle(WbColor.negative)
             }
             if nodes.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "point.3.connected.trianglepath.dotted")
-                        .font(.system(size: 28)).foregroundStyle(.tertiary)
-                    Button(t("添加第一个节点", "Add First Node")) { nodes.append(FlowDraftNode()) }.buttonStyle(.borderedProminent)
-                    Text(t("按顺序编排界面识别与自动化动作", "Arrange recognition and automation actions in order"))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyCanvasCard
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -271,50 +307,134 @@ struct FlowEditorView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private var emptyCanvasCard: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "point.3.connected.trianglepath.dotted")
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(WbColor.accentText)
+                .frame(width: 58, height: 58)
+                .background(
+                    blur.isEnabled ? AnyShapeStyle(WbColor.accent.opacity(0.16)) : AnyShapeStyle(WbColor.accentContainer),
+                    in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                )
+            VStack(spacing: 5) {
+                Text(t("开始编排自动化流程", "Build your automation workflow"))
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(WbColor.textPrimary)
+                Text(t("按顺序组合点击、输入、等待或控件识别节点，并一键在多台引擎上调试运行。",
+                       "Chain taps, text input, waits, and UI checks in order, then run across selected engines."))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(WbColor.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+            }
+            Button {
+                nodes.append(FlowDraftNode())
+            } label: {
+                Label(t("添加第一个节点", "Add First Node"), systemImage: "plus")
+            }
+            .buttonStyle(WbPillButtonStyle(prominent: true))
+            .padding(.top, 2)
+            HStack(spacing: 6) {
+                Text(t("快速插入：", "Quick start:"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(WbColor.textTertiary)
+                quickNodeButton("tap", t("点击坐标", "Tap"))
+                quickNodeButton("swipe", t("滑动", "Swipe"))
+                quickNodeButton("text", t("输入文本", "Text"))
+                quickNodeButton("tap_element", t("识别元素", "UI Element"))
+                quickNodeButton("script", t("录制脚本", "Recording"))
+            }
+            .padding(.top, 2)
+        }
+        .padding(28)
+        .frame(maxWidth: 460)
+        .modifier(WbCardMaterial(radius: 16))
+    }
+
+    private func quickNodeButton(_ type: String, _ title: String) -> some View {
+        Button(title) {
+            nodes.append(FlowDraftNode(type: type))
+        }
+        .buttonStyle(WbPillButtonStyle())
+        .controlSize(.small)
+    }
+
     private var runSidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let boxFill: AnyShapeStyle = blur.isEnabled
+            ? AnyShapeStyle(Color.primary.opacity(0.05))
+            : AnyShapeStyle(Color.primary.opacity(0.035))
+        let boxBorder = blur.isEnabled ? Color.primary.opacity(0.12) : WbColor.borderSubtle
+        return VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text(t("运行与调试", "Run and debug")).font(.headline)
+                    Text(t("运行与调试", "Run and debug"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(WbColor.textPrimary)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(t("目标引擎", "Target engines")).font(.subheadline.weight(.semibold))
+                        Text(t("目标引擎", "Target engines"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(WbColor.textSecondary)
                         VStack(alignment: .leading, spacing: 0) {
                             if running.isEmpty && runTargets.isEmpty {
-                                Text(t("暂无运行中的引擎", "No running engines"))
-                                    .font(.caption).foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, minHeight: 62)
+                                VStack(spacing: 8) {
+                                    Text(t("暂无运行中的引擎", "No running engines"))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(WbColor.textSecondary)
+                                    Button(t("打开引擎管理…", "Open Engines…")) {
+                                        model.showAllDevices()
+                                    }
+                                    .buttonStyle(WbPillButtonStyle())
+                                    .controlSize(.small)
+                                }
+                                .padding(.vertical, 14)
+                                .frame(maxWidth: .infinity)
                             } else {
                                 ForEach(Array(displayedTargets.enumerated()), id: \.element.id) { index, device in
-                                    if index > 0 { Divider() }
+                                    if index > 0 { WbDivider() }
                                     deviceRow(device)
                                 }
                             }
                         }
+                        .background(boxFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(boxBorder, lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        )
                     }
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(t("调试选项", "Debug options")).font(.subheadline.weight(.semibold))
+                        Text(t("调试选项", "Debug options"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(WbColor.textSecondary)
                         VStack(spacing: 0) {
                             HStack {
                                 Text(t("启动后暂停（单步调试）", "Start paused for stepping"))
                                 Spacer(minLength: 8)
                                 Toggle(t("启动后暂停（单步调试）", "Start paused for stepping"), isOn: $paused)
                                     .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                            }.padding(.horizontal, 12).frame(minHeight: 42)
-                            Divider()
+                            }.padding(.horizontal, 12).frame(minHeight: 40)
+                            WbDivider()
                             HStack {
                                 Text(t("为每个节点保存截图", "Save screenshot per node"))
                                 Spacer(minLength: 8)
                                 Toggle(t("为每个节点保存截图", "Save screenshot per node"), isOn: $screenshots)
                                     .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                            }.padding(.horizontal, 12).frame(minHeight: 42)
+                            }.padding(.horizontal, 12).frame(minHeight: 40)
                         }
                         .font(.system(size: 12))
+                        .background(boxFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(boxBorder, lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        )
                     }
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            Divider()
+            WbDivider()
             VStack(alignment: .leading, spacing: 8) {
                 if !outcomes.isEmpty {
                     let successes = outcomes.values.filter(\.success).count
@@ -326,12 +446,12 @@ struct FlowEditorView: View {
                     Label(t("运行所选引擎", "Run on selected engines") + " (\(selectedRunning.count))", systemImage: "play.fill")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+                .buttonStyle(WbPillButtonStyle(prominent: true))
                 .disabled(selectedRunning.isEmpty || nodes.isEmpty || saving || validating || runTargets.count != outcomes.count)
             }.padding(16)
         }
         .frame(maxHeight: .infinity)
-        .background(WbColor.chrome)
+        .background(blur.isEnabled ? Color.clear : WbColor.chrome)
     }
 
     private func deviceRow(_ device: Device) -> some View {
@@ -555,6 +675,7 @@ struct FlowEditorView: View {
 
 private struct FlowNodesEditor: View {
     @ObservedObject var model: CenterModel
+    @ObservedObject private var blur = MikoWindowBlur.shared
     @Binding var nodes: [FlowDraftNode]
     let device: String?
     let recordings: Result<[PlayerScriptSummary], Error>?
@@ -571,7 +692,10 @@ private struct FlowNodesEditor: View {
                         Text("\(index + 1)")
                             .font(.system(size: 11, weight: .semibold))
                             .frame(width: 24, height: 24)
-                            .background(WbColor.accentContainer, in: Circle())
+                            .background(
+                                blur.isEnabled ? AnyShapeStyle(WbColor.accent.opacity(0.16)) : AnyShapeStyle(WbColor.accentContainer),
+                                in: Circle()
+                            )
                             .foregroundStyle(WbColor.accentText)
                         if node.id != nodes.last?.id {
                             Rectangle().fill(Color.secondary.opacity(0.25)).frame(width: 1)
@@ -664,8 +788,8 @@ private struct FlowNodeEditor: View {
                 }
             }
         }
-        .padding(10)
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(WbColor.borderSubtle))
+        .padding(12)
+        .modifier(WbCardMaterial(radius: 12))
         .sheet(isPresented:$capture) { FlowTemplateCapture(model:model,device:device,path:$node.template) }
     }
     @ViewBuilder private var recordingPicker: some View {
@@ -673,12 +797,15 @@ private struct FlowNodeEditor: View {
             Text(t("选择目标引擎后可从录制库选取脚本。", "Select a target engine to pick a recording."))
                 .font(.caption).foregroundStyle(.secondary)
         } else if let device {
-            Button(t("打开操作录制库…", "Open Operation Recordings…")) {
-                model.openGame(device, onOpen: { player in
-                    player.chrome.scripts.present(transport: player.transport, perform: player.chrome.scriptAction)
-                })
+            HStack(spacing: 8) {
+                Button(t("打开操作录制库…", "Open Operation Recordings…")) {
+                    model.openGame(device, onOpen: { player in
+                        player.chrome.scripts.present(transport: player.transport, perform: player.chrome.scriptAction)
+                    })
+                }.buttonStyle(WbPillButtonStyle()).controlSize(.small)
+                Button(t("刷新录制列表", "Refresh Recordings"), action: reloadRecordings)
+                    .buttonStyle(WbPillButtonStyle()).controlSize(.small)
             }
-            Button(t("刷新录制列表", "Refresh Recordings"), action: reloadRecordings)
             switch recordings {
             case nil:
                 ProgressView(t("正在读取录制脚本…", "Loading recordings…")).controlSize(.small)
@@ -720,8 +847,8 @@ private struct FlowNodeEditor: View {
                     Button(t("选取…","Choose…")) {
                         let panel=NSOpenPanel(); panel.allowedContentTypes=[.png]
                         if panel.runOwnedModal() == .OK, let url=panel.url { node.template=url.path }
-                    }
-                    Button(t("截取…","Capture…")) { capture=true }.disabled(device == nil)
+                    }.buttonStyle(WbPillButtonStyle()).controlSize(.small)
+                    Button(t("截取…","Capture…")) { capture=true }.buttonStyle(WbPillButtonStyle()).controlSize(.small).disabled(device == nil)
                 }
                 field(t("匹配阈值 0–1","Threshold 0–1"),$node.threshold)
             }
@@ -803,7 +930,7 @@ final class FlowEditorWindowController: NSWindowController, NSWindowDelegate {
     init(model: CenterModel, initialDevices: Set<String>) {
         self.model = model
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 700),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.title = model.text("自动化流程", "Automation Workflows")
         window.isReleasedWhenClosed = false

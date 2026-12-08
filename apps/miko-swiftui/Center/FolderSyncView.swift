@@ -131,7 +131,7 @@ struct FolderSyncView: View {
           .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(WbColor.surface)
+        .wbWindowSurface()
         .tint(WbColor.accent)
         .sheet(isPresented: $configuringSync) { syncSetup }
         .onAppear { load(); loadShare() }
@@ -196,7 +196,7 @@ struct FolderSyncView: View {
                         HStack(spacing: WbSpace.xs) {
                             TextField("", text: $remotePath, prompt: Text(defaultRemotePath))
                                 .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
+                                .textFieldStyle(WbTextFieldStyle())
                                 .font(.system(size: 12, design: .monospaced))
                                 .frame(width: 200)
                             Button(t("默认", "Default")) {

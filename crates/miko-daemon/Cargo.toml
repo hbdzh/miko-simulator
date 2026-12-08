@@ -10,6 +10,8 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
 tempfile.workspace = true
 miko-core.workspace = true
 miko-sdk.workspace = true
@@ -26,6 +28,7 @@ serde_json.workspace = true
 schemars.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+regex.workspace = true
 roxmltree.workspace = true
 zip.workspace = true
 tracing.workspace = true

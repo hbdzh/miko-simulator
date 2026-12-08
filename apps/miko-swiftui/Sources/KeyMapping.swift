@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
+import MikoInput
 import Combine
 
 enum MappingKey {
@@ -106,7 +107,11 @@ struct MappingPathStep {
     let sendMove: Bool
 
     init(binding: MappingBinding, elapsedMs: Double, previousX: Double, previousY: Double) {
-        let point = binding.pathPosition(elapsedMs: elapsedMs)
+        self.init(path: binding.runtimePath, elapsedMs: elapsedMs, previousX: previousX, previousY: previousY)
+    }
+
+    init(path: MappingPath, elapsedMs: Double, previousX: Double, previousY: Double) {
+        let point = path.position(at: elapsedMs)
         x = point.x; y = point.y; finished = point.finished
         sendMove = point.x != previousX || point.y != previousY
     }
@@ -210,28 +215,21 @@ struct MappingAimState {
     }
 
     mutating func move(dx: Double, dy: Double, width: Double, height: Double) {
-        guard width > 0, height > 0 else { return }
-        var sx = (x - originX) * width + dx * sensitivity
-        var sy = (y - originY) * height + dy * sensitivity
-        let limit = min(width, height) * radius
-        let distance = hypot(sx, sy)
-        if distance > limit && distance > 0 { sx *= limit / distance; sy *= limit / distance }
-        x = min(1, max(0, originX + sx / width))
-        y = min(1, max(0, originY + sy / height))
+        let next = miko_aim_move(MikoXY(x: originX, y: originY), MikoXY(x: x, y: y),
+                                 MikoXY(x: dx, y: dy), MikoXY(x: width, y: height), sensitivity, radius)
+        x = next.x
+        y = next.y
     }
 
     func atLimit(width: Double, height: Double) -> Bool {
-        guard width > 0, height > 0 else { return false }
-        return hypot((x - originX) * width, (y - originY) * height) >= min(width, height) * radius * 0.98
+        miko_aim_limit(MikoXY(x: originX, y: originY), MikoXY(x: x, y: y), MikoXY(x: width, y: height), radius)
     }
 }
 
-enum MappingPressDecision: Equatable {
-    case start, stop, ignore
+enum MappingPressDecision: Int32 {
+    case ignore = 0, start = 1, stop = 2
     static func decide(action: MappingAction, active: Bool, physicalDown: Bool, isRepeat: Bool) -> Self {
-        if physicalDown || isRepeat { return .ignore }
-        if !active { return .start }
-        return action == .swipe || action == .gesture ? .ignore : .stop
+        Self(rawValue: miko_mapping_press(action == .swipe || action == .gesture, active, physicalDown, isRepeat)) ?? .ignore
     }
 }
 
@@ -246,13 +244,13 @@ struct MappingTracePoint: Codable, Equatable {
 struct MappingRepeatCycle {
     private(set) var isDown = true
     mutating func advance() -> Bool {
-        isDown.toggle()
+        isDown = miko_repeat_step(isDown, false).down
         return isDown
     }
     mutating func stopNeedsUp() -> Bool {
-        let result = isDown
-        isDown = false
-        return result
+        let step = miko_repeat_step(isDown, true)
+        isDown = step.down
+        return step.release
     }
 }
 
@@ -319,22 +317,29 @@ struct MappingBinding: Codable, Equatable {
         }
     }
 
-    /// Interpolates recorded points on the normalized display at elapsed time.
+    var runtimePath: MappingPath { MappingPath(binding: self) }
+
     func pathPosition(elapsedMs: Double) -> (x: Double, y: Double, finished: Bool) {
-        if action == .gesture, let first = trace.first, let last = trace.last {
-            if elapsedMs >= Double(last.tMs) { return (last.x, last.y, true) }
-            var previous = first
-            for point in trace.dropFirst() {
-                if elapsedMs <= Double(point.tMs), point.tMs > previous.tMs {
-                    let progress = max(0, min(1, (elapsedMs - Double(previous.tMs)) / Double(point.tMs - previous.tMs)))
-                    return (previous.x + (point.x - previous.x) * progress, previous.y + (point.y - previous.y) * progress, false)
-                }
-                previous = point
-            }
-            return (last.x, last.y, false)
+        runtimePath.position(at: elapsedMs)
+    }
+}
+
+// Prepare the C buffer once per gesture and borrow it for each animation tick.
+struct MappingPath {
+    private let points: [MikoTimedPoint]
+
+    init(binding: MappingBinding) {
+        if binding.action == .gesture, !binding.trace.isEmpty {
+            points = binding.trace.map { MikoTimedPoint(position: MikoXY(x: $0.x, y: $0.y), time_ms: Double($0.tMs)) }
+        } else {
+            points = [MikoTimedPoint(position: MikoXY(x: binding.x, y: binding.y), time_ms: 0),
+                      MikoTimedPoint(position: MikoXY(x: binding.endX, y: binding.endY), time_ms: Double(max(1, binding.durationMs)))]
         }
-        let progress = max(0, min(1, elapsedMs / Double(max(1, durationMs))))
-        return (x + (endX - x) * progress, y + (endY - y) * progress, progress >= 1)
+    }
+
+    func position(at elapsed: Double) -> (x: Double, y: Double, finished: Bool) {
+        let sample = points.withUnsafeBufferPointer { miko_path_sample($0.baseAddress, $0.count, elapsed) }
+        return (sample.position.x, sample.position.y, sample.finished)
     }
 }
 
@@ -367,22 +372,16 @@ struct JoystickBinding: Codable, Equatable {
     func target(for held: Set<JoystickDirection>, aspectWidthOverHeight aspect: Double) -> (x: Double, y: Double) {
         let dx = (held.contains(.right) ? 1.0 : 0.0) - (held.contains(.left) ? 1.0 : 0.0)
         let dy = (held.contains(.down) ? 1.0 : 0.0) - (held.contains(.up) ? 1.0 : 0.0)
-        guard dx != 0 || dy != 0, aspect.isFinite, aspect > 0 else { return (x, y) }
-        let length = hypot(dx, dy)
-        let ux = dx / length
-        let uy = dy / length
-        let rx = aspect >= 1 ? radius / aspect : radius
-        let ry = aspect >= 1 ? radius : radius * aspect
-        return (min(1, max(0, x + ux * rx)), min(1, max(0, y + uy * ry)))
+        return target(dx: dx, dy: dy, aspect: aspect)
     }
 
     func analogTarget(x dx: Double, y dy: Double, aspectWidthOverHeight aspect: Double) -> (x: Double, y: Double) {
-        guard dx.isFinite, dy.isFinite, aspect.isFinite, aspect > 0 else { return (x, y) }
-        let magnitude = hypot(dx, dy)
-        let scale = magnitude > 1 ? 1 / magnitude : 1
-        let rx = aspect >= 1 ? radius / aspect : radius
-        let ry = aspect >= 1 ? radius : radius * aspect
-        return (min(1, max(0, x + dx * scale * rx)), min(1, max(0, y - dy * scale * ry)))
+        target(dx: dx, dy: -dy, aspect: aspect)
+    }
+
+    private func target(dx: Double, dy: Double, aspect: Double) -> (x: Double, y: Double) {
+        let next = miko_stick_target(MikoXY(x: x, y: y), MikoXY(x: dx, y: dy), radius, aspect)
+        return (next.x, next.y)
     }
 }
 

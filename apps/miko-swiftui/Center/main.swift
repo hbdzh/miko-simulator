@@ -91,13 +91,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             appearanceSubscription = model.$appearance.removeDuplicates().sink { mode in
                 NSApp.appearance = CenterModel.appearanceOverride(for: mode)
             }
-            let window = NSWindow(contentRect:NSRect(x:0,y:0,width:1024,height:650),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+            let window = NSWindow(contentRect:NSRect(x:0,y:0,width:1024,height:650),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
             // Keep the native resize limit consistent with CenterView's minimum layout.
             window.contentMinSize = NSSize(width:800,height:550)
             window.title = model.text("miko 模拟器 · 应用中心", "miko simulator · App Center")
-            window.titlebarAppearsTransparent = true; window.titlebarSeparatorStyle = .none; window.backgroundColor = NSColor(WbColor.surface); window.delegate = self
+            window.delegate = self
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView:CenterView(model:model)); self.window = window
+            window.installFrostedContent(NSHostingView(rootView:CenterView(model:model))); self.window = window
             menuController = CenterMenuController(model:model, presenter:self)
             menuController?.install()
             menuController?.installStatusItem()

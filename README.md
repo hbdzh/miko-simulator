@@ -4,42 +4,52 @@
 
 # miko 模拟器
 
-**在 Mac 上运行和管理 Android 设备。**
+**面向 Apple Silicon Mac 的轻量开源 Android 模拟器与多开管理工具。**
 
-miko simulator 是面向 Apple Silicon Mac 的开源 Android 模拟器管理工具。
+基于 Apple `Hypervisor.framework`（Avo VMM）与 `Metal`（`gfxstream` + `MoltenVK`）构建原生桌面体验，支持应用库直达、应用分身多开、多设备同步与 AI 自动化控制。
 
 <p>
-  <img alt="Apple Silicon" src="https://img.shields.io/badge/Apple%20Silicon-macOS-343A40?style=flat-square&logo=apple&logoColor=white">
+  <a href="https://github.com/hbdzh/miko-simulator/releases"><img alt="Release" src="https://img.shields.io/github/v/release/hbdzh/miko-simulator?style=flat-square&color=9D4A3D"></a>
+  <img alt="Apple Silicon" src="https://img.shields.io/badge/Apple%20Silicon-macOS%2015%2B-343A40?style=flat-square&logo=apple&logoColor=white">
   <img alt="SwiftUI" src="https://img.shields.io/badge/Desktop-SwiftUI-46556B?style=flat-square">
   <img alt="Rust" src="https://img.shields.io/badge/Core-Rust-46556B?style=flat-square&logo=rust&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/AI-MCP-46556B?style=flat-square">
 </p>
 
-[功能介绍](#功能介绍) · [安装与使用](#安装与使用) · [AI 与自动化](#ai-与自动化) · [文档](#文档)
+[功能亮点](#功能亮点) · [安装与使用](#安装与使用) · [AI 与自动化](#ai-与自动化) · [从源码编译](#从源码编译) · [文档](#文档)
 
 </div>
 
-## 功能介绍
+## 功能亮点
 
-在设备中心导入 Cuttlefish arm64 镜像，按名称启动或停止 Android 设备。每台设备有独立的 Avo 进程、ADB 端点和可写磁盘。磁盘通过 APFS 写时复制创建，多台设备复用同一份原始镜像数据。
-
-播放器通过 Metal 显示 Android 画面，支持键位映射、连点、手势和手柄。点击播放器的「同步」可把这台设备的输入转发给其他运行中的设备。关闭播放器后，设备仍可供 CLI、MCP 和界面流程使用。
-
-可以用界面控件树或图像模板定位元素，回放已有操作脚本，调试并保存逐节点截图。应用和文件操作通过 ADB 完成。
+- **应用库直达与独立应用窗口**：打开即见已安装应用，可直接搜索、收藏、拖入 APK 安装或启动独立 Mac 应用窗口，支持应用分身数据隔离、Mac 剪贴板互通与屏幕实时翻译。
+- **高性能 Avo 引擎与 APFS 秒级克隆**：每台引擎运行独立的 `avo-vmm` 进程与 `adb` 端点，共享同一份 Cuttlefish arm64 系统镜像并以 APFS 写时复制（`clonefile`）隔离写入层，多开克隆几乎不占额外磁盘空间。
+- **Metal 渲染与完整外设操控**：共享内存经 `IOSurface` + `Metal` 低延迟渲染；内置键位映射、连点宏、手势录制、原生手柄接入以及跨引擎多开输入同步器。
+- **集中式引擎管理与工具箱**：统一管理多台引擎的 CPU/内存/分辨率配置、系统状态监控、前后摄像头图片/视频输入、GPS 路线模拟、网络环境模拟、共享目录同步与按设备控制的 Magisk Root。
+- **原生桌面外观与后台常驻**：支持浅色、深色与「窗口模糊透明」毛玻璃外观，配备菜单栏快捷控制面板；关闭应用窗口后引擎仍可在后台持续运行，供 CLI、MCP 与自动化流程调用。
 
 ## 安装与使用
 
-需要 **Apple Silicon Mac、macOS 15 或更高版本、APFS 数据卷**。
+运行环境要求：**Apple Silicon Mac、macOS 15 或更高版本、APFS 数据卷**。
 
-1. 准备已解包的 Cuttlefish arm64 镜像。
-2. 从 [GitHub Releases](https://github.com/hbdzh/miko-simulator/releases) 下载与你要使用的版本对应的 DMG。
-3. 打开 miko 模拟器，选择「设备 → 新建设备…」，输入设备名及镜像位置。
+从 [GitHub Releases](https://github.com/hbdzh/miko-simulator/releases) 下载对应版本的 DMG：
 
-macOS 应用内置 avo-vmm、gfxstream、MoltenVK 和 adb，并提供 CLI、daemon 与 MCP。Cuttlefish 系统镜像由用户单独提供。设备配置和写层默认位于 `~/Library/Application Support/miko/avo`，旧版 AVD 数据保留在原位置。
+| 发行版本 | 文件名示例 | 适用场景 |
+| --- | --- | --- |
+| **标准轻量版** | `miko-simulator-0.15.0-arm64.dmg` | 体积轻巧，首次创建引擎时按需联网下载或本地导入 Cuttlefish arm64 镜像 |
+| **内置镜像离线版** | `miko-simulator-0.15.0-android15-arm64.dmg` | 随包内置经校验的官方 AOSP Android 15 arm64 镜像（build `13455678`），可免下载离线安装 |
+
+1. 打开下载的 `.dmg`，将 **miko simulator.app** 拖入「应用程序」目录。
+2. 当前公开发行版使用 ad-hoc 签名；首次打开如遇 macOS 安全提示，请前往「系统设置 → 隐私与安全性」点击「仍要打开」。
+3. 启动后按引导完成内置或在线 Android 15 镜像配置，即可创建引擎并安装运行 Android 应用。
+
+> 应用包内已内置 `avo-vmm`、`gfxstream`、`MoltenVK` 与 `adb`，并提供 `miko` CLI、后台 `daemon` 与 `mcp` 服务，无需额外配置 Android Studio。默认数据目录位于 `~/Library/Application Support/miko/avo`。
 
 ## AI 与自动化
 
-在「设置」中复制 MCP stdio 配置，或使用 [MCP 使用指南](docs/mcp.md) 配置客户端。CLI 命令见 [命令行指南](docs/cli.md)，可在播放器关闭后运行 [界面流程](docs/ui-workflows.md)。
+- **自动化流程编辑器**：内置可视化的界面状态流程编辑器，支持界面控件树（UI Tree）与图像模板定位、逐节点截图调试以及无窗口后台运行（[界面流程指南](docs/ui-workflows.md)）。
+- **MCP 智能体接入**：在「设置 → 智能体」中一键复制或配置 Codex / WorkBuddy 等客户端的 MCP stdio 接入参数（[MCP 使用指南](docs/mcp.md)）。
+- **命令行工具**：通过 `miko` CLI 管理引擎、传输文件、执行输入与自动化任务（[命令行指南](docs/cli.md)）。
 
 ## 从源码编译
 
@@ -48,22 +58,26 @@ bash apps/miko-swiftui/build-center.sh
 cargo xtask release --rehearsal
 ```
 
-开发环境、本地验证及打包输入见 [贡献指南](CONTRIBUTING.md)和 [macOS 打包说明](packaging/macos/README.md)。
+构建完整发行版（含双版本 DMG 与环境要求）见 [贡献指南](CONTRIBUTING.md) 和 [macOS 打包说明](packaging/macos/README.md)。
 
 ## 文档
 
-[文档总览](docs/README.md) · [设备中心](docs/device-center.md) · [命令行](docs/cli.md) · [MCP](docs/mcp.md) · [控制协议](docs/control-protocol.md) · [贡献指南](CONTRIBUTING.md)
+[文档总览](docs/README.md) · [设备中心](docs/device-center.md) · [命令行](docs/cli.md) · [MCP](docs/mcp.md) · [多设备同步](docs/sync.md) · [控制协议](docs/control-protocol.md) · [Clean-room 规则](docs/clean-room.md)
 
 ## 开源与致谢
 
-miko 模拟器基于 [Jidr](https://github.com/AbdurahmanAlmehdi/jidr) 开发，现使用 Avo 的 VMM 和图形管线。感谢两项目的贡献者。Swift/AppKit 界面采用 [GPL-3.0-only](apps/miko-swiftui/LICENSE-GPL)，Rust 桥、CLI 和后台采用 [Apache-2.0](LICENSE-APACHE)。第三方组件许可见 [NOTICE](NOTICE)。
+miko 模拟器基于 [Jidr](https://github.com/AbdurahmanAlmehdi/jidr) 开发，现使用 [Avo](https://github.com/nizwar/avo) 的 VMM 和图形管线。感谢相关上游项目的贡献者。
 
-旧版发行包的模拟器运行时源码、补丁和许可证材料如下。
+- Swift/AppKit 桌面界面采用 [GPL-3.0-only](apps/miko-swiftui/LICENSE-GPL) 许可证。
+- Rust 桥接、CLI、MCP 与后台服务采用 [Apache-2.0](LICENSE-APACHE) 许可证。
+- 第三方组件与内置镜像的完整版权、许可证及对应源码说明见 [NOTICE](NOTICE) 与 [clean-room 文档](docs/clean-room.md)。
+
+<details>
+<summary>历史旧版（v0.10.0）运行时源码与许可证归档</summary>
 
 - [定制核心源码、补丁与许可证](https://github.com/hbdzh/miko-simulator/releases/download/v0.10.0/miko-runtime-source-review-0.10.0.tar.gz)
 - [AOSP 项目源码快照](https://github.com/hbdzh/miko-simulator/releases/download/v0.10.0/miko-runtime-source-projects-0.10.0.tar)
 - [AOSP 依赖源码候选包](https://github.com/hbdzh/miko-simulator/releases/download/v0.10.0/miko-runtime-dependency-sources-0.10.0.tar.gz)
+- 溯源说明：[运行时溯源记录](docs/runtime-provenance-local.md) · [Magisk 许可证声明](packaging/magisk/NOTICE.txt)
 
-上述材料包含已整理的源码和许可证；部分上游二进制的完整对应源码仍在核实，详情见[运行时溯源记录](docs/runtime-provenance-local.md)。
-
-旧版发行包内置的 Magisk v30.7 是独立的 GPL-3.0-or-later 组件，附带许可证和源码获取说明。[对应源码](https://github.com/topjohnwu/Magisk/tree/e8a58776f1d7bdf852072ad0baa6eceb9a1e4aac)需包含该版本固定的子模块。获取和构建说明见 [Magisk 许可证声明](packaging/magisk/NOTICE.txt)。发行期间需确保该版本源码及子模块持续可获取，如上游地址失效，应提供可用的镜像。
+</details>

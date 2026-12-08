@@ -357,7 +357,7 @@ struct FullRootView: View {
             footer
         }
         .frame(maxWidth: onClose == nil ? 600 : .infinity)
-        .background(WbColor.surface)
+        .wbWindowSurface()
         .tint(WbColor.accent)
         .onAppear { store.attach() }
         .onDisappear { store.detach() }

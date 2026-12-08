@@ -7,12 +7,11 @@ import SwiftUI
 /// form. Category selection never resizes the lightweight panel.
 final class DeviceToolsNativePanel: LightweightPanel {
     init() {
-        super.init(size: NSSize(width: 760, height: 560))
+        super.init(size: NSSize(width: 760, height: 560),
+                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
         // Device tools is a movable utility window, unlike the borderless
         // transient panels that also inherit LightweightPanel.
-        styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         configureWorkspaceHeader(identifier: "miko.toolbox")
-        isOpaque = true
         collectionBehavior.insert(.fullScreenNone)
         contentMinSize = NSSize(width: 660, height: 460)
     }
@@ -55,9 +54,9 @@ final class DeviceToolsPanelController: NSWindowController, NSWindowDelegate {
         panel.delegate = self
         selection.window = panel
         panel.isExcludedFromWindowsMenu = true
-        panel.contentView = NSHostingView(rootView: AdvancedToolsView(
+        panel.installFrostedContent(NSHostingView(rootView: AdvancedToolsView(
             model: model, id: id, initialRoot: root, selection: selection,
-            onClose: { [weak self] in self?.close() }))
+            onClose: { [weak self] in self?.close() })))
         subscription = model.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async { self?.updateChrome() }
         }

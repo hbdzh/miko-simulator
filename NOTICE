@@ -13,7 +13,15 @@ The CLI, daemon and MCP server never link GPL code; `cargo xtask license-check`
 enforces this.
 
 The macOS app bundles avo-vmm, gfxstream, the Vulkan Loader, MoltenVK and
-adb. Users supply their own Cuttlefish system images.
+adb. The standard edition does not bundle Android system images; users
+download or import their own Cuttlefish system images. The optional
+bundled-image offline edition additionally packages the official AOSP
+Android 15 Cuttlefish arm64 build 13455678 (BP1A.250505.005, API 35,
+aosp_cf_arm64_only_phone-img-13455678.zip, MD5
+73780ffc96bc2419ead14a21c3682974), Copyright The Android Open Source
+Project and Linux kernel contributors (AOSP components primarily Apache
+License 2.0; Linux/GKI kernel GPL-2.0-only), with upstream source code
+hosted at https://android.googlesource.com and https://source.android.com.
 
 miko simulator is not affiliated with or endorsed by Google, the Android Open Source
 Project, Genymobile/Genymotion or the Magisk project. Android is a trademark

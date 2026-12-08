@@ -77,6 +77,11 @@ final class CenterModel: ObservableObject {
     @Published var notice = ""
     @Published var busy = Set<String>()
     let batchOperations = BatchDeviceOperations()
+    private var batchStopJob: String?
+    private var batchStopDevices = Set<String>()
+    private var batchPoll: DispatchWorkItem?
+    private var batchMutationPending = false
+    private var batchRequest = 0
     private lazy var avoClipboard = AvoClipboard(model: self)
     private let lifecycle = CenterDeviceLifecycle()
     @Published var recording = Set<String>()
@@ -84,6 +89,9 @@ final class CenterModel: ObservableObject {
     @Published var language = 1
     @Published var appearance = 0
     @Published var recordAudio = true
+    @Published var frostedWindows = false {
+        didSet { MikoWindowBlur.shared.setEnabled(frostedWindows) }
+    }
     @Published private(set) var migratingStorage = false
     weak var centerWindow: NSWindow?
     @Published var deviceQuery = "" {
@@ -339,6 +347,7 @@ final class CenterModel: ObservableObject {
                 self?.appearance = prefs["appearance"] as? Int ?? 0
                 self?.tileURL = prefs["tile_url"] as? String ?? ""
                 self?.recordAudio = prefs["record_audio"] as? Bool ?? true
+                self?.frostedWindows = prefs["frosted_windows"] as? Bool ?? false
             }
         }
         call("center.paths") { [weak self] result in
@@ -352,6 +361,7 @@ final class CenterModel: ObservableObject {
         refresh()
         refreshJobs()
         refreshSyncStatus()
+        if !usesCenterFixture { refreshRemoteBatch() }
         if !deviceQuery.isEmpty { searchDeviceApps() }
     }
 
@@ -362,6 +372,17 @@ final class CenterModel: ObservableObject {
         appsLoading = false
         failPendingRequests()
         guard !stopping else { return }
+        if bridge.incompatibleDaemon {
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            stopHeartbeat()
+            connection = .disconnected
+            let message = text("后台版本不兼容。请先在旧版中完成任务并停止引擎，再退出旧后台，在此点击重试。",
+                               "The background service is incompatible. Finish active tasks and stop engines in the old version, then quit its service and retry here.")
+            deviceListError = message
+            showError(message)
+            return
+        }
         noteSessionEnded()
         scheduleReconnect()
     }
@@ -521,7 +542,7 @@ final class CenterModel: ObservableObject {
         guard bridge.isRunning, bridge.canWrite, let data = try? JSONSerialization.data(withJSONObject:["id":id,"method":method,"params":params]) else {
             done(.failure(CenterMessageError(message: text("后台未连接", "The background service is not connected")))); return
         }
-        let readOnly = ["host.budget", "memory_budget.get", "device.list", "device.details", "app.list", "app.inspect", "image.list", "image.inventory", "profile.list", "sdk.status", "settings.get", "cache.list", "center.about", "center.paths", "center.prefs.get", "center.quit", "center.storage.estimate", "avo.app_window_info", "battery.get", "gps.get", "gps.route_status", "network.get", "network.proxy.get", "network.shaping.get", "identity.get", "file.sync.list", "input.gamepad.list", "input.gamepad.get", "sensor.get", "logcat.dump", "root.cacert.list", "device.props.get", "dev.get", "clipboard.get", "jobs.list", "jobs.get", "daemon.status", "script.list", "flow.status", "flow.validate"]
+        let readOnly = ["sync.status", "batch.status", "host.budget", "memory_budget.get", "device.list", "device.details", "app.list", "app.inspect", "image.list", "image.inventory", "image.offer", "image.offers", "profile.list", "sdk.status", "settings.get", "cache.list", "center.about", "center.paths", "center.prefs.get", "center.quit", "center.storage.estimate", "avo.app_window_info", "battery.get", "gps.get", "gps.route_status", "network.get", "network.proxy.get", "network.shaping.get", "identity.get", "file.sync.list", "input.gamepad.list", "input.gamepad.get", "sensor.get", "logcat.dump", "root.cacert.list", "device.props.get", "dev.get", "clipboard.get", "jobs.list", "jobs.get", "daemon.status", "script.list", "flow.status", "flow.validate"]
         requests.register(id: id, method: method, device: params["device"] as? String,
                           mutation: !readOnly.contains(method), progress: onProgress, completion: done)
         if method == "device.details" || method == "host.budget" || readTimeout != nil {
@@ -531,6 +552,7 @@ final class CenterModel: ObservableObject {
                 let message: String
                 if method == "host.budget" { message = self.text("读取内存预算超时，请重试。", "Loading the memory budget timed out. Try again.") }
                 else if method == "device.details" { message = self.text("读取引擎详情超时，请重试。", "Loading engine details timed out. Try again.") }
+                else if method == "batch.status" { message = self.text("读取批量任务状态超时。", "Loading batch status timed out.") }
                 else { message = self.text("读取应用列表超时，请重试。", "Loading the app list timed out. Try again.") }
                 finished.completion(.failure(CenterMessageError(message: message)))
             }
@@ -553,6 +575,10 @@ final class CenterModel: ObservableObject {
     private func applyEvent(_ event: [String:Any], session: Int) {
         guard session == bridgeSession else { return }
         guard let kind = event["type"] as? String else { return }
+        if kind == "batch_changed" {
+            refreshRemoteBatch()
+            return
+        }
         if kind == "gamepad_events_lost" {
             for player in players.values where player.transport.gamepadMode == .touch {
                 player.transport.stopGamepadCapture()
@@ -570,6 +596,11 @@ final class CenterModel: ObservableObject {
             bridgeAnswered()
             var immediateRefresh = false
             if let event = event["event"] as? [String:Any], let topic = event["topic"] as? String {
+                if topic == "device.sync.changed" {
+                    refreshSyncStatus()
+                    return
+                }
+                if topic == "device.changed", syncHub.session != nil { refreshSyncStatus() }
                 if topic.hasPrefix("device.clipboard."), let data = event["data"] as? [String: Any] {
                     avoClipboard.receive(topic, data: data)
                     return
@@ -606,6 +637,7 @@ final class CenterModel: ObservableObject {
                     return
                 }
                 if topic == "events.lagged" {
+                    if !usesCenterFixture { refreshRemoteBatch() }
                     for player in players.values { player.transport.avoSession?.stopGamepadFeedback() }
                     for player in players.values where player.transport.gamepadMode == .touch {
                         player.transport.stopGamepadCapture()
@@ -2289,8 +2321,105 @@ final class CenterModel: ObservableObject {
         guard closePlayerForStop(id) else { return }
         operation("device.stop",id:id)
     }
+    private func prepareBatchStop(_ devices: [String]) -> Bool {
+        for id in devices {
+            if busy.contains(id) {
+                showError(text("引擎正忙", "Engine is busy"))
+                return false
+            }
+            let player = players[id]
+            if recording.contains(id) || player.map({ $0.transport.recording != .idle || $0.transport.scriptRecording != .idle }) == true {
+                showError(text("请先停止录制并等待保存完成。", "Stop recording and wait for it to finish saving."))
+                return false
+            }
+            if player?.transport.mapping.hasUnsavedChanges == true || player?.window?.attachedSheet != nil ||
+                avoAppWindows.needsAttentionBeforeStop(device: id) {
+                showError(text("请先处理引擎窗口中的录制、未保存的修改或对话框。", "Finish recordings, resolve unsaved edits or dismiss dialogs in the engine windows first."))
+                return false
+            }
+        }
+        return true
+    }
+
+    private func scheduleBatchRead(after delay: TimeInterval) {
+        let session = bridgeSession
+        let poll = DispatchWorkItem { [weak self] in
+            guard let self, self.bridgeSession == session, !self.stopping, !self.migratingStorage,
+                  self.bridge.isRunning, self.bridge.canWrite else { return }
+            self.refreshRemoteBatch()
+        }
+        batchPoll = poll
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: poll)
+    }
+
+    private func refreshRemoteBatch(_ method: String = "batch.status", _ params: [String: Any] = [:]) {
+        guard !batchMutationPending else { return }
+        batchMutationPending = method != "batch.status"
+        batchPoll?.cancel()
+        batchRequest += 1
+        let request = batchRequest
+        sendCenterRequest(method, params, onProgress: nil, readTimeout: method == "batch.status" ? 10 : nil) { [weak self] result in
+            guard let self, request == self.batchRequest else { return }
+            self.batchMutationPending = false
+            switch result {
+            case .failure(let error):
+                if method != "batch.status" {
+                    self.showError(self.readable(error))
+                    self.refreshRemoteBatch()
+                } else if self.bridge.isRunning, self.bridge.canWrite {
+                    self.scheduleBatchRead(after: 1)
+                }
+            case .success(let value):
+                self.batchOperations.applyRemote(value)
+                if self.batchOperations.remoteOperation == "stop", method != "batch.status" {
+                    self.batchStopJob = self.batchOperations.remoteID
+                    self.batchStopDevices = Set(params["devices"] as? [String] ?? [params["device"] as? String].compactMap { $0 })
+                }
+                if let job = self.batchStopJob, job == self.batchOperations.remoteID {
+                    for row in self.batchOperations.results where row.status == .succeeded && self.batchStopDevices.remove(row.id) != nil {
+                        _ = self.closePlayerForStop(row.id)
+                    }
+                }
+                if !self.batchOperations.running || self.batchStopJob != self.batchOperations.remoteID {
+                    self.batchStopDevices.removeAll()
+                    self.batchStopJob = nil
+                }
+                self.batchOperations.cancelRemote = { [weak self] job in
+                    self?.call("jobs.cancel", ["job": job]) { result in
+                        if case .failure(let error) = result { self?.showError(self?.readable(error) ?? error.localizedDescription) }
+                        self?.refreshRemoteBatch()
+                    }
+                }
+                self.batchOperations.retryRemote = { [weak self] job, device in
+                    guard let self else { return }
+                    if self.batchOperations.remoteOperation == "stop", !self.prepareBatchStop([device]) { return }
+                    self.refreshRemoteBatch("batch.retry", ["id": job, "device": device])
+                }
+                if self.batchOperations.running {
+                    self.scheduleBatchRead(after: 0.4)
+                }
+            }
+        }
+    }
+
     func beginBatch(_ action: BatchDeviceOperation, ids: Set<String>) {
         let targets = devices.filter { ids.contains($0.id) }.map { ($0.id, $0.name) }
+        if !usesCenterFixture {
+            let devices = targets.map { $0.0 }
+            guard !devices.isEmpty, !batchOperations.running else { return }
+            var params: [String: Any] = ["devices": devices]
+            switch action {
+            case .start(let interval): params["operation"] = "start"; params["interval_s"] = Int(interval)
+            case .stop:
+                guard prepareBatchStop(devices) else { return }
+                params["operation"] = "stop"
+            case .install(let path): params["operation"] = "install"; params["apk"] = path
+            case .clone: params["operation"] = "clone"
+            case .delete: params["operation"] = "delete"
+            }
+            refreshRemoteBatch("batch.submit", params)
+            return
+        }
         var cloneNames = Set(devices.map { $0.name.lowercased() })
         batchOperations.begin(action, devices: targets, execute: { [weak self] action, id, progress, completion in
             guard let self else { completion(.failure(CenterMessageError(message: "Center closed"))); return }

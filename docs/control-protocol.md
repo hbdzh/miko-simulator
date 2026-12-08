@@ -1,4 +1,4 @@
-# miko 控制协议 0.2
+# miko 控制协议 0.3
 
 GUI、CLI 和 MCP 共用 daemon 的 Unix socket，默认位于 `~/Library/Application Support/miko/daemon.sock`。设置 `MIKO_HOME` 时使用 `$MIKO_HOME/data/daemon.sock`。每条消息为一行 UTF-8 JSON，采用 JSON-RPC 2.0。启动后先调用 `hello`，参数包含客户端版本 `version` 和可选的 `client`。客户端会检查返回的协议版本。
 
@@ -116,7 +116,7 @@ Android 16 的首次配置使用 `adb remount`，会关闭目标设备的系统�
 
 `root.auto_grant` 为指定运行中的 Magisk 设备设置新 Root 请求的自动响应，并由 `root.status` 返回当前状态。关闭后保留已记录的单应用授权或拒绝；此设置不改变其他设备。
 
-`image.offer` 查询 Google 官方最新 ARM64 Cuttlefish 构建；`image.install` 下载指定构建、校验并解压到 miko 管理的镜像目录。下载可通过任务取消，未完成的临时文件会被清理。
+`image.offer` 返回默认推荐的 Android 15 ARM64 Cuttlefish 构建，`image.offers` 并发查询可下载的多个官方版本（如 Android 15、Android 16 与最新官方构建）；`image.install` 下载或释放指定构建、校验并解压到 miko 管理的镜像目录。下载可通过任务取消，未完成的临时文件会被清理。
 
 `cache.list` 返回可清理下载缓存项及其逻辑大小；`cache.prune` 清理下载缓存和中断后遗留的镜像下载暂存目录，返回清理项数与字节数。镜像下载进行时清理会返回 `busy`，已安装镜像和设备数据不受影响。
 
@@ -452,6 +452,34 @@ Read the focused Android accessibility tree
 |---|---|---|---|
 | `boot_id` | uuid | yes |  |
 
+### `batch.*`
+
+#### `batch.retry`
+
+Retry one failed or cancelled device in the latest batch · **destructive**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes |  |
+| `device` | string | yes |  |
+
+#### `batch.status`
+
+Read the latest device batch and per-device progress
+
+No params.
+
+#### `batch.submit`
+
+Queue a batch of device operations · **destructive**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `devices` | string[] | yes |  |
+| `operation` | `start` \| `stop` \| `install` \| `clone` \| `delete` | yes |  |
+| `interval_s` | integer |  |  |
+| `apk` | string |  |  |
+
 ### `battery.*`
 
 #### `battery.get`
@@ -568,7 +596,7 @@ Clone a stopped Avo device and its persistent disks · long-running (job)
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes |  |
-| `name` | string | yes |  |
+| `name` | string |  |  |
 | `display_name` | string |  |  |
 
 #### `device.connect_info`
@@ -596,6 +624,27 @@ Register a Cuttlefish arm64 device
 | `host_web_links` | boolean |  | Default to enabled for one personal device, and disabled for multiple devices. |
 | `root_enabled` | boolean |  | Enable Magisk Root at the first boot. Defaults to false. |
 | `shell_root` | boolean |  | Start adbd as root on debuggable images. |
+
+#### `device.create_from_profile`
+
+Create a device using a hardware preset and display name
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes |  |
+| `image` | string | yes |  |
+| `profile` | `cuttlefish` \| `pixel7` \| `pixel_tablet` |  |  |
+| `width` | integer |  |  |
+| `height` | integer |  |  |
+| `cpus` | integer |  |  |
+| `ram_mb` | integer |  |  |
+| `density` | integer |  |  |
+| `data_mb` | integer |  |  |
+| `audio` | boolean |  |  |
+| `root_mode` | `none` \| `adb` \| `magisk` |  |  |
+| `agent_owned` | boolean |  |  |
+| `adb_path` | string |  |  |
+| `runtime_app` | string |  |  |
 
 #### `device.delete`
 
@@ -685,6 +734,18 @@ Stop an Avo device · long-running (job)
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes | Device name or id. |
+
+### `diagnostics.*`
+
+#### `diagnostics.export`
+
+Write a redacted diagnostics ZIP to the selected file · long-running (job) · **destructive**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `destination` | string | yes |  |
+| `include_android_log` | boolean |  |  |
+| `overwrite` | boolean |  |  |
 
 ### `file.*`
 
@@ -946,7 +1007,13 @@ No params.
 
 #### `image.offer`
 
-Find the latest official Cuttlefish image
+Find the recommended official Cuttlefish image
+
+No params.
+
+#### `image.offers`
+
+List downloadable official Cuttlefish image versions
 
 No params.
 
@@ -1193,6 +1260,14 @@ Inject a test SMS into the Android telephony service
 | `from` | string | yes | Sender number, with an optional leading plus. |
 | `text` | string | yes | SMS text, up to 70 UTF-16 code units. |
 
+### `profile.*`
+
+#### `profile.list`
+
+List hardware presets and their defaults
+
+No params.
+
 ### `root.*`
 
 #### `root.auto_grant`
@@ -1400,6 +1475,62 @@ Shake the Avo virtual device
 |---|---|---|---|
 | `device` | string | yes | Device name or id. |
 
+### `sync.*`
+
+#### `sync.add_follower`
+
+Add a synchronized device
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | Device name or id. |
+
+#### `sync.remove_follower`
+
+Remove a synchronized device
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | Device name or id. |
+
+#### `sync.set_leader`
+
+Switch the synchronization leader
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | Device name or id. |
+
+#### `sync.set_options`
+
+Update synchronization options
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `options` | SyncOptions | yes |  |
+
+#### `sync.start`
+
+Synchronize running devices by name
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `leader` | string | yes |  |
+| `followers` | string[] | yes |  |
+| `options` | SyncOptions |  |  |
+
+#### `sync.status`
+
+Read the current device synchronization session
+
+No params.
+
+#### `sync.stop`
+
+End the input synchronization session
+
+No params.
+
 ### `system.*`
 
 #### `system.activity`
@@ -1446,6 +1577,14 @@ Open an Android widget in its own display
 <!-- commands:end -->
 
 ## 变更记录
+
+- 0.3：设备中心依赖下列预设、诊断、同步与批量命令。连接 0.2 后台时提示先完成任务、停止引擎并退出旧后台。
+
+- 2026-12-02：新增 `profile.list` 和 `device.create_from_profile`，支持按显示名及预设创建设备，显式传入的硬件参数优先。`device.clone` 仅给出 `display_name` 时自动生成目标设备 ID；原有显式 ID 调用继续可用。
+- 2026-12-02：`diagnostics.export` 生成本地 ZIP；目标为绝对路径，覆盖已有文件需指定 `overwrite`。默认仅收集宿主与设备日志；显式启用 Android 日志时跳过停机和暂停设备。结果包含保存路径及 Android 日志是否部分缺失。
+
+- 2026-12-02：新增按设备名操作的 `sync.*` 会话命令。增删成员、切换主控及设置选项由 daemon 串行处理。会话修改后发送 `device.sync.changed`，客户端可重读 `sync.status`。移除最后一个跟随设备会结束会话；现有按 boot ID 调用的 `avo.sync` 继续可用。
+- 2026-12-02：`batch.submit` 支持 start、stop、install、clone、delete，返回含任务 `id`、`running` 及逐设备 `rows` 的快照。`batch.status` 可在同一 daemon 生命周期内重连后查询最近一批。通过 `jobs.cancel` 取消，已开始的操作保留实际结果；`batch.retry` 使用最近的任务 ID 和设备名重试失败或取消项。
 
 - 2026-12-01：`app.inspect` 可按 `language` 返回 APK 的应用名称 `name`。`file.install` 为单 APK 报告 Android 安装阶段，并在成功时返回 `package`，与分包安装一致。
 - 2026-12-01：`file.sync.list` 和 `file.sync.conflict` 的冲突条目增加 `local_size`、`remote_size`，以字节表示两侧文件大小。

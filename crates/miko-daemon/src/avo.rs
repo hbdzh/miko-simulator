@@ -6,13 +6,16 @@ mod battery;
 mod cacerts;
 mod cache;
 mod camera;
+mod diagnostics;
 mod gps;
 mod image_download;
 mod modules;
 mod network;
+mod presets;
 mod props;
 mod recording;
 mod scripts;
+mod sync_commands;
 mod wav;
 
 use std::path::{Path, PathBuf};
@@ -26,6 +29,8 @@ use miko_core::{AudioTap, DisplaySize, MikoError, MikoResult};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 use crate::avo_images::{self, ImagePath, RemoveImage};
@@ -353,7 +358,7 @@ struct Resize {
 #[serde(deny_unknown_fields)]
 struct CloneDevice {
     device: String,
-    name: String,
+    name: Option<String>,
     display_name: Option<String>,
 }
 
@@ -377,6 +382,47 @@ fn profiles(ctx: &CallCtx) -> PathBuf {
 
 fn device_root(ctx: &CallCtx) -> PathBuf {
     ctx.daemon.paths().data.join("avo/devices")
+}
+
+pub(crate) fn batch_clone_params(ctx: &CallCtx, source: &str) -> MikoResult<Value> {
+    let profiles = registered_profiles(ctx)?;
+    let names: BTreeMap<_, _> = profiles
+        .iter()
+        .map(|p| {
+            (
+                p.device.as_str(),
+                p.display_name.as_deref().unwrap_or(&p.device),
+            )
+        })
+        .collect();
+    let title = names
+        .get(source)
+        .ok_or_else(|| MikoError::not_found(source))?;
+    let comparison_key = |name: &str| name.to_lowercase().nfc().collect::<String>();
+    let used: BTreeSet<_> = names.values().map(|name| comparison_key(name)).collect();
+    for i in 1u64.. {
+        let suffix = if i == 1 {
+            " Copy".to_owned()
+        } else {
+            format!(" Copy {i}")
+        };
+        let limit = 64 - suffix.len();
+        let end = title
+            .grapheme_indices(true)
+            .find(|(offset, cluster)| offset + cluster.len() > limit)
+            .map_or(title.len(), |(offset, _)| offset);
+        let display = if end == 0 {
+            suffix.trim_start().to_owned()
+        } else {
+            format!("{}{suffix}", &title[..end])
+        };
+        if !used.contains(&comparison_key(&display)) {
+            return Ok(
+                json!({"device":source,"name":format!("device-{}",Uuid::new_v4().simple()),"display_name":display}),
+            );
+        }
+    }
+    Err(MikoError::busy("no available clone name"))
 }
 
 fn registered_profiles(ctx: &CallCtx) -> MikoResult<Vec<Definition>> {
@@ -1213,6 +1259,8 @@ struct Running {
 
 #[derive(Clone, Serialize)]
 struct SyncSession {
+    #[serde(skip)]
+    started_at: chrono::DateTime<chrono::Utc>,
     leader: Uuid,
     followers: BTreeSet<Uuid>,
     options: SyncOptions,
@@ -1231,6 +1279,14 @@ pub(crate) struct AvoProvider {
 }
 
 impl AvoProvider {
+    pub(crate) async fn batch_running(&self, ctx: &CallCtx, device: &str) -> MikoResult<bool> {
+        read_profile(&profiles(ctx), device)?;
+        if self.starting.lock().await.contains(device) {
+            return Err(MikoError::busy("the device is starting"));
+        }
+        Ok(self.running.lock().await.contains_key(device))
+    }
+
     pub(crate) async fn running_count(&self) -> usize {
         self.running.lock().await.len()
     }
@@ -1964,6 +2020,14 @@ impl AvoProvider {
 
     async fn set_sync(&self, params: SyncParams) -> MikoResult<Value> {
         let mut state = self.sync.lock().await;
+        self.apply_sync(&mut state, params).await
+    }
+
+    async fn apply_sync(
+        &self,
+        state: &mut Option<SyncSession>,
+        params: SyncParams,
+    ) -> MikoResult<Value> {
         let next = if let Some(leader) = params.leader {
             let followers: BTreeSet<_> = params.followers.into_iter().collect();
             if followers.is_empty() || followers.contains(&leader) {
@@ -2016,6 +2080,9 @@ impl AvoProvider {
                 session.instance.release_all_app_window_touches().await;
             }
             Some(SyncSession {
+                started_at: state
+                    .as_ref()
+                    .map_or_else(chrono::Utc::now, |s| s.started_at),
                 leader,
                 followers,
                 options: params.options.unwrap_or_default(),
@@ -2040,6 +2107,20 @@ impl CommandProvider for AvoProvider {
 
     fn commands(&self) -> Vec<CommandSpec> {
         let mut commands = vec![
+            CommandSpec::new::<presets::FromProfile>(
+                "device.create_from_profile",
+                "Create a device using a hardware preset and display name",
+            ),
+            CommandSpec::new::<NoParams>(
+                "profile.list",
+                "List hardware presets and their defaults",
+            ),
+            CommandSpec::new::<diagnostics::Export>(
+                "diagnostics.export",
+                "Write a redacted diagnostics ZIP to the selected file",
+            )
+            .destructive()
+            .long_running(),
             CommandSpec::new::<Create>("device.create", "Register a Cuttlefish arm64 device"),
             CommandSpec::new::<CloneDevice>(
                 "device.clone",
@@ -2202,7 +2283,11 @@ impl CommandProvider for AvoProvider {
             CommandSpec::new::<Resize>("avo.resize", "Change a running Android display resolution"),
             CommandSpec::new::<NoParams>(
                 "image.offer",
-                "Find the latest official Cuttlefish image",
+                "Find the recommended official Cuttlefish image",
+            ),
+            CommandSpec::new::<NoParams>(
+                "image.offers",
+                "List downloadable official Cuttlefish image versions",
             ),
             CommandSpec::new::<image_download::Install>(
                 "image.install",
@@ -2306,6 +2391,28 @@ impl CommandProvider for AvoProvider {
                 "Read the foreground Android app and home-screen status",
             ),
             CommandSpec::new::<Boot>("avo.ui_dump", "Read the focused Android accessibility tree"),
+            CommandSpec::new::<sync_commands::Start>(
+                "sync.start",
+                "Synchronize running devices by name",
+            ),
+            CommandSpec::new::<NoParams>("sync.stop", "End the input synchronization session"),
+            CommandSpec::new::<NoParams>(
+                "sync.status",
+                "Read the current device synchronization session",
+            ),
+            CommandSpec::new::<DeviceParams>(
+                "sync.set_leader",
+                "Switch the synchronization leader",
+            ),
+            CommandSpec::new::<DeviceParams>("sync.add_follower", "Add a synchronized device"),
+            CommandSpec::new::<DeviceParams>(
+                "sync.remove_follower",
+                "Remove a synchronized device",
+            ),
+            CommandSpec::new::<sync_commands::Options>(
+                "sync.set_options",
+                "Update synchronization options",
+            ),
             CommandSpec::new::<SyncParams>("avo.sync", "Start or stop the Avo input synchronizer"),
             CommandSpec::new::<NoParams>(
                 "avo.sync_status",
@@ -2407,9 +2514,19 @@ impl CommandProvider for AvoProvider {
                 }
                 Ok(json!({"minutes": params.minutes}))
             }
-            "device.create" => {
+            "profile.list" => {
+                let _: NoParams = parse_params(params)?;
+                Ok(presets::list())
+            }
+            "diagnostics.export" => self.export_diagnostics(ctx, parse_params(params)?).await,
+            "device.create" | "device.create_from_profile" => {
                 let _profiles = self.profiles.lock().await;
-                let device = import(ctx, parse_params(params)?)?;
+                let create = if method == "device.create_from_profile" {
+                    parse_params::<presets::FromProfile>(params)?.create()?
+                } else {
+                    parse_params(params)?
+                };
+                let device = import(ctx, create)?;
                 ctx.daemon
                     .emit("device.changed", json!({"device": device.device}));
                 Ok(json!(device))
@@ -2417,7 +2534,12 @@ impl CommandProvider for AvoProvider {
             "device.clone" => {
                 let params: CloneDevice = parse_params(params)?;
                 let source = name(&params.device)?;
-                let target = name(&params.name)?;
+                let target = match &params.name {
+                    Some(id) => name(id)?,
+                    None => {
+                        presets::generated_id(params.display_name.as_deref().unwrap_or_default())?
+                    }
+                };
                 let starting = self.starting.lock().await;
                 if starting.contains(&source) {
                     return Err(MikoError::busy("the device is starting"));
@@ -3580,10 +3702,10 @@ impl CommandProvider for AvoProvider {
                                 if active.options.sync_text {
                                     session.instance.paste_app_window(scanout, id, text).await?;
                                 }
-                            } else if let Some(text) = &params.text {
-                                if active.options.sync_text {
-                                    session.instance.text_app_window(scanout, id, text).await?;
-                                }
+                            } else if let Some(text) = &params.text
+                                && active.options.sync_text
+                            {
+                                session.instance.text_app_window(scanout, id, text).await?;
                             }
                             Ok(())
                         }
@@ -3702,10 +3824,10 @@ impl CommandProvider for AvoProvider {
                 let vm = self.running.lock().await.get(&device).cloned();
                 match vm {
                     Some(vm) => {
-                        if params.hold_active {
-                            if let Some(session) = vm.session.lock().await.as_ref() {
-                                session.instance.wake().await?;
-                            }
+                        if params.hold_active
+                            && let Some(session) = vm.session.lock().await.as_ref()
+                        {
+                            session.instance.wake().await?;
                         }
                         Self::info(&device, vm).await
                     }
@@ -3772,6 +3894,11 @@ impl CommandProvider for AvoProvider {
                 serde_json::to_value(image_download::offer().await?)
                     .map_err(|e| MikoError::unexpected(e.to_string()))
             }
+            "image.offers" => {
+                let _: NoParams = parse_params(params)?;
+                serde_json::to_value(image_download::offers().await?)
+                    .map_err(|e| MikoError::unexpected(e.to_string()))
+            }
             "image.install" => {
                 let request: image_download::Install = parse_params(params)?;
                 let _guard = self.image_downloads.read().await;
@@ -3781,6 +3908,7 @@ impl CommandProvider for AvoProvider {
             }
             "image.list" => {
                 let _: NoParams = parse_params(params)?;
+                image_download::ensure_bundled(ctx).await?;
                 avo_images::list(
                     ctx,
                     registered_profiles(ctx)?.into_iter().map(|p| p.image_dir),
@@ -3793,6 +3921,7 @@ impl CommandProvider for AvoProvider {
             }
             "image.inventory" => {
                 let _: NoParams = parse_params(params)?;
+                image_download::ensure_bundled(ctx).await?;
                 let _gate = self.profiles.lock().await;
                 let profiles = registered_profiles(ctx)?;
                 let images = avo_images::list(ctx, profiles.iter().map(|p| p.image_dir.clone()))?;
@@ -4084,7 +4213,17 @@ impl CommandProvider for AvoProvider {
                 let params: Boot = parse_params(params)?;
                 Ok(json!(self.ui_dump(params.boot_id).await?))
             }
-            "avo.sync" => self.set_sync(parse_params(params)?).await,
+            method if method.starts_with("sync.") || method == "avo.sync" => {
+                let value = if method == "avo.sync" {
+                    self.set_sync(parse_params(params)?).await?
+                } else {
+                    self.sync_command(method, params).await?
+                };
+                if method != "sync.status" {
+                    ctx.daemon.emit("device.sync.changed", json!({}));
+                }
+                Ok(value)
+            }
             "avo.sync_status" => {
                 let _: NoParams = parse_params(params)?;
                 Ok(json!(*self.sync.lock().await))

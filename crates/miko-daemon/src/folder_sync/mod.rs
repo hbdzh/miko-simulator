@@ -65,6 +65,7 @@ pub enum SyncDirection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
 pub enum ConflictChoice {
     KeepLocal,
     KeepRemote,
