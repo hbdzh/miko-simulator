@@ -162,6 +162,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         if model.settingsShowsImages { model.finishImageManagement() }
+        model.syncActivationPolicy(closing: window)
     }
 
     private func fitToScreenIfNeeded() {

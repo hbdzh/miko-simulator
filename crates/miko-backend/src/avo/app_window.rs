@@ -19,10 +19,10 @@ pub(super) struct Display {
 #[derive(Serialize)]
 pub struct AppWindow {
     boot_id: Uuid,
-    window_id: Uuid,
-    scanout: u8,
-    width: u32,
-    height: u32,
+    pub window_id: Uuid,
+    pub scanout: u8,
+    pub width: u32,
+    pub height: u32,
     rotation: u32,
     frame: FrameLayout,
 }
@@ -290,8 +290,50 @@ impl Instance {
 
     pub async fn rotate_app_window(&mut self, scanout: u8, id: Uuid) -> MikoResult<AppWindow> {
         let display = self.app_window(scanout, id)?;
+        let (width, height) = ((display.height / 8 * 8).max(320), display.width.max(320));
+        self.replug_app_window(
+            scanout,
+            id,
+            width,
+            height,
+            "Android did not render the rotated app display",
+        )
+        .await
+    }
+
+    pub async fn resize_app_window(
+        &mut self,
+        scanout: u8,
+        id: Uuid,
+        width: u32,
+        height: u32,
+    ) -> MikoResult<AppWindow> {
+        let width = (width.clamp(320, 2560) / 8 * 8).max(320);
+        let height = (height.clamp(320, 2560) / 2 * 2).max(320);
+        let display = self.app_window(scanout, id)?;
+        if display.width == width && display.height == height {
+            return self.app_window_info(scanout, id);
+        }
+        self.replug_app_window(
+            scanout,
+            id,
+            width,
+            height,
+            "Android did not render the resized app display",
+        )
+        .await
+    }
+
+    async fn replug_app_window(
+        &mut self,
+        scanout: u8,
+        id: Uuid,
+        width: u32,
+        height: u32,
+        failure_message: &str,
+    ) -> MikoResult<AppWindow> {
+        let display = self.app_window(scanout, id)?;
         let package = display.package.clone();
-        let (width, height) = (display.height / 8 * 8, display.width);
         let old_frame = self.app_window_info(scanout, id)?.frame;
         let adb = self.adb()?;
         let resolved = adb.shell(&format!(
@@ -336,7 +378,7 @@ impl Instance {
                 }),
             )
             .await
-            .map_err(|_| MikoError::sdk("Android did not render the rotated app display"))?
+            .map_err(|_| MikoError::sdk(failure_message))?
             .map_err(|_| MikoError::not_found("the Avo boot has stopped"))?;
         }
         self.app_window_info(scanout, id)
@@ -497,23 +539,7 @@ impl Instance {
             .app_window(scanout, id)?
             .android
             .ok_or_else(|| MikoError::not_found("the Android app display has closed"))?;
-        if text.len() > 256 {
-            return Err(MikoError::usage("app window text exceeds 256 bytes"));
-        }
-        if text.is_ascii() {
-            self.adb()?
-                .shell(&format!(
-                    "input -d {android} text {}",
-                    shell_quote(&text.replace(' ', "%s"))
-                ))
-                .await?;
-        } else {
-            self.guest()?.set_clipboard(text).await?;
-            self.adb()?
-                .shell(&format!("input -d {android} keyevent KEYCODE_PASTE"))
-                .await?;
-        }
-        Ok(())
+        self.guest()?.input_text_on_display(android, text).await
     }
 
     pub async fn paste_app_window(&self, scanout: u8, id: Uuid, text: &str) -> MikoResult<()> {
@@ -521,11 +547,7 @@ impl Instance {
             .app_window(scanout, id)?
             .android
             .ok_or_else(|| MikoError::not_found("the Android app display has closed"))?;
-        self.guest()?.set_clipboard(text).await?;
-        self.adb()?
-            .shell(&format!("input -d {android} keyevent KEYCODE_PASTE"))
-            .await?;
-        Ok(())
+        self.guest()?.paste_on_display(android, text).await
     }
 
     pub async fn close_app_window(&mut self, scanout: u8, id: Uuid) -> MikoResult<()> {

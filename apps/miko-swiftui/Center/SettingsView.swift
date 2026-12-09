@@ -17,14 +17,6 @@ struct SDKStatus: Decodable {
 struct CacheEntry: Decodable { let size: UInt64 }
 struct AboutInfo: Decodable { let version: String; let repository: String }
 
-/// Match settings actions to the shared pill buttons used by the agent page.
-private struct SettingsPanelButtonStyle: ViewModifier {
-    var prominent = false
-    func body(content: Content) -> some View {
-        content.buttonStyle(WbPillButtonStyle(prominent: prominent))
-    }
-}
-
 private struct AgentRobotBadge: View {
     var body: some View {
         VStack(spacing: 1) {
@@ -124,8 +116,11 @@ struct SettingsView: View {
     @State private var migrationProgressMessage: String?
     @State private var migrationProgressValue: Double?
     @State private var checkingUpdate = false
+    @State private var downloadingUpdate = false
     @State private var updateMessage = ""
     @State private var releaseURL: URL?
+    @State private var updateAssetURL: URL?
+    @State private var updateAssetName: String?
     @State private var autoPauseMinutes = 15
     @State private var memoryBudgetEnabled = false
     @State private var memoryBudget = "80"
@@ -159,6 +154,12 @@ struct SettingsView: View {
                 autoPauseMinutes = minutes; pauseLoaded = true
             } else if case .failure(let error) = result { pauseReadError = model.readable(error) }
             else { pauseReadError = model.text("空闲策略无效", "Invalid idle policy") }
+        }
+        model.call("settings.get") { result in
+            if case .success(let value) = result, let data = value as? [String: Any],
+               let mode = data["default_root_mode"] as? String, ["none", "adb", "magisk"].contains(mode) {
+                defaultRootMode = mode
+            }
         }
     }
     private func loadOtherSettings() {
@@ -255,7 +256,8 @@ struct SettingsView: View {
     }
     func checkUpdate() {
         guard let about, let url = URL(string:"https://api.github.com/repos/hbdzh/miko-simulator/releases/latest") else { return }
-        checkingUpdate = true; updateMessage = model.text("正在检查更新…", "Checking for updates…"); releaseURL = nil
+        checkingUpdate = true; updateMessage = model.text("正在检查更新…", "Checking for updates…")
+        releaseURL = nil; updateAssetURL = nil; updateAssetName = nil
         var request = URLRequest(url:url); request.timeoutInterval = 8
         request.setValue("Miko/\(about.version)",forHTTPHeaderField:"User-Agent")
         URLSession.shared.dataTask(with:request) { data, response, _ in
@@ -272,9 +274,65 @@ struct SettingsView: View {
                 let latest = tag.trimmingCharacters(in:CharacterSet(charactersIn:"v"))
                 let newer = latest.compare(about.version,options:.numeric) == .orderedDescending
                 updateMessage = newer ? model.text("发现新版本：\(latest)", "New version available: \(latest)") : model.text("已是最新版本。", "You're up to date.")
-                if newer { releaseURL = destination }
+                if newer {
+                    releaseURL = destination
+                    if let assets = parsed?["assets"] as? [[String: Any]], let picked = pickUpdateAsset(assets) {
+                        updateAssetURL = picked.url
+                        updateAssetName = picked.name
+                    }
+                }
             }
         }.resume()
+    }
+    private func pickUpdateAsset(_ assets: [[String: Any]]) -> (name: String, url: URL)? {
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("bundled-image").path
+        let hasBundled = bundled.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        let candidates: [(String, URL)] = assets.compactMap { asset in
+            guard let name = asset["name"] as? String, name.hasSuffix("-arm64.dmg"),
+                  let raw = asset["browser_download_url"] as? String, let url = URL(string: raw),
+                  url.scheme == "https" else { return nil }
+            return (name, url)
+        }
+        return candidates.first { hasBundled ? $0.0.contains("-android15-arm64.dmg") : !$0.0.contains("-android15-") }
+            ?? candidates.first
+    }
+    private func downloadUpdate() {
+        guard !downloadingUpdate, let url = updateAssetURL, let name = updateAssetName else { return }
+        downloadingUpdate = true
+        updateMessage = model.text("正在下载更新包 \(name)…", "Downloading update \(name)…")
+        URLSession.shared.downloadTask(with: url) { tempURL, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async {
+                downloadingUpdate = false
+                guard error == nil, (200..<300).contains(status), let tempURL else {
+                    updateMessage = model.text("下载更新包失败，可在浏览器中手动下载。", "Update download failed. You can download it from the release page.")
+                    return
+                }
+                guard let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return }
+                let destination = uniqueDownloadDestination(in: downloads, fileName: name)
+                do {
+                    try FileManager.default.moveItem(at: tempURL, to: destination)
+                    NSWorkspace.shared.activateFileViewerSelecting([destination])
+                    updateMessage = model.text(
+                        "已下载到「下载/\(destination.lastPathComponent)」。运行中的引擎不受影响，请在方便时替换应用。",
+                        "Saved to Downloads/\(destination.lastPathComponent). Running engines stay active until you replace the app."
+                    )
+                } catch {
+                    updateMessage = model.text("保存更新包失败：\(error.localizedDescription)", "Could not save update: \(error.localizedDescription)")
+                }
+            }
+        }.resume()
+    }
+    private func uniqueDownloadDestination(in folder: URL, fileName: String) -> URL {
+        let candidate = folder.appendingPathComponent(fileName)
+        guard FileManager.default.fileExists(atPath: candidate.path) else { return candidate }
+        let stem = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension
+        for index in 2...99 {
+            let next = folder.appendingPathComponent("\(stem) (\(index)).\(ext)")
+            if !FileManager.default.fileExists(atPath: next.path) { return next }
+        }
+        return candidate
     }
     var body: some View {
         WbWorkspace {
@@ -581,6 +639,18 @@ struct SettingsView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
             }
+            WbDivider().padding(.horizontal, 16)
+            SettingsRow(
+                title: model.text("共享 Mac 蓝牙 LE", "Share Mac Bluetooth LE"),
+                detail: bluetoothSettingDetail
+            ) {
+                Toggle("", isOn: Binding(
+                    get: { model.shareMacBluetooth },
+                    set: { model.setShareMacBluetooth($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+            }
         }
         defaultsPage
     }
@@ -631,8 +701,8 @@ struct SettingsView: View {
                                 }
                             }.padding(8)
                         }
-                        .clipShape(RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(
+                        .clipShape(RoundedRectangle(cornerRadius: WbRadius.md))
+                        .overlay(RoundedRectangle(cornerRadius: WbRadius.md).strokeBorder(
                             model.appearance == mode ? WbColor.accent : (blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderDefault),
                             lineWidth: model.appearance == mode ? 2 : 1
                         ))
@@ -658,7 +728,10 @@ struct SettingsView: View {
             ) {
                 Picker(model.text("默认 Root 模式", "Default root mode"), selection: Binding(
                     get: { defaultRootMode.isEmpty ? (UserDefaults.standard.bool(forKey: "defaultRootEnabled") ? "magisk" : "none") : defaultRootMode },
-                    set: { defaultRootMode = $0 }
+                    set: { value in
+                        defaultRootMode = value
+                        model.call("settings.set", ["default_root_mode": value]) { _ in }
+                    }
                 )) {
                     Text(model.text("不启用", "None")).tag("none")
                     Text("Shell Root").tag("adb")
@@ -739,10 +812,10 @@ struct SettingsView: View {
                 SettingsPathRow(title: model.text("路径", "Path"),
                                 path: paths.map { MikoStorageRoot.root(forData: $0.data) } ?? model.text("读取中…", "Loading…")) {
                     Button(model.text("更改位置…", "Change location…"), action: chooseDataLocation)
-                        .modifier(SettingsPanelButtonStyle())
+                        .buttonStyle(WbPillButtonStyle())
                         .disabled(paths == nil || saving || model.migratingStorage)
                     Button(model.text("显示目录", "Show folder")) { showFolder(paths.map { MikoStorageRoot.root(forData: $0.data) }) }
-                        .modifier(SettingsPanelButtonStyle())
+                        .buttonStyle(WbPillButtonStyle())
                         .disabled(paths == nil)
                 }
                 if let data = paths?.data, let imageRoot = sdkStatus?.custom_sdk,
@@ -758,11 +831,7 @@ struct SettingsView: View {
                         Text(migrationProgressMessage)
                             .wbFont(WbType.caption)
                             .foregroundStyle(WbColor.textSecondary)
-                        if let migrationProgressValue {
-                            ProgressView(value: min(1, max(0, migrationProgressValue)))
-                        } else {
-                            ProgressView()
-                        }
+                        AvoSlimProgressBar(value: migrationProgressValue.map { min(1, max(0, $0)) })
                     }
                 }
             }
@@ -776,12 +845,12 @@ struct SettingsView: View {
                 Button(model.text("管理系统镜像…", "Manage System Images…")) {
                     model.present(.imageManagement, relativeTo: model.settingsWindow?.window)
                 }
-                .modifier(SettingsPanelButtonStyle())
+                .buttonStyle(WbPillButtonStyle())
             }
             WbDivider().padding(.horizontal, 16)
             SettingsRow(title: model.text("下载缓存", "Download cache")) {
                 Button(model.text("清理下载缓存…", "Clear download cache…")) { confirmCacheClear = true }
-                    .modifier(SettingsPanelButtonStyle())
+                    .buttonStyle(WbPillButtonStyle())
                     .disabled(saving || cacheBytes == nil || cacheBytes == 0 || model.jobs.contains { $0.kind == "image.install" && $0.isActive })
             }
         }
@@ -914,11 +983,11 @@ struct SettingsView: View {
         onConfigure: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous)
                 .fill(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.035))
                 .frame(width: 36, height: 36)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous)
                         .strokeBorder(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderDefault.opacity(0.8), lineWidth: 1)
                 )
                 .overlay(
@@ -1002,21 +1071,26 @@ struct SettingsView: View {
                 }
                 HStack(spacing: WbSpace.sm) {
                     Button(model.text("检查更新", "Check for updates")) { checkUpdate() }
-                        .modifier(SettingsPanelButtonStyle(prominent: true)).tint(WbColor.accent)
-                        .disabled(checkingUpdate || about == nil)
+                        .buttonStyle(WbPillButtonStyle(prominent: true))
+                        .disabled(checkingUpdate || downloadingUpdate || about == nil)
+                    if updateAssetURL != nil {
+                        Button(downloadingUpdate ? model.text("正在下载…", "Downloading…") : model.text("下载安装包", "Download DMG")) { downloadUpdate() }
+                            .buttonStyle(WbPillButtonStyle())
+                            .disabled(downloadingUpdate)
+                    }
                     if let releaseURL {
                         Button(model.text("查看新版本", "View new version")) { NSWorkspace.shared.open(releaseURL) }
-                            .modifier(SettingsPanelButtonStyle())
+                            .buttonStyle(WbPillButtonStyle())
                     }
                     Button(model.text("源代码", "Source code")) {
                         if let value = about?.repository, let url = URL(string: value) { NSWorkspace.shared.open(url) }
                     }
-                    .modifier(SettingsPanelButtonStyle())
+                    .buttonStyle(WbPillButtonStyle())
                     .disabled(about == nil)
                     Button(model.text("许可证", "Licenses")) {
                         if let value = about?.repository, let url = URL(string: value + "/blob/master/NOTICE") { NSWorkspace.shared.open(url) }
                     }
-                    .modifier(SettingsPanelButtonStyle())
+                    .buttonStyle(WbPillButtonStyle())
                     .disabled(about == nil)
                 }
                 if !updateMessage.isEmpty {
@@ -1046,7 +1120,7 @@ struct SettingsView: View {
                 Button(model.text("导出诊断报告…", "Export Diagnostic Report…")) {
                     DiagnosticsExport.choose(model: model, includeAndroidLog: diagnosticsAndroidLog)
                 }
-                .modifier(SettingsPanelButtonStyle())
+                .buttonStyle(WbPillButtonStyle())
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -1060,9 +1134,9 @@ struct SettingsView: View {
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 64, height: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: WbRadius.xl, style: .continuous))
         } else {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: WbRadius.xl, style: .continuous)
                 .fill(WbColor.accentContainer)
                 .frame(width: 64, height: 64)
                 .overlay(
@@ -1075,10 +1149,21 @@ struct SettingsView: View {
 
     // MARK: - Small helpers
 
+    private var bluetoothSettingDetail: String {
+        let base = model.text("将 Mac 的低功耗蓝牙外设桥接到当前选中的运行中引擎。多开时同一时间仅一台引擎独占蓝牙。", "Bridge Mac Bluetooth LE peripherals to the selected running engine. Only one engine holds the bridge at a time.")
+        guard model.shareMacBluetooth else { return base }
+        if let activeID = model.activeBluetoothDevice,
+           let device = model.devices.first(where: { $0.id == activeID }) {
+            let name = model.engineDisplayName(device)
+            return base + "\n" + model.text("当前挂载引擎：\(name)", "Attached engine: \(name)")
+        }
+        return base + "\n" + model.text("当前没有运行中的蓝牙桥接引擎。", "No running engine is currently attached.")
+    }
+
     private func settingsActionButton(_ title: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-        .modifier(SettingsPanelButtonStyle())
-        .disabled(disabled)
+            .buttonStyle(WbPillButtonStyle())
+            .disabled(disabled)
     }
 }
 

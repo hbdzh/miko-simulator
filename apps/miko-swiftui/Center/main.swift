@@ -19,6 +19,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Distributed-notification handler for "another launch wants this window".
     private var activationObserver: NSObjectProtocol?
     private var appOpenObserver: NSObjectProtocol?
+    private var consoleActionObserver: NSObjectProtocol?
     private var appOpenSubscriptions = Set<AnyCancellable>()
     private var appearanceSubscription: AnyCancellable?
     private var pendingApps: [(device: String, package: String)] = []
@@ -103,13 +104,44 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menuController?.installStatusItem()
             model.avoMacBridge.install()
             activationObserver = CenterSingleInstance.observeActivation(home: homeKey) { [weak self] in
-                self?.showCenterWindow()
+                self?.activateApplicationOrShowCenter()
             }
             appOpenObserver = DistributedNotificationCenter.default().addObserver(forName: .centerAppOpenRequested, object: nil, queue: .main) { [weak self] note in
                 guard note.userInfo?[CenterSingleInstance.homeKey] as? String == homeKey,
                       let device = note.userInfo?["device"] as? String,
                       let package = note.userInfo?["package"] as? String else { return }
                 self?.queueApp(device: device, package: package)
+            }
+            consoleActionObserver = DistributedNotificationCenter.default().addObserver(
+                forName: AvoAppHostNotification.consoleAction, object: homeKey, queue: .main
+            ) { [weak self] note in
+                guard let self, let model = self.model,
+                      let action = note.userInfo?["action"] as? String,
+                      let device = note.userInfo?["device"] as? String,
+                      let package = note.userInfo?["package"] as? String else { return }
+                let name = note.userInfo?["name"] as? String ?? package
+                let iconPath = (note.userInfo?["icon"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let app = model.lastInstalledApps[device]?.first(where: { $0.package == package })
+                    ?? AndroidApp(package: package, name: name, icon: iconPath)
+                switch action {
+                case "center":
+                    self.showCenterWindow()
+                case "sync":
+                    self.showCenterWindow()
+                    model.openSyncPanel(preselect: [device], app: app)
+                case "tools":
+                    self.showCenterWindow()
+                    let devName = model.devices.first(where: { $0.id == device })?.name ?? device
+                    model.openAdvanced(device, name: devName, relativeTo: self.window)
+                case "install":
+                    self.showCenterWindow()
+                    model.chooseFile(device: device, apk: true)
+                case "send":
+                    self.showCenterWindow()
+                    model.chooseFile(device: device, apk: false)
+                default:
+                    break
+                }
             }
             model.$deviceListLoaded.combineLatest(model.$dataDirectory).sink { [weak self] _, _ in
                 DispatchQueue.main.async { self?.openPendingApps(); self?.installPendingPackages() }
@@ -176,6 +208,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     private func queueApp(device: String, package: String) {
+        model?.avoAppWindows.beginShortcutLaunch(device: device, package: package)
         pendingApps.append((device, package))
         openPendingApps()
     }
@@ -186,6 +219,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pendingApps.removeAll()
         for request in requests {
             guard model.devices.contains(where: { $0.id == request.device }) else {
+                model.avoAppWindows.endShortcutLaunch(device: request.device, package: request.package)
                 showCenterWindow()
                 model.showError(model.text("找不到快捷方式对应的引擎。", "The engine for this shortcut could not be found."))
                 continue
@@ -196,17 +230,25 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             // A shortcut can be the first request after a catalog reset or a cold boot.
             model.start(request.device, batchCompletion: { result in
-                if case .failure(let error) = result { model.showError(error); return }
+                if case .failure(let error) = result {
+                    model.avoAppWindows.endShortcutLaunch(device: request.device, package: request.package)
+                    model.showError(error)
+                    return
+                }
                 model.call("app.list", ["device": request.device]) { result in
                     do {
                         let list = try model.decode(result.get(), as: AppList.self)
                         model.rememberApps(list.apps, device: request.device)
                         guard let app = list.apps.first(where: { $0.package == request.package }) else {
+                            model.avoAppWindows.endShortcutLaunch(device: request.device, package: request.package)
                             model.showError(model.text("此引擎中找不到快捷方式对应的应用。", "The app for this shortcut was not found on this engine."))
                             return
                         }
                         model.openSeparateAppWindow(app, device: request.device)
-                    } catch { model.showError(error) }
+                    } catch {
+                        model.avoAppWindows.endShortcutLaunch(device: request.device, package: request.package)
+                        model.showError(error)
+                    }
                 }
             })
         }
@@ -215,14 +257,29 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }
         sender.orderOut(nil)
-        NSApp.setActivationPolicy(.accessory)
+        model?.syncActivationPolicy(closing: sender)
         return false
     }
 
-    /// The main Dock icon opens the center. Each game has its own Dock icon.
+    /// The main Dock icon activates existing workspace windows without reordering
+    /// them (so Settings or secondary windows stay in front), or opens the center
+    /// when no workspace window is currently visible.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showCenterWindow()
+        activateApplicationOrShowCenter()
         return false
+    }
+
+    func activateApplicationOrShowCenter() {
+        if let model, model.hasVisibleCenterWorkspaceWindow {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if let minimized = model?.miniaturizedCenterSecondaryWindow() {
+            model?.presentWorkspaceWindow(minimized)
+            return
+        }
+        showCenterWindow()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -335,7 +392,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let monitor = shortcutMonitor { NSEvent.removeMonitor(monitor); shortcutMonitor = nil }
         if let activationObserver { DistributedNotificationCenter.default().removeObserver(activationObserver) }
         if let appOpenObserver { DistributedNotificationCenter.default().removeObserver(appOpenObserver) }
-        activationObserver = nil
+        if let consoleActionObserver { DistributedNotificationCenter.default().removeObserver(consoleActionObserver) }
+        activationObserver = nil; appOpenObserver = nil; consoleActionObserver = nil
         menuController?.removeStatusItem()
         model?.close()
         singleInstance?.release()
@@ -364,6 +422,7 @@ if CommandLine.arguments.dropFirst().first == "--avo-record-screen" {
         exit(1)
     }
 }
+AvoAppHostRunner.runIfNeeded()
 AvoDockShim.runIfNeeded()
 let app = NSApplication.shared
 let delegate = Delegate()

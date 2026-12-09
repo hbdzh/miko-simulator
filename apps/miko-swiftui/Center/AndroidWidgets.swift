@@ -302,7 +302,7 @@ struct AndroidWidgetLibrary: View {
                     if model.isEmptyDeviceLibrary {
                         Text(t("创建引擎后即可读取小组件", "Create an engine to load widgets")).font(.headline)
                         Button(t("新建引擎…", "New Engine…")) { creatingEngine = true }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(WbPillButtonStyle(prominent: true))
                     } else if !model.deviceListLoading, model.deviceListError != nil || model.connectionNeedsRetry {
                         Text(t("无法读取引擎列表", "Could Not Load Engines")).font(.headline)
                         Button(t("重新读取引擎", "Retry Loading Engines"), action: model.retryDeviceList)
@@ -365,7 +365,7 @@ struct AndroidWidgetLibrary: View {
                 case .failure(let failure): error = model.readable(failure)
                 }
             })
-        }.buttonStyle(.borderedProminent).disabled(model.busy.contains(engine.id))
+        }.buttonStyle(WbPillButtonStyle(prominent: true)).disabled(model.busy.contains(engine.id))
     }
     private func load(started: Bool = false) {
         guard !loading else { return }

@@ -57,12 +57,30 @@ pub(super) fn generated_id(title: &str) -> MikoResult<String> {
     ))
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum RootMode {
+pub(super) enum RootMode {
     None,
     Adb,
     Magisk,
+}
+
+impl RootMode {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Adb => "adb",
+            Self::Magisk => "magisk",
+        }
+    }
+
+    pub(super) fn from_str(value: &str) -> Self {
+        match value.trim() {
+            "adb" => Self::Adb,
+            "magisk" => Self::Magisk,
+            _ => Self::None,
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -87,9 +105,10 @@ pub(super) struct FromProfile {
 }
 
 impl FromProfile {
-    pub(super) fn create(self) -> MikoResult<Create> {
+    pub(super) fn create(self, default_root: RootMode) -> MikoResult<Create> {
         let (width, height) = self.profile.dimensions();
         let defaults = Hardware::default();
+        let root_mode = self.root_mode.unwrap_or(default_root);
         Ok(Create {
             device: generated_id(&self.name)?,
             display_name: Some(self.name),
@@ -109,8 +128,8 @@ impl FromProfile {
             },
             sync_mac_environment: false,
             host_web_links: None,
-            root_enabled: matches!(self.root_mode, Some(RootMode::Magisk)),
-            shell_root: matches!(self.root_mode, Some(RootMode::Adb)),
+            root_enabled: matches!(root_mode, RootMode::Magisk),
+            shell_root: matches!(root_mode, RootMode::Adb),
         })
     }
 }

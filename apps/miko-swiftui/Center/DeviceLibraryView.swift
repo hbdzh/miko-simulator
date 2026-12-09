@@ -92,7 +92,7 @@ struct DeviceOverviewView: View {
                     EngineActionsButton(model: model, device: device)
                         .frame(width: 30, height: 28)
                         .background(Color.primary.opacity(blur.isEnabled ? 0.07 : 0.045),
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous))
                 }.padding(.top, 4)
             }.frame(maxWidth: .infinity, alignment: .leading)
 

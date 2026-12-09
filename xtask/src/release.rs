@@ -188,7 +188,7 @@ pub fn run(args: &[String]) -> Result<()> {
             bail!("Miko's packaged client requires Apple Silicon macOS");
         }
         let version = workspace_version()?;
-        if version != "0.15.0" {
+        if version != "0.16.0" {
             bail!("bundled runtime distribution has not been approved for {version}");
         }
         return Ok(());
@@ -905,7 +905,34 @@ pub(crate) fn assemble_avo_runtime(root: &Path, target: &Path, app: &Path) -> Re
             &path_str(&graphics.join("licenses"))?,
             &path_str(&licenses.join("gfxstream"))?,
         ],
-    )
+    )?;
+    let bluetooth = std::env::var_os("MIKO_BLUETOOTH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| avo.join("build/bluetooth"));
+    if bluetooth.join("rootcanal").is_file() {
+        let bt_resources = resources.join("bluetooth");
+        std::fs::create_dir_all(&bt_resources)?;
+        copy(&bluetooth.join("rootcanal"), &helpers.join("rootcanal"))?;
+        let link = bt_resources.join("rootcanal");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(Path::new("../../Helpers/rootcanal"), &link)?;
+        if bluetooth.join("source.properties").is_file() {
+            copy(
+                &bluetooth.join("source.properties"),
+                &bt_resources.join("source.properties"),
+            )?;
+        }
+        if bluetooth.join("licenses").is_dir() {
+            tool(
+                "ditto",
+                &[
+                    &path_str(&bluetooth.join("licenses"))?,
+                    &path_str(&licenses.join("bluetooth"))?,
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn assemble_swiftui_app(
@@ -1466,7 +1493,7 @@ fn check_swiftui_signature(app: &Path, evidence: &mut Evidence) -> Result<()> {
             verify.output
         );
     }
-    for relative in [
+    let mut binaries = vec![
         "Helpers/miko",
         "Helpers/miko-center-bridge",
         "Helpers/adb",
@@ -1474,7 +1501,11 @@ fn check_swiftui_signature(app: &Path, evidence: &mut Evidence) -> Result<()> {
         "Helpers/gfxstream/lib64/libgfxstream_backend.dylib",
         "Helpers/gfxstream/lib64/vulkan/libvulkan.dylib",
         "Helpers/gfxstream/lib64/vulkan/libMoltenVK.dylib",
-    ] {
+    ];
+    if app.join("Contents/Helpers/rootcanal").exists() {
+        binaries.push("Helpers/rootcanal");
+    }
+    for relative in binaries {
         let path = app.join("Contents").join(relative);
         let check = capture("codesign", &["--verify", "--strict", &path_str(&path)?])?;
         if !check.success {
@@ -2203,7 +2234,9 @@ fn scan_tree_with_options(root: &Path, allow_bundled_image: bool) -> Result<Vec<
             }
             let is_bundled_runtime_file = path.ends_with("miko simulator.app/Contents/Helpers/adb")
                 || path
-                    .ends_with("miko simulator.app/Contents/Resources/gfxstream/source.properties");
+                    .ends_with("miko simulator.app/Contents/Resources/gfxstream/source.properties")
+                || path
+                    .ends_with("miko simulator.app/Contents/Resources/bluetooth/source.properties");
             let reason = if is_bundled_runtime_file && kind.is_file() {
                 None
             } else {

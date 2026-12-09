@@ -12,6 +12,7 @@ struct AvoPlayerConnection: Decodable {
     let frame: Frame?
     let rotation: UInt32?
     let audio_tap: AvoAudioTap?
+    let bluetooth_hci_port: UInt16?
 }
 
 final class AvoPlayerSession {

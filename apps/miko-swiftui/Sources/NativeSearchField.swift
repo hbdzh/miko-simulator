@@ -136,8 +136,13 @@ final class NativeSearchContainer: NSView {
         guard frosted else { return }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let alpha: CGFloat = enabled ? 1.0 : 0.55
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06 * alpha).cgColor
-            layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14 * alpha).cgColor
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.10 * alpha)
+                : NSColor.labelColor.withAlphaComponent(0.06 * alpha)).cgColor
+            layer?.borderColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.14 * alpha)
+                : NSColor.labelColor.withAlphaComponent(0.10 * alpha)).cgColor
             layer?.borderWidth = 0.75
         }
     }

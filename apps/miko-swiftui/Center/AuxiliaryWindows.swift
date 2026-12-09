@@ -133,24 +133,15 @@ class LightweightPanel: NSPanel {
 }
 
 struct LightweightPanelSurface: ViewModifier {
-    @ObservedObject private var blur = MikoWindowBlur.shared
-
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        content
-            .background {
-                if blur.isEnabled {
-                    ZStack {
-                        FrostedSheetBackdrop(forceEffect: true)
-                        WbColor.surface.opacity(0.24)
-                    }
-                    .clipShape(shape)
-                } else {
-                    shape.fill(WbColor.surface)
-                }
-            }
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(WbColor.borderDefault).allowsHitTesting(false))
+        if #available(macOS 26.0, *) {
+            content
+        } else {
+            let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+            content
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
+        }
     }
 }
 
@@ -209,50 +200,115 @@ struct TaskButtonAnchor: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-final class TaskPanelController: NSObject, NSPopoverDelegate {
+final class TaskPanelController: NSObject {
     private weak var model: CenterModel?
-    private let popover = NSPopover()
+    private let panel: MikoFloatingGlassPanel
+    private let hosting: NSHostingView<AnyView>
     private(set) var window: NSWindow?
     private var afterClose: (() -> Void)?
+    private var localMouseMonitor: Any?
+    private var globalMouseMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var deactivateObserver: NSObjectProtocol?
 
     init(model: CenterModel) {
         self.model = model
+        panel = MikoGlassPanelSurface.makeFloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 270))
+        hosting = NSHostingView(rootView: AnyView(TaskCenterView(model: model).frame(width: 360, height: 270)))
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView = MikoGlassPanelSurface.makeBackdrop(content: hosting, cornerRadius: 18)
+        window = panel
         super.init()
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView:
-            TaskCenterView(model: model).frame(width: 360, height: 270))
-        popover.delegate = self
+    }
+
+    deinit {
+        removeMonitors()
     }
 
     func showWindow(_ owner: NSWindow?) {
         guard let owner, owner.isVisible, let content = owner.contentView else { model?.taskPanelDidClose(); return }
-        popover.appearance = model?.windowAppearance
+        panel.appearance = model?.windowAppearance
+        let anchorRect: NSRect
         if let button = model?.taskButtonAnchor, button.window === owner {
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
+            anchorRect = owner.convertToScreen(button.convert(button.bounds, to: nil))
         } else {
             // Menu commands can originate in a window without the library footer.
             let bottom = content.isFlipped ? content.bounds.maxY - 24 : content.bounds.minY + 24
-            let anchor = NSRect(x: content.bounds.minX + 30, y: bottom, width: 1, height: 1)
-            popover.show(relativeTo: anchor, of: content, preferredEdge: .maxY)
+            let rect = NSRect(x: content.bounds.minX + 30, y: bottom, width: 1, height: 1)
+            anchorRect = owner.convertToScreen(content.convert(rect, to: nil))
         }
-        window = popover.contentViewController?.view.window
+        let size = NSSize(width: 360, height: 270)
+        var x = anchorRect.minX
+        var y = anchorRect.maxY + 8
+        if let visible = (owner.screen ?? NSScreen.main)?.visibleFrame {
+            x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
+            y = min(max(y, visible.minY + 8), visible.maxY - size.height - 8)
+        }
+        panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        if panel.parent !== owner {
+            panel.parent?.removeChildWindow(panel)
+            owner.addChildWindow(panel, ordered: .above)
+        }
+        installMonitors()
+        panel.makeKeyAndOrderFront(nil)
+        panel.invalidateShadow()
     }
 
-    func close() { popover.close() }
+    func close() {
+        hideAndNotify()
+    }
 
     func dismissPanel(completion: @escaping () -> Void = {}) {
-        guard popover.isShown else { completion(); return }
+        guard panel.isVisible else { completion(); return }
         afterClose = completion
-        popover.close()
+        hideAndNotify()
     }
 
-    func popoverDidClose(_ notification: Notification) {
+    private func hideAndNotify() {
+        removeMonitors()
+        let wasVisible = panel.isVisible
+        panel.parent?.removeChildWindow(panel)
+        panel.orderOut(nil)
         if let completion = afterClose {
             afterClose = nil
             completion()
-        } else {
+        } else if wasVisible {
             model?.taskPanelDidClose()
         }
+    }
+
+    private func installMonitors() {
+        removeMonitors()
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.close()
+        }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.panel.isVisible else { return event }
+            if event.window === self.panel { return event }
+            if let button = self.model?.taskButtonAnchor,
+               button.window === event.window,
+               button.bounds.contains(button.convert(event.locationInWindow, from: nil)) {
+                return event
+            }
+            self.close()
+            return event
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.panel.isVisible, event.window === self.panel, event.keyCode == 53 else { return event }
+            self.close()
+            return nil
+        }
+        deactivateObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            self?.close()
+        }
+    }
+
+    private func removeMonitors() {
+        if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor); self.localMouseMonitor = nil }
+        if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor); self.globalMouseMonitor = nil }
+        if let localKeyMonitor { NSEvent.removeMonitor(localKeyMonitor); self.localKeyMonitor = nil }
+        if let deactivateObserver { NotificationCenter.default.removeObserver(deactivateObserver); self.deactivateObserver = nil }
     }
 }
 
@@ -271,9 +327,8 @@ final class PaletteWindowController: NSWindowController, NSWindowDelegate {
         panel.delegate = self
         let host = GlassPanelHostingView(rootView: CommandPaletteView(model: model))
         host.wantsLayer = true
-        host.layer?.cornerRadius = 26
-        host.layer?.masksToBounds = true
-        panel.contentView = host
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView = MikoGlassPanelSurface.makeBackdrop(content: host, cornerRadius: 22)
         subscription = model.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async {
                 guard let self, let window = self.window,
@@ -303,7 +358,10 @@ final class PaletteWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { nil }
     func present(relativeTo parent: NSWindow?) {
         guard let window else { return }
-        (window as? LightweightPanel)?.preparePosition(window.centeredOrigin(relativeTo: parent, size: window.frame.size))
+        let usableParent = parent.flatMap {
+            ($0.isVisible && !$0.isMiniaturized && !($0 is MikoFloatingGlassPanel)) ? $0 : nil
+        }
+        (window as? LightweightPanel)?.preparePosition(window.centeredOrigin(relativeTo: usableParent, size: window.frame.size))
         window.appearance = model.windowAppearance
         window.title = model.text("命令搜索", "Command search")
         window.contentView?.layoutSubtreeIfNeeded()
@@ -322,9 +380,11 @@ final class PaletteWindowController: NSWindowController, NSWindowDelegate {
                 window.makeFirstResponder(field)
             }
         } else { (window as? LightweightPanel)?.showAnimated() }
-        if let parent, parent !== window, window.parent !== parent {
+        if let usableParent, usableParent !== window, window.parent !== usableParent {
             window.parent?.removeChildWindow(window)
-            parent.addChildWindow(window, ordered: .above)
+            usableParent.addChildWindow(window, ordered: .above)
+        } else if usableParent == nil {
+            window.parent?.removeChildWindow(window)
         }
     }
     func dismissPanel(immediately: Bool = false, completion: @escaping () -> Void = {}) {

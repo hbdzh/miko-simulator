@@ -41,8 +41,12 @@ Sources/WindowQuality.swift
 Center/AdvancedTools.swift
 Center/AndroidWidgets.swift
 Center/AllDevicesView.swift
+Center/AndroidUIInspector.swift
 Center/AuxiliaryWindows.swift
+Center/AvoAppProcessHost.swift
 Center/AvoAppWindows.swift
+Center/AvoBluetoothBridge.swift
+Center/AvoBluetoothProtocol.swift
 Center/AvoCenterAdapter.swift
 Center/AvoMacBridge.swift
 Center/AvoPlayerSession.swift

@@ -22,11 +22,11 @@
 
 ## 功能亮点
 
-- **应用库直达与独立应用窗口**：打开即见已安装应用，可直接搜索、收藏、拖入 APK 安装或启动独立 Mac 应用窗口，支持应用分身数据隔离、Mac 剪贴板互通与屏幕实时翻译。
-- **高性能 Avo 引擎与 APFS 秒级克隆**：每台引擎运行独立的 `avo-vmm` 进程与 `adb` 端点，共享同一份 Cuttlefish arm64 系统镜像并以 APFS 写时复制（`clonefile`）隔离写入层，多开克隆几乎不占额外磁盘空间。
-- **Metal 渲染与完整外设操控**：共享内存经 `IOSurface` + `Metal` 低延迟渲染；内置键位映射、连点宏、手势录制、原生手柄接入以及跨引擎多开输入同步器。
-- **集中式引擎管理与工具箱**：统一管理多台引擎的 CPU/内存/分辨率配置、系统状态监控、前后摄像头图片/视频输入、GPS 路线模拟、网络环境模拟、共享目录同步与按设备控制的 Magisk Root。
-- **原生桌面外观与后台常驻**：支持浅色、深色与「窗口模糊透明」毛玻璃外观，配备菜单栏快捷控制面板；关闭应用窗口后引擎仍可在后台持续运行，供 CLI、MCP 与自动化流程调用。
+- **应用库直达与独立应用窗口**：打开即见已安装应用，可直接搜索、收藏、拖入 APK 安装或启动独立 Mac 应用窗口；拖拽窗口可自动适配分辨率，支持应用分身数据隔离、中文/Emoji 剪切板安全输入与屏幕实时翻译。
+- **Avo 引擎与低功耗蓝牙桥接**：基于 `avo-vmm`（Avo v1.1.1）与 APFS 写时复制（`clonefile`）多开克隆，共享同一份 Cuttlefish arm64 镜像；内置 `rootcanal` 与 Mac CoreBluetooth BLE 桥接，支持按需将低功耗蓝牙外设独占桥接到当前引擎。
+- **Metal 渲染与完整外设操控**：共享内存经 `IOSurface` + `Metal` 渲染，支持后台降载拷贝；内置键位映射（支持防抖与触控板双指捏合缩放）、连点宏、手势录制、原生手柄接入以及跨引擎多开输入同步器（从端默认后台同步，可一键唤出窗口）。
+- **引擎管理、调试与工具箱**：统一管理默认 Root 模式（无 / Shell Root / Magisk）与 CPU/内存/分辨率策略；提供系统状态监控、前后摄像头图片/视频输入、GPS 路线与网络模拟、共享目录同步、无窗口后台静音录屏及 Android 控件树检查器。
+- **原生桌面外观与后台常驻**：支持浅色、深色与「窗口模糊透明」毛玻璃外观，配备菜单栏快捷面板；关闭应用窗口后引擎仍可在后台持续运行，供 CLI、MCP 与自动化流程调用，支持设置页内下载更新 DMG。
 
 ## 安装与使用
 
@@ -36,8 +36,8 @@
 
 | 发行版本 | 文件名示例 | 适用场景 |
 | --- | --- | --- |
-| **标准轻量版** | `miko-simulator-0.15.0-arm64.dmg` | 体积轻巧，首次创建引擎时按需联网下载或本地导入 Cuttlefish arm64 镜像 |
-| **内置镜像离线版** | `miko-simulator-0.15.0-android15-arm64.dmg` | 随包内置经校验的官方 AOSP Android 15 arm64 镜像（build `13455678`），可免下载离线安装 |
+| **标准轻量版** | `miko-simulator-0.16.0-arm64.dmg` | 体积轻巧，首次创建引擎时按需联网下载或本地导入 Cuttlefish arm64 镜像 |
+| **内置镜像离线版** | `miko-simulator-0.16.0-android15-arm64.dmg` | 随包内置经校验的官方 AOSP Android 15 arm64 镜像（build `13455678`），可免下载离线安装 |
 
 1. 打开下载的 `.dmg`，将 **miko simulator.app** 拖入「应用程序」目录。
 2. 当前公开发行版使用 ad-hoc 签名；首次打开如遇 macOS 安全提示，请前往「系统设置 → 隐私与安全性」点击「仍要打开」。
@@ -78,6 +78,6 @@ miko 模拟器基于 [Jidr](https://github.com/AbdurahmanAlmehdi/jidr) 开发，
 - [定制核心源码、补丁与许可证](https://github.com/hbdzh/miko-simulator/releases/download/v0.10.0/miko-runtime-source-review-0.10.0.tar.gz)
 - [AOSP 项目源码快照](https://github.com/hbdzh/miko-simulator/releases/download/v0.10.0/miko-runtime-source-projects-0.10.0.tar)
 - [AOSP 依赖源码候选包](https://github.com/hbdzh/miko-simulator/releases/download/v0.10.0/miko-runtime-dependency-sources-0.10.0.tar.gz)
-- 溯源说明：[运行时溯源记录](docs/runtime-provenance-local.md) · [Magisk 许可证声明](packaging/magisk/NOTICE.txt)
+- 许可说明：[Magisk 许可证声明](packaging/magisk/NOTICE.txt)
 
 </details>

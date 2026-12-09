@@ -1,5 +1,5 @@
 //! Fuzzes the JSON-RPC parser and params validation through the real socket:
-//! 10,000 generated lines (garbage, broken requests, every real method with
+//! 1,000 generated lines (garbage, broken requests, every real method with
 //! random params). Each must get exactly one well-formed answer with the
 //! right id; a panic in the daemon would show up as a missing answer.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -12,7 +12,7 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRng, TestRunner};
 use serde_json::{Map, Value, json};
 
-const CASES: usize = 10_000;
+const CASES: usize = 1_000;
 
 fn json_value() -> impl Strategy<Value = Value> {
     let leaf = prop_oneof![

@@ -56,6 +56,17 @@ enum PlayerTouch {
         }
     }
 
+    /// Two symmetric finger positions around `(centerX, centerY)` for trackpad
+    /// pinch-to-zoom gestures (`magnifyWithEvent`).
+    static func pinchPair(centerX: Double, centerY: Double, separation: Double) -> ((x: Double, y: Double), (x: Double, y: Double))? {
+        guard centerX.isFinite, centerY.isFinite, separation.isFinite,
+              (0...1).contains(centerX), (0...1).contains(centerY), separation > 0 else { return nil }
+        let half = min(0.45, max(0.015, separation * 0.5))
+        let first = (x: clamp(centerX - half), y: clamp(centerY - half))
+        let second = (x: clamp(centerX + half), y: clamp(centerY + half))
+        return (first, second)
+    }
+
     /// The bridge maps a normalized shown point back to the panel with the
     /// frame's quarter-turn rotation. The second finger goes through the same
     /// path, so both fingers unrotate consistently (input.rs `panel_touches`).

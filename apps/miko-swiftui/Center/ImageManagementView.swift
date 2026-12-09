@@ -164,7 +164,7 @@ struct ImageManagementView: View {
             Image(systemName: "square.3.layers.3d")
                 .font(.system(size: 16, weight: .medium)).foregroundStyle(WbColor.accentText)
                 .frame(width: 38, height: 38)
-                .background(WbColor.accentContainer.opacity(0.8), in: RoundedRectangle(cornerRadius: 11))
+                .background(WbColor.accentContainer.opacity(0.8), in: RoundedRectangle(cornerRadius: WbRadius.lg))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
                 Text("\(Device.apiLabel(image.api)) · \(Device.imageTagLabel(image.tag)) · \(image.abi)")
@@ -215,12 +215,13 @@ struct ImageManagementView: View {
                 Spacer(minLength: 12)
                 if model.usesCenterFixture {
                     Button(model.text("安装镜像…", "Install image…")) { installing = true }
-                        .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent).disabled(loading || removing)
+                        .buttonStyle(WbPillButtonStyle(prominent: true)).disabled(loading || removing)
                 } else {
                     Button(model.text("导入镜像…", "Import image…")) { model.chooseAvoImage { added in if added { load() } } }
+                        .buttonStyle(WbPillButtonStyle())
                         .disabled(loading || removing || download.downloading || download.checkingOffer)
                     Button(model.text("下载镜像…", "Download image…"), action: { download.checkOffers(model: model) })
-                        .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
+                        .buttonStyle(WbPillButtonStyle(prominent: true))
                         .disabled(loading || removing || download.downloading || download.checkingOffer)
                 }
             }
@@ -236,8 +237,7 @@ struct ImageManagementView: View {
                             }.disabled(download.cancelling)
                         }
                     }.font(.caption)
-                    if let progress = download.downloadProgress, download.downloading { ProgressView(value: progress) }
-                    else { ProgressView().controlSize(.small) }
+                    AvoSlimProgressBar(value: download.downloading ? download.downloadProgress : nil)
                     if let error = download.cancelError {
                         Label(error, systemImage: WbIcon.warning).font(.caption)
                             .foregroundStyle(WbColor.negative).textSelection(.enabled)
@@ -340,7 +340,7 @@ private struct ImageOfferPickerSheet: View {
                             Image(systemName: "square.3.layers.3d")
                                 .font(.system(size: 16, weight: .medium)).foregroundStyle(WbColor.accentText)
                                 .frame(width: 36, height: 36)
-                                .background(WbColor.accentContainer.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
+                                .background(WbColor.accentContainer.opacity(0.8), in: RoundedRectangle(cornerRadius: WbRadius.lg))
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
                                     Text("Android \(candidate.version) · API \(candidate.api)")
@@ -375,7 +375,7 @@ private struct ImageOfferPickerSheet: View {
                                 Button(bundled ? model.text("安装内置", "Install bundled") : model.text("下载", "Download")) {
                                     onSelect(candidate)
                                 }
-                                .buttonStyle(.borderedProminent).controlSize(.small).tint(WbColor.accent)
+                                .buttonStyle(WbPillButtonStyle(prominent: true)).controlSize(.small)
                             } else {
                                 Button(bundled ? model.text("安装内置", "Install bundled") : model.text("下载", "Download")) {
                                     onSelect(candidate)

@@ -99,6 +99,20 @@ enum MappingPlacementMode: Hashable {
     }
 }
 
+/// Adds subtle finger-sized landing variance to mapped game touches so repeated
+/// key taps do not land on the exact same pixel every time.
+enum MappingTouchJitter {
+    static func point(x: Double, y: Double, radius: Double = 0.008) -> (x: Double, y: Double) {
+        guard radius > 0, x.isFinite, y.isFinite else { return (x, y) }
+        let angle = Double.random(in: 0..<(2 * .pi))
+        let distance = sqrt(Double.random(in: 0...1)) * radius
+        return (
+            min(1, max(0, x + cos(angle) * distance)),
+            min(1, max(0, y + sin(angle) * distance))
+        )
+    }
+}
+
 /// A final path position must be sent before its touch is released.
 struct MappingPathStep {
     let x: Double

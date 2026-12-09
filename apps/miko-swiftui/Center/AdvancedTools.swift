@@ -85,6 +85,8 @@ struct AdvancedToolsView: View {
     @State private var developerError: String?
     @State private var testSIMEnabled = false
     @State private var gpsMode = 0
+    @State private var headlessRecordSeconds = 10
+    @State private var inspectUI = false
     @StateObject private var rootDraft = RootPropertyDraft()
     @State private var toolSearch = ""
     @State private var cameraEdits = DeviceCameraEdits()
@@ -242,7 +244,7 @@ struct AdvancedToolsView: View {
                                     if case .failure(let error) = result { message = model.readable(error) }
                                 })
                             }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(WbPillButtonStyle(prominent: true))
                                 .disabled(model.busy.contains(id))
                         }
                     }
@@ -528,11 +530,29 @@ struct AdvancedToolsView: View {
                 LabeledContent(t("引擎音频", "Engine audio")) {
                     Toggle(t("MP4 包含引擎音频", "Include engine audio in MP4"), isOn: Binding(get: { model.recordAudio }, set: { model.setRecordAudio($0) })).disabled(model.recording.contains(id))
                 }
+                LabeledContent(t("无窗口后台录制（静音）", "Headless recording (silent)")) {
+                    HStack(spacing: 8) {
+                        Picker("", selection: $headlessRecordSeconds) {
+                            Text(t("5 秒", "5s")).tag(5)
+                            Text(t("10 秒", "10s")).tag(10)
+                            Text(t("30 秒", "30s")).tag(30)
+                            Text(t("60 秒", "60s")).tag(60)
+                        }
+                        .labelsHidden()
+                        .wbDropdownStyle()
+                        .frame(width: 96)
+                        Button(t("后台录制 MP4…", "Record headless MP4…")) {
+                            model.recordHeadless(device: id, seconds: headlessRecordSeconds)
+                        }
+                        .buttonStyle(WbPillButtonStyle())
+                        .disabled(!running || model.busy.contains(id) || model.recording.contains(id))
+                    }
+                }
             } footer: {
                 DeviceToolActions {
                     Button(model.recording.contains(id) ? t("停止录屏", "Stop recording") : t("开始录屏", "Start recording")) {
                         model.toggleRecording(device: id)
-                    }.buttonStyle(.borderedProminent)
+                    }.buttonStyle(WbPillButtonStyle(prominent: true))
                 }
             }
         case 5: phoneTools
@@ -646,7 +666,7 @@ struct AdvancedToolsView: View {
             Button(t("应用", "Apply")) {
                 guard let n = batteryCharge else { return }
                 call("battery.set", ["level": n, "charger": charger], complete: showBattery)
-            }.buttonStyle(.borderedProminent).disabled(!batteryLoaded || batteryCharge == nil || reads.contains("battery.get"))
+            }.buttonStyle(WbPillButtonStyle(prominent: true)).disabled(!batteryLoaded || batteryCharge == nil || reads.contains("battery.get"))
         }
     }
 
@@ -704,7 +724,7 @@ struct AdvancedToolsView: View {
                             }
                         }
                         Button(t("设置位置", "Set location"), action: submitCoordinates)
-                            .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
+                            .buttonStyle(WbPillButtonStyle(prominent: true))
                             .disabled(lat.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                       || lon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
@@ -836,7 +856,7 @@ struct AdvancedToolsView: View {
                     }
                 } else {
                     Button(t("播放", "Play"), action: playRoute)
-                        .buttonStyle(.borderedProminent).disabled(routePath.isEmpty)
+                        .buttonStyle(WbPillButtonStyle(prominent: true)).disabled(routePath.isEmpty)
                 }
             }
         }.disabled(!running || working)
@@ -907,7 +927,7 @@ struct AdvancedToolsView: View {
                                 message = t("引擎尚未达到所选网络状态，请稍后重新读取。", "The engine has not reached the selected network state. Read it again shortly.")
                             }
                         }
-                    }.buttonStyle(.borderedProminent).disabled(!connectivityDraft)
+                    }.buttonStyle(WbPillButtonStyle(prominent: true)).disabled(!connectivityDraft)
                 }
                 .disabled(!running || working)
             } header: { Text(t("网络连接", "Connectivity")).id("device-tool-2") }
@@ -1110,7 +1130,7 @@ struct AdvancedToolsView: View {
                 DeviceToolActions {
                     Button(testSIMEnabled ? t("更新信号", "Update signal") : t("启用测试 SIM", "Enable test SIM")) {
                         call("phone.gsm", ["signal": signal]) { _ in testSIMEnabled = true }
-                    }.buttonStyle(.borderedProminent)
+                    }.buttonStyle(WbPillButtonStyle(prominent: true))
                 }.disabled(!running || working)
             }
             Divider()
@@ -1171,7 +1191,7 @@ struct AdvancedToolsView: View {
                 .accessibilityLabel(t("引擎剪贴板内容", "Engine clipboard contents"))
             DeviceToolActions {
                 Button(t("写入引擎剪贴板", "Write engine clipboard")) { call("clipboard.set", ["text": clipboard]) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(WbPillButtonStyle(prominent: true))
             }
         }
     }
@@ -1189,7 +1209,7 @@ struct AdvancedToolsView: View {
                 }.disabled(!running || working || fingerprintNeedsRestart)
                 if fingerprintNeedsRestart {
                     Button(t("重启引擎", "Restart engine")) { model.restart(id) }
-                        .buttonStyle(.borderedProminent).disabled(!running || model.busy.contains(id))
+                        .buttonStyle(WbPillButtonStyle(prominent: true)).disabled(!running || model.busy.contains(id))
                 }
                 if fingerprintReady || model.usesCenterFixture {
                     Button(t("打开 Android 设置", "Open Android Settings")) {
@@ -1279,7 +1299,7 @@ struct AdvancedToolsView: View {
                     Button(t("还原更改", "Revert changes")) {
                         cameraEdits.revert(); message = ""
                     }.disabled(!cameraDirty)
-                    Button(t("应用", "Apply")) { applyCamera() }.buttonStyle(.borderedProminent)
+                    Button(t("应用", "Apply")) { applyCamera() }.buttonStyle(WbPillButtonStyle(prominent: true))
                         .disabled(!cameraDirty || reads.contains("camera.get") || (mixedCameraDefaults && !model.usesCenterFixture))
                         .accessibilityIdentifier("camera-apply")
                 }
@@ -1305,6 +1325,14 @@ struct AdvancedToolsView: View {
                         .labelsHidden().frame(width: 180).disabled(!developerLoaded)
                         .accessibilityLabel(t("动画倍率", "Animation scale"))
                 }
+                LabeledContent(t("界面控件树", "UI hierarchy")) {
+                    Button(t("检查当前控件树…", "Inspect UI tree…")) { inspectUI = true }
+                        .buttonStyle(WbPillButtonStyle())
+                        .disabled(!running)
+                        .sheet(isPresented: $inspectUI) {
+                            AndroidUIInspectorSheet(model: model, deviceID: id)
+                        }
+                }
             }
         }
     }
@@ -1315,7 +1343,7 @@ struct AdvancedToolsView: View {
                     Button(t("应用开发者选项", "Apply developer options")) {
                         call("dev.set", ["show_taps": showTaps, "pointer_location": pointer,
                                          "layout_bounds": layoutBounds, "animation_scale": animation])
-                    }.buttonStyle(.borderedProminent)
+                    }.buttonStyle(WbPillButtonStyle(prominent: true))
                 }
             }
         }

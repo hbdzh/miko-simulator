@@ -84,13 +84,127 @@ private final class AvoFrameRing {
     }
 }
 
+private final class AvoFrameSwapchain: @unchecked Sendable {
+    let ring: AvoFrameRing
+    private let surfaces: [IOSurface]
+    private let textures: [MTLTexture]
+    private let lock = NSLock()
+    private let copyQueue = DispatchQueue(label: "ly.miko.player.frame-copy", qos: .userInteractive)
+    private var readySlot: Int?
+    private var readySequence: UInt64 = 0
+    private var presentingSlot: Int?
+    private var copying = false
+    private var cancelled = false
+
+    init?(ring: AvoFrameRing, device: MTLDevice) {
+        let stride = (ring.width * 4 + 63) / 64 * 64
+        let properties: [IOSurfacePropertyKey: any Sendable] = [
+            .width: ring.width, .height: ring.height, .bytesPerElement: 4,
+            .bytesPerRow: stride, .allocSize: stride * ring.height,
+            .pixelFormat: ring.rgba ? 0x5247_4241 : 0x4247_5241,
+        ]
+        var surfaces: [IOSurface] = []
+        var textures: [MTLTexture] = []
+        for _ in 0..<3 {
+            guard let surface = IOSurface(properties: properties) else { return nil }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: ring.rgba ? .rgba8Unorm : .bgra8Unorm,
+                width: ring.width, height: ring.height, mipmapped: false)
+            descriptor.storageMode = .shared
+            descriptor.usage = .shaderRead
+            guard let texture = device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else { return nil }
+            surfaces.append(surface)
+            textures.append(texture)
+        }
+        self.ring = ring
+        self.surfaces = surfaces
+        self.textures = textures
+    }
+
+    func invalidate() {
+        lock.withLock { cancelled = true }
+    }
+
+    func requestLatestIfNeeded() {
+        let shouldStart = lock.withLock { () -> Bool in
+            guard !cancelled, !copying, ring.sequence > readySequence else { return false }
+            copying = true
+            return true
+        }
+        guard shouldStart else { return }
+        copyQueue.async { [self] in drainCopies() }
+    }
+
+    private func drainCopies() {
+        while true {
+            let slot: Int? = lock.withLock {
+                guard !cancelled, ring.sequence > readySequence else {
+                    copying = false
+                    return nil
+                }
+                return (0..<3).first { $0 != presentingSlot && $0 != readySlot }
+            }
+            guard let slot else { return }
+            let copied = ring.copyLatest(to: surfaces[slot])
+            let keepGoing = lock.withLock { () -> Bool in
+                guard !cancelled else {
+                    copying = false
+                    return false
+                }
+                if let copied, copied > readySequence {
+                    readySlot = slot
+                    readySequence = copied
+                }
+                if ring.sequence > readySequence {
+                    return true
+                }
+                copying = false
+                return false
+            }
+            if !keepGoing { return }
+        }
+    }
+
+    /// Acquires the newest copied texture for rendering or screenshot capture.
+    /// When `allowSyncFallback` is true (e.g. initial headless frame), copies
+    /// synchronously if the background queue has not published a frame yet.
+    func acquireReadyTexture(allowSyncFallback: Bool = false) -> (slot: Int, texture: MTLTexture, sequence: UInt64)? {
+        let ready = lock.withLock { () -> (Int, MTLTexture, UInt64)? in
+            guard !cancelled, let slot = readySlot, readySequence > 0 else { return nil }
+            presentingSlot = slot
+            return (slot, textures[slot], readySequence)
+        }
+        if let ready { return ready }
+        guard allowSyncFallback, ring.sequence > 0 else { return nil }
+        let fallbackSlot: Int? = lock.withLock {
+            guard !cancelled else { return nil }
+            return (0..<3).first { $0 != presentingSlot && $0 != readySlot }
+        }
+        guard let fallbackSlot, let copied = ring.copyLatest(to: surfaces[fallbackSlot]) else { return nil }
+        return lock.withLock {
+            guard !cancelled else { return nil }
+            if copied > readySequence {
+                readySlot = fallbackSlot
+                readySequence = copied
+            }
+            guard let slot = readySlot else { return nil }
+            presentingSlot = slot
+            return (slot, textures[slot], readySequence)
+        }
+    }
+
+    func releasePresentingSlot(_ slot: Int) {
+        lock.withLock {
+            if presentingSlot == slot { presentingSlot = nil }
+        }
+    }
+}
+
 final class AvoPlayerView: MTKView, MTKViewDelegate {
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
-    private var ring: AvoFrameRing?
+    private var swapchain: AvoFrameSwapchain?
     private var source: String?
-    private var surface: IOSurface?
-    private var texture: MTLTexture?
     private var inFlight: MTLCommandBuffer?
     private var shown: UInt64 = 0
     private var shownSize = CGSize.zero
@@ -127,7 +241,10 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
         }
     }
 
-    deinit { if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) } }
+    deinit {
+        swapchain?.invalidate()
+        if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) }
+    }
 
     @available(*, unavailable)
     required init(coder: NSCoder) { fatalError("AvoPlayerView is created in code") }
@@ -136,37 +253,24 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
         let rotated = self.rotation != rotation
         self.rotation = rotation
         if name == source {
-            if rotated, let ring { onDisplaySize?(logicalSize(ring)) }
+            if rotated, let ring = swapchain?.ring { onDisplaySize?(logicalSize(ring)) }
             return
         }
         guard let name else {
             finishRecording()
-            ring = nil
-            surface = nil
-            texture = nil
+            swapchain?.invalidate()
+            swapchain = nil
             source = nil
             shown = 0
             return
         }
-        guard let ring = AvoFrameRing(name: name), let device else { return }
-        let stride = (ring.width * 4 + 63) / 64 * 64
-        let properties: [IOSurfacePropertyKey: any Sendable] = [
-            .width: ring.width, .height: ring.height, .bytesPerElement: 4,
-            .bytesPerRow: stride, .allocSize: stride * ring.height,
-            .pixelFormat: ring.rgba ? 0x5247_4241 : 0x4247_5241,
-        ]
-        guard let surface = IOSurface(properties: properties) else { return }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: ring.rgba ? .rgba8Unorm : .bgra8Unorm,
-            width: ring.width, height: ring.height, mipmapped: false)
-        descriptor.storageMode = .shared
-        descriptor.usage = .shaderRead
-        guard let texture = device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else { return }
-        self.ring = ring
-        self.surface = surface
-        self.texture = texture
+        guard let ring = AvoFrameRing(name: name), let device,
+              let next = AvoFrameSwapchain(ring: ring, device: device) else { return }
+        swapchain?.invalidate()
+        swapchain = next
         source = name
         shown = 0
+        next.requestLatestIfNeeded()
         onDisplaySize?(logicalSize(ring))
     }
 
@@ -174,7 +278,7 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
 
     func startRecording(url: URL, audio: AvoAudioTap?, fragmented: Bool = true,
                         completion: @escaping (Result<AvoScreenRecorder.Saved, Error>) -> Void) throws {
-        guard let device, let ring, ring.sequence > 0 else { throw CocoaError(.fileReadUnknown) }
+        guard let device, let ring = swapchain?.ring, ring.sequence > 0 else { throw CocoaError(.fileReadUnknown) }
         recorder = try AvoScreenRecorder(url: url, size: logicalSize(ring), device: device, tap: audio, fragmented: fragmented) { [weak self] writer, result in
             if let self, self.recorder === writer {
                 self.recorder = nil
@@ -189,8 +293,11 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
     func finishRecording() { recorder?.finish() }
 
     func screenshot() -> CGImage? {
-        guard let ring, let texture, let device, shown > 0, let commands = queue.makeCommandBuffer() else { return nil }
-        let size = logicalSize(ring)
+        guard let swapchain, let device, shown > 0,
+              let acquired = swapchain.acquireReadyTexture(allowSyncFallback: true) else { return nil }
+        defer { swapchain.releasePresentingSlot(acquired.slot) }
+        guard let commands = queue.makeCommandBuffer() else { return nil }
+        let size = logicalSize(swapchain.ring)
         let width = Int(size.width), height = Int(size.height)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
         descriptor.storageMode = .shared
@@ -199,7 +306,7 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].storeAction = .store
-        guard render(texture, into: pass, size: size, commands: commands) else { return nil }
+        guard render(acquired.texture, into: pass, size: size, commands: commands) else { return nil }
         commands.commit()
         commands.waitUntilCompleted()
         guard commands.status == .completed else { return nil }
@@ -222,16 +329,28 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
     func draw(in view: MTKView) {
         if let inFlight, inFlight.status != .completed, inFlight.status != .error { return }
         let visible = !isHiddenOrHasHiddenAncestor && window?.isMiniaturized == false
-        guard let ring, let surface, let texture, ring.sequence > 0, visible || recorder != nil,
-              ring.sequence != shown || drawableSize != shownSize || rotation != shownRotation || recordingNeedsFrame else { return }
-        guard let sequence = ring.copyLatest(to: surface),
-              let commands = queue.makeCommandBuffer() else { return }
+        guard let swapchain, swapchain.ring.sequence > 0, visible || recorder != nil else { return }
+        swapchain.requestLatestIfNeeded()
+        guard let acquired = swapchain.acquireReadyTexture(allowSyncFallback: recordingNeedsFrame) else { return }
+        let sequence = acquired.sequence
+        let texture = acquired.texture
+        guard sequence != shown || drawableSize != shownSize || rotation != shownRotation || recordingNeedsFrame else {
+            swapchain.releasePresentingSlot(acquired.slot)
+            return
+        }
+        guard let commands = queue.makeCommandBuffer() else {
+            swapchain.releasePresentingSlot(acquired.slot)
+            return
+        }
         var presented = false
         if visible, let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
            render(texture, into: pass, size: drawableSize, commands: commands) {
             commands.present(drawable)
             presented = true
-        } else if recorder == nil { return }
+        } else if recorder == nil {
+            swapchain.releasePresentingSlot(acquired.slot)
+            return
+        }
         if let recorder, let target = recorder.target() {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = target.texture
@@ -245,6 +364,9 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
             } else {
                 recorder.drop()
             }
+        }
+        commands.addCompletedHandler { [weak swapchain] _ in
+            swapchain?.releasePresentingSlot(acquired.slot)
         }
         commands.commit()
         inFlight = commands
@@ -276,7 +398,7 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
     }
 
     private func contentRect(in size: CGSize) -> CGRect {
-        guard let ring else { return .zero }
+        guard let ring = swapchain?.ring else { return .zero }
         let logical = logicalSize(ring)
         let scale = min(size.width / logical.width, size.height / logical.height)
         let width = logical.width * scale, height = logical.height * scale

@@ -67,7 +67,7 @@ private enum PlayerChromePalette {
     static let accentIcon = MikoColor.accentText.color
 }
 
-private enum PlayerChromeMetrics {
+enum PlayerChromeMetrics {
     /// 40 pt toolbar (WbLayout.windowDeviceToolbarWidth), compact icon targets.
     static let toolButton: CGFloat = 28 * 1.05
     static let toolGlyph: CGFloat = 13 * 1.05
@@ -138,6 +138,7 @@ struct PlayerToolsSidebar<MoreContent: View>: View {
     let language: Int
     @ViewBuilder var moreContent: () -> MoreContent
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     private let topPadding = WbSpace.sm - 2
     private let bottomPadding = WbSpace.sm
@@ -356,6 +357,7 @@ struct ContentView: View {
     @ObservedObject var sidebar: SidebarState
     @ObservedObject var chrome: PlayerChromeState
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
     @State private var notice: String?
     @State private var noticeGeneration = 0
     @State private var gamepadPanelShown = false
@@ -564,7 +566,7 @@ struct ContentView: View {
                 Button(t("接管为主控", "Take over", language)) {
                     transport.onSyncTakeOver?()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(WbPillButtonStyle(prominent: true))
                 .controlSize(.mini)
             }
             .padding(.horizontal, 12)
@@ -592,7 +594,10 @@ struct ContentView: View {
                 let title = t("正在启动引擎…", "Starting the engine…", language)
                 Text(title).wbFont(WbType.title)
                 if let progress {
-                    ProgressView(value: progress).frame(maxWidth: 220)
+                    AvoSlimProgressBar(value: progress,
+                                       trackColor: Color.white.opacity(0.16),
+                                       fillColor: WbColor.accent)
+                        .frame(maxWidth: 220)
                 } else {
                     ProgressView().controlSize(.small)
                 }
@@ -607,9 +612,10 @@ struct ContentView: View {
                 HStack(spacing: WbSpace.sm) {
                     if transport.onStartDevice != nil {
                         Button(t("启动引擎", "Start engine", language)) { transport.startDevice() }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(WbPillButtonStyle(prominent: true))
                     }
                     Button(t("重新连接", "Reconnect", language)) { transport.reconnect() }
+                        .buttonStyle(WbPillButtonStyle())
                         .disabled(!canReconnect)
                 }
             case .disconnected(let reason):
@@ -618,7 +624,7 @@ struct ContentView: View {
                 Text(PlayerDiagnosis.describe(reason, language: language))
                     .wbFont(WbType.caption).foregroundStyle(Color.white.opacity(0.72)).multilineTextAlignment(.center)
                 Button(t("重新连接", "Reconnect", language)) { transport.reconnect() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(WbPillButtonStyle(prominent: true))
                     .disabled(!canReconnect)
                 if !canReconnect {
                     Text(reconnectBlocker).wbFont(WbType.caption).foregroundStyle(Color.white.opacity(0.72))
@@ -854,7 +860,7 @@ struct ContentView: View {
                 }
                 if transport.recording == .recording, let stop = chrome.toggleRecordingAction {
                     Button(t("停止", "Stop", language), action: stop)
-                        .buttonStyle(.bordered).controlSize(.small)
+                        .buttonStyle(WbPillButtonStyle()).controlSize(.small)
                         .accessibilityLabel(t("停止视频录制", "Stop video recording", language))
                 }
             }
@@ -939,8 +945,9 @@ struct ContentView: View {
                     .buttonStyle(.borderless).disabled(transport.scriptRecordFinishing)
                     .help(t("暂停录制", "Pause recording", language))
             }
-            Button(transport.scriptRecordFinishing ? t("保存中…", "Saving…", language) : t("停止", "Stop", language)) { stopRecordingFromHUD() }
-                .buttonStyle(.borderedProminent).controlSize(.small).tint(PlayerChromePalette.negative)
+            Button(transport.scriptRecordFinishing ? t("保存中…", "Saving…", language) : t("停止", "Stop", language),
+                   role: .destructive) { stopRecordingFromHUD() }
+                .buttonStyle(WbPillButtonStyle(prominent: true)).controlSize(.small)
                 .disabled(transport.scriptRecordFinishing)
                 .help(t("停止并保存录制", "Stop and save the recording", language))
         } else {
@@ -1214,34 +1221,6 @@ private enum KeyMappingActions {
     }
 }
 
-private struct KeyMappingGlassSurface: ViewModifier {
-    var cornerRadius: CGFloat = 8
-    var selected = false
-    var hovered = false
-    var pressed = false
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let fill: Color = if selected {
-            PlayerChromePalette.accent.opacity(pressed ? 0.22 : (hovered ? 0.16 : 0.12))
-        } else {
-            Color.primary.opacity(pressed ? 0.10 : (hovered ? 0.065 : 0.035))
-        }
-        let border: Color = if selected {
-            PlayerChromePalette.accent.opacity(0.55)
-        } else {
-            WbColor.borderDefault.opacity(hovered ? 1.0 : 0.8)
-        }
-
-        content
-            .background(fill, in: shape)
-            .overlay(
-                shape.strokeBorder(border, lineWidth: 1)
-                    .allowsHitTesting(false)
-            )
-    }
-}
-
 private enum KeyMappingMenuOption {
     case item(title: String, selected: Bool = false, destructive: Bool = false, action: () -> Void)
     case separator
@@ -1396,44 +1375,6 @@ private struct KeyMappingListRow<MenuContent: View>: View {
     }
 }
 
-private struct KeyMappingFooterButtonModifier: ViewModifier {
-    var prominent = false
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if prominent {
-            content.buttonStyle(.borderedProminent).tint(WbColor.accent).controlSize(.regular)
-        } else {
-            content.buttonStyle(KeyMappingGlassFooterButtonStyle())
-        }
-    }
-}
-
-private struct KeyMappingGlassFooterButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var hovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(WbColor.textPrimary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .frame(minHeight: 28)
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .modifier(
-                KeyMappingGlassSurface(
-                    cornerRadius: 8,
-                    hovered: hovered && isEnabled,
-                    pressed: configuration.isPressed && isEnabled
-                )
-            )
-            .opacity(isEnabled ? 1 : 0.42)
-            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
-            .animation(.easeOut(duration: 0.14), value: hovered)
-            .onHover { hovered = $0 }
-    }
-}
-
 private struct SchemeActionStyle: ButtonStyle {
     @State private var hovered = false
     func makeBody(configuration: Configuration) -> some View {
@@ -1450,6 +1391,7 @@ struct KeyMappingSidePanel: View {
     @ObservedObject var mapping: KeyMappingStore
     @ObservedObject var chrome: PlayerChromeState
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
     @State private var appliedTemplate: MappingTemplate?
     @AppStorage("miko.keymap.autoSwitch") private var globalAutoSwitch = false
 
@@ -1485,7 +1427,7 @@ struct KeyMappingSidePanel: View {
         .background {
             if blur.isEnabled {
                 if chrome.fullscreen {
-                    Rectangle().fill(.ultraThinMaterial)
+                    Rectangle().fill(WbColor.chrome.opacity(0.84))
                 }
             } else {
                 WbColor.chrome
@@ -1894,16 +1836,21 @@ struct KeyMappingSidePanel: View {
         if mapping.hasOtherRotationBindings(for: rotation) {
             HStack(spacing: 4) {
                 Text(t("清空", "Clear", language))
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WbColor.textPrimary)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .frame(minHeight: 26)
-            .modifier(KeyMappingGlassSurface(cornerRadius: 8))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme),
+                        in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
+                    .strokeBorder(WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
             .overlay {
                 KeyMappingMenuTriggerOverlay {
                     var items: [KeyMappingMenuOption] = []
@@ -1925,7 +1872,7 @@ struct KeyMappingSidePanel: View {
                 mapping.clear(rotation: rotation)
                 appliedTemplate = nil
             }
-            .modifier(KeyMappingFooterButtonModifier())
+            .buttonStyle(WbPillButtonStyle())
             .disabled(!hasCurrent)
         }
     }
@@ -1941,7 +1888,7 @@ struct KeyMappingSidePanel: View {
                     mapping.cancel()
                 }
             }
-            .modifier(KeyMappingFooterButtonModifier())
+            .buttonStyle(WbPillButtonStyle())
             Button(t("保存", "Save", language)) {
                 do {
                     try mapping.save()
@@ -1950,7 +1897,7 @@ struct KeyMappingSidePanel: View {
                     transport.onStatus?(KeyMappingFailure.describe(error, language: language))
                 }
             }
-            .modifier(KeyMappingFooterButtonModifier(prominent: true))
+            .buttonStyle(WbPillButtonStyle(prominent: true))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)

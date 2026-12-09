@@ -8,6 +8,7 @@ final class SyncPanelCoordinator: ObservableObject {
     private var controller: SyncPanelWindowController?
 
     var isVisible: Bool { controller?.window?.isVisible == true }
+    var window: NSWindow? { controller?.window }
 
     func present(model: CenterModel, preselect: [String] = [], app: AndroidApp? = nil) {
         if let controller {
@@ -148,10 +149,12 @@ final class SyncPanelWindowController: NSWindowController, NSWindowDelegate {
 
     func show() {
         panelState.seed(from: model.devices, session: model.syncHub.session, preselect: [])
-        window?.positionForOpening(relativeTo: NSApp.keyWindow ?? model.centerWindow)
         model.refreshSyncStatus()
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        model.presentWorkspaceWindow(window)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        model.syncActivationPolicy(closing: window)
     }
 }
 
@@ -351,6 +354,7 @@ struct SyncPanelView: View {
             followerStatus: followerModel?.status,
             appStatus: appStatus(device: device, isMember: isMember, isLeader: isLeader),
             onRetry: retryAction(device: device, isMember: isMember, isLeader: isLeader),
+            onOpenWindow: openWindowAction(device: device, isMember: isMember, isLeader: isLeader),
             resolutionText: size.map { "\($0.width)×\($0.height)" },
             hasMismatch: hasMismatch,
             onToggleMember: { toggleMember(device.id, currentlyMember: isMember) },
@@ -382,6 +386,12 @@ struct SyncPanelView: View {
         case .failed(let message): return t("检查失败：\(message)", "Check failed: \(message)", language)
         case .checking, .none: return t("正在检查应用…", "Checking app…", language)
         }
+    }
+
+    private func openWindowAction(device: Device, isMember: Bool, isLeader: Bool) -> (() -> Void)? {
+        guard isSyncing, isMember, !isLeader, let app = state.contextApp,
+              !appWindows.hasWindow(device: device.id, package: app.package) else { return nil }
+        return { model.openSeparateAppWindow(app, device: device.id) }
     }
 
     private func retryAction(device: Device, isMember: Bool, isLeader: Bool) -> (() -> Void)? {
@@ -481,12 +491,11 @@ struct SyncPanelView: View {
                 }
                 Button(t("管理引擎", "Manage Engines", language)) { model.showAllDevices() }
             } else {
-                Button(action: primaryAction) {
+                Button(role: isSyncing ? .destructive : nil, action: primaryAction) {
                     Label(isSyncing ? t("停止同步", "Stop sync", language) : t("开始同步", "Start sync", language),
                           systemImage: isSyncing ? "stop.fill" : "rectangle.on.rectangle")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(isSyncing ? WbColor.negative : WbColor.accent)
+                .buttonStyle(WbPillButtonStyle(prominent: true))
                 .disabled(!isSyncing && validationError != nil)
             }
         }
@@ -603,6 +612,7 @@ private struct SyncDeviceRow: View {
     let followerStatus: SyncFollowerStatus?
     let appStatus: String?
     let onRetry: (() -> Void)?
+    let onOpenWindow: (() -> Void)?
     let resolutionText: String?
     let hasMismatch: Bool
     let onToggleMember: () -> Void
@@ -674,6 +684,10 @@ private struct SyncDeviceRow: View {
 
             if let onRetry {
                 Button(t("重试", "Retry", language), action: onRetry).buttonStyle(WbPillButtonStyle()).controlSize(.small)
+            } else if let onOpenWindow {
+                Button(t("显示窗口", "Show window", language), action: onOpenWindow)
+                    .buttonStyle(WbPillButtonStyle())
+                    .controlSize(.small)
             }
 
             if !isLeader {
@@ -688,6 +702,9 @@ private struct SyncDeviceRow: View {
         .wbDivider()
         .onHover { hovered = $0 }
         .contextMenu {
+            if let onOpenWindow {
+                Button(t("显示从端窗口", "Show follower window", language), action: onOpenWindow)
+            }
             if !isLeader {
                 Button(t("设为主控", "Set as leader", language), action: onSetLeader)
             }

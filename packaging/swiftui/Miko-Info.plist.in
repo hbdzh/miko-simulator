@@ -59,6 +59,8 @@
 	<string>miko uses the Mac camera as the camera source you select for an Android device.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>miko uses your Mac microphone for Android devices when you enable it.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>miko lets a running Android device discover and bond with nearby Bluetooth LE peripherals when you enable Bluetooth sharing.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>

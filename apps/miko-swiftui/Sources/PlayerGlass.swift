@@ -43,17 +43,165 @@ struct FloatingWindowButtons: NSViewRepresentable {
 }
 
 struct FloatingPlayerBarStyle: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
     func body(content: Content) -> some View {
-        content
+        let base = content
             .padding(.leading, 10)
             .padding(.trailing, 6)
             .padding(.vertical, 3)
-            .background {
-                Capsule().fill(.regularMaterial)
-                    .contentShape(Capsule())
-                    .gesture(WindowDragGesture())
-            }
-            .overlay { Capsule().strokeBorder(.primary.opacity(0.12), lineWidth: 0.5).allowsHitTesting(false) }
+        if #available(macOS 26.0, *) {
+            base
+                .background {
+                    Capsule()
+                        .fill(.thinMaterial)
+                        .overlay {
+                            Capsule().fill(colorScheme == .dark ? Color.black.opacity(0.18) : Color.white.opacity(0.46))
+                        }
+                }
+                .glassEffect(colorScheme == .dark ? .regular : .clear.tint(.white.opacity(0.22)), in: Capsule())
+                .contentShape(Capsule())
+                .gesture(WindowDragGesture())
+        } else {
+            base
+                .background {
+                    Capsule().fill(.regularMaterial)
+                        .contentShape(Capsule())
+                        .gesture(WindowDragGesture())
+                }
+                .overlay { Capsule().strokeBorder(.primary.opacity(0.12), lineWidth: 0.5).allowsHitTesting(false) }
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+private final class AdaptiveGlassEffectView: NSGlassEffectView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyGlassAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyGlassAppearance()
+    }
+
+    private func applyGlassAppearance() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if isDark {
+            style = .regular
+            tintColor = nil
+        } else {
+            style = .clear
+            tintColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22)
+        }
+    }
+}
+
+private final class FrostedGlassContainerView: NSView {
+    private let effectView = NSVisualEffectView()
+    private let tintView = PassThroughTintView()
+    private let fullEffect: Bool
+
+    init(content: NSView, cornerRadius: CGFloat, mask: NSImage, fullEffect: Bool) {
+        self.fullEffect = fullEffect
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.masksToBounds = true
+        effectView.material = MikoWindowBlur.frostedMaterial
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.maskImage = mask
+        effectView.translatesAutoresizingMaskIntoConstraints = false
+        tintView.wantsLayer = true
+        tintView.translatesAutoresizingMaskIntoConstraints = false
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(effectView)
+        addSubview(tintView)
+        addSubview(content)
+        NSLayoutConstraint.activate([
+            effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            effectView.topAnchor.constraint(equalTo: topAnchor),
+            effectView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            tintView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            tintView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            tintView.topAnchor.constraint(equalTo: topAnchor),
+            tintView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor),
+            content.topAnchor.constraint(equalTo: topAnchor),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        applyAppearance()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        effectView.alphaValue = fullEffect ? 1.0 : (isDark ? 0.50 : 0.86)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            tintView.layer?.backgroundColor = (isDark
+                ? NSColor(srgbRed: 0.12, green: 0.13, blue: 0.15, alpha: 0.25)
+                : NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.44)).cgColor
+        }
+    }
+}
+
+final class MikoFloatingGlassPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+enum MikoGlassPanelSurface {
+    static func makeFloatingPanel(contentRect: NSRect, level: NSWindow.Level = .popUpMenu, activates: Bool = false) -> MikoFloatingGlassPanel {
+        let panel = MikoFloatingGlassPanel(contentRect: contentRect,
+                                           styleMask: activates ? [.borderless] : [.nonactivatingPanel, .borderless],
+                                           backing: .buffered, defer: false)
+        panel.level = level
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        return panel
+    }
+
+    static func makeBackdrop(content: NSView, cornerRadius: CGFloat) -> NSView {
+        let mask = roundedMask(cornerRadius: cornerRadius)
+        if #available(macOS 26.0, *) {
+            let glass = AdaptiveGlassEffectView()
+            glass.cornerRadius = cornerRadius
+            glass.contentView = FrostedGlassContainerView(content: content, cornerRadius: cornerRadius, mask: mask, fullEffect: false)
+            return glass
+        }
+        return FrostedGlassContainerView(content: content, cornerRadius: cornerRadius, mask: mask, fullEffect: true)
+    }
+
+    private static func roundedMask(cornerRadius: CGFloat) -> NSImage {
+        let side = cornerRadius * 2 + 4
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            NSColor.clear.setFill()
+            rect.fill()
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: cornerRadius + 1, left: cornerRadius + 1, bottom: cornerRadius + 1, right: cornerRadius + 1)
+        image.resizingMode = .stretch
+        return image
     }
 }
 
@@ -64,6 +212,8 @@ extension Font {
 /// App-wide toggle synchronizing behind-window frosted glass blur across AppKit and SwiftUI surfaces.
 final class MikoWindowBlur: ObservableObject {
     static let shared = MikoWindowBlur()
+    static let frostedMaterial: NSVisualEffectView.Material = .underWindowBackground
+    static let frostedSurfaceTintAlpha: CGFloat = 0.52
     @Published private(set) var isEnabled = false
 
     func setEnabled(_ enabled: Bool) {
@@ -105,7 +255,7 @@ private class FrostedLayerView: NSView {
     private let effectView: NSVisualEffectView = {
         let view = NSVisualEffectView()
         view.blendingMode = .behindWindow
-        view.material = .popover
+        view.material = MikoWindowBlur.frostedMaterial
         view.state = .active
         view.autoresizingMask = [.width, .height]
         return view
@@ -144,7 +294,7 @@ private class FrostedLayerView: NSView {
 
     func updateTint() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            tintView.layer?.backgroundColor = NSColor(WbColor.surface).withAlphaComponent(0.24).cgColor
+            tintView.layer?.backgroundColor = NSColor(WbColor.surface).withAlphaComponent(MikoWindowBlur.frostedSurfaceTintAlpha).cgColor
         }
     }
 }
@@ -172,7 +322,7 @@ struct FrostedSheetBackdrop: NSViewRepresentable {
         if forceEffect {
             let effect = NSVisualEffectView()
             effect.blendingMode = .behindWindow
-            effect.material = .popover
+            effect.material = MikoWindowBlur.frostedMaterial
             effect.state = .active
             return effect
         }
@@ -394,7 +544,7 @@ class WindowSurfaceView: NSVisualEffectView {
         let frosted = MikoWindowBlur.shared.isEnabled
         if frosted {
             blendingMode = .behindWindow
-            material = .popover
+            material = MikoWindowBlur.frostedMaterial
             state = .active
         } else {
             blendingMode = .withinWindow
@@ -403,7 +553,7 @@ class WindowSurfaceView: NSVisualEffectView {
         }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             tintView.layer?.backgroundColor = frosted
-                ? NSColor(WbColor.surface).withAlphaComponent(0.24).cgColor
+                ? NSColor(WbColor.surface).withAlphaComponent(MikoWindowBlur.frostedSurfaceTintAlpha).cgColor
                 : NSColor(WbColor.surface).cgColor
         }
         if managesWindowBackground, let window {
@@ -454,29 +604,63 @@ extension NSWindow {
 
 struct PlayerGlassSurface: ViewModifier {
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
     var cornerRadius: CGFloat = 12
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let fill: AnyShapeStyle = if blur.isEnabled {
+            AnyShapeStyle(colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.56))
+        } else {
+            AnyShapeStyle(WbColor.raised)
+        }
+        let border = blur.isEnabled
+            ? (colorScheme == .dark ? Color.white.opacity(0.12) : Color.primary.opacity(0.10))
+            : WbColor.borderDefault
         content
-            .background(WbColor.raised.opacity(blur.isEnabled ? 0.78 : 1), in: shape)
-            .overlay(shape.strokeBorder(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderDefault).allowsHitTesting(false))
+            .background(fill, in: shape)
+            .overlay(shape.strokeBorder(border).allowsHitTesting(false))
+    }
+}
+
+enum WbControlChrome {
+    static func fill(blur: Bool, colorScheme: ColorScheme, pressed: Bool = false) -> AnyShapeStyle {
+        if blur {
+            if colorScheme == .dark {
+                return AnyShapeStyle(Color.white.opacity(pressed ? 0.18 : 0.10))
+            }
+            return AnyShapeStyle(Color.primary.opacity(pressed ? 0.13 : 0.07))
+        }
+        if colorScheme == .dark {
+            return AnyShapeStyle(WbColor.control)
+        }
+        return AnyShapeStyle(pressed ? WbColor.control : WbColor.raised)
+    }
+
+    static func border(blur: Bool, colorScheme: ColorScheme) -> Color {
+        if blur {
+            return colorScheme == .dark ? Color.white.opacity(0.14) : Color.primary.opacity(0.10)
+        }
+        return colorScheme == .dark ? WbColor.borderSubtle : WbColor.borderDefault
     }
 }
 
 struct WbTextFieldStyle: TextFieldStyle {
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     func _body(configuration: TextField<Self._Label>) -> some View {
         if blur.isEnabled {
+            let fill = colorScheme == .dark ? Color.white.opacity(0.10) : Color.primary.opacity(0.06)
+            let border = colorScheme == .dark ? Color.white.opacity(0.14) : Color.primary.opacity(0.10)
             configuration
                 .textFieldStyle(.plain)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(fill, in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous)
+                        .strokeBorder(border, lineWidth: 0.75)
                 )
         } else {
             configuration
@@ -498,4 +682,38 @@ struct PlayerCanvasGlassSurface: ViewModifier {
 
 enum PlayerScriptControlMetrics {
     static let height: CGFloat = 44
+}
+
+struct AvoSlimProgressBar: View {
+    let value: Double?
+    var trackColor: Color = Color.primary.opacity(0.10)
+    var fillColor: Color = WbColor.accent
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = max(geometry.size.width, 1)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(trackColor)
+                if let value {
+                    Capsule()
+                        .fill(fillColor)
+                        .frame(width: max(6, width * min(max(value, 0), 1)))
+                        .animation(.easeOut(duration: 0.25), value: value)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                        let cycle = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.25) / 1.25
+                        let eased = cycle < 0.5 ? 2 * cycle * cycle : 1 - pow(-2 * cycle + 2, 2) / 2
+                        let phase = -0.34 + 1.38 * eased
+                        Capsule()
+                            .fill(fillColor)
+                            .frame(width: width * 0.34)
+                            .offset(x: width * phase)
+                    }
+                }
+            }
+            .clipShape(Capsule())
+        }
+        .frame(height: 4)
+    }
 }

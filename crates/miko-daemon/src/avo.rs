@@ -597,6 +597,14 @@ pub(crate) struct AppWindowTarget {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct AppWindowResize {
+    #[serde(flatten)]
+    target: AppWindowTarget,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct AppWindowInput {
     #[serde(flatten)]
     target: AppWindowTarget,
@@ -728,6 +736,25 @@ fn memory_budget_percent(data: &Path) -> u8 {
         .and_then(|value| value.trim().parse().ok())
         .filter(|value| *value == 0 || (10..=100).contains(value))
         .unwrap_or(0)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SettingsSet {
+    /// Default Root mode for new devices: none, adb, or magisk.
+    default_root_mode: Option<presets::RootMode>,
+    /// Percentage of host physical memory, or 0 to disable the limit.
+    budget_percent: Option<u8>,
+    /// Minutes of inactivity before pausing idle devices, or 0 to disable.
+    auto_hibernate_minutes: Option<u32>,
+}
+
+fn default_root_mode(data: &Path) -> presets::RootMode {
+    std::fs::read_to_string(data.join("default-root-mode"))
+        .ok()
+        .map_or(presets::RootMode::None, |value| {
+            presets::RootMode::from_str(&value)
+        })
 }
 
 pub(crate) fn auto_pause_minutes(data: &Path) -> u32 {
@@ -1783,10 +1810,12 @@ impl AvoProvider {
                     let session = slot.as_mut().ok_or_else(|| {
                         MikoError::not_found("a synchronization follower stopped")
                     })?;
-                    let (scanout, id) = session
-                        .instance
-                        .app_window_for_package(&package)
-                        .ok_or_else(|| MikoError::not_found("the follower app window is closed"))?;
+                    let (scanout, id) = ensure_follower_app_window(
+                        &mut session.instance,
+                        &package,
+                        (geometry.0, geometry.1),
+                    )
+                    .await?;
                     if session.instance.app_window_input_busy(scanout, id, 0)? {
                         return Ok(());
                     }
@@ -2004,6 +2033,8 @@ impl AvoProvider {
             shared_mount: Option<&'static str>,
             audio_tap: Option<AudioTap>,
             disk_full: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            bluetooth_hci_port: Option<u16>,
             #[serde(flatten)]
             info: ConnectionInfo,
         }
@@ -2013,6 +2044,7 @@ impl AvoProvider {
             shared_mount: session.instance.shared_mount().map(SharedMount::as_str),
             audio_tap: session.instance.audio_tap(),
             disk_full: session.instance.disk_full(),
+            bluetooth_hci_port: session.instance.bluetooth_hci_port(),
             info,
         })
         .map_err(|e| MikoError::unexpected(e.to_string()))
@@ -2152,6 +2184,11 @@ impl CommandProvider for AvoProvider {
                 "Switch an app window between portrait and landscape",
             )
             .long_running(),
+            CommandSpec::new::<AppWindowResize>(
+                "avo.app_window_resize",
+                "Resize an app window's virtual display",
+            )
+            .long_running(),
             CommandSpec::new::<AppWindowInput>(
                 "avo.app_window_input",
                 "Send touch or an Android key to an app display",
@@ -2180,6 +2217,8 @@ impl CommandProvider for AvoProvider {
                 "auto_pause.set",
                 "Set the automatic idle pause interval",
             ),
+            CommandSpec::new::<NoParams>("settings.get", "Read default device policies"),
+            CommandSpec::new::<SettingsSet>("settings.set", "Update default device policies"),
             CommandSpec::new::<NoParams>("memory_budget.get", "Read the device memory budget"),
             CommandSpec::new::<NoParams>(
                 "host.budget",
@@ -2514,6 +2553,49 @@ impl CommandProvider for AvoProvider {
                 }
                 Ok(json!({"minutes": params.minutes}))
             }
+            "settings.get" => {
+                let _: NoParams = parse_params(params)?;
+                let data = &ctx.daemon.paths().data;
+                Ok(json!({
+                    "default_root_mode": default_root_mode(data).as_str(),
+                    "budget_percent": memory_budget_percent(data),
+                    "auto_hibernate_minutes": auto_pause_minutes(data),
+                }))
+            }
+            "settings.set" => {
+                let params: SettingsSet = parse_params(params)?;
+                let data = &ctx.daemon.paths().data;
+                if let Some(mode) = params.default_root_mode {
+                    std::fs::write(data.join("default-root-mode"), mode.as_str()).map_err(
+                        |error| MikoError::unexpected(format!("saving default root mode: {error}")),
+                    )?;
+                }
+                if let Some(percent) = params.budget_percent {
+                    if percent != 0 && !(10..=100).contains(&percent) {
+                        return Err(MikoError::usage(
+                            "memory budget must be 0 or 10–100 percent",
+                        ));
+                    }
+                    let _start = self.starting.lock().await;
+                    std::fs::write(data.join("memory-budget-percent"), percent.to_string())
+                        .map_err(|error| {
+                            MikoError::unexpected(format!("saving memory budget: {error}"))
+                        })?;
+                }
+                if let Some(minutes) = params.auto_hibernate_minutes {
+                    if ![0, 1, 5, 15, 30].contains(&minutes) {
+                        return Err(MikoError::usage("invalid idle pause interval"));
+                    }
+                    std::fs::write(data.join("auto-pause-minutes"), minutes.to_string()).map_err(
+                        |error| MikoError::unexpected(format!("saving automatic pause: {error}")),
+                    )?;
+                }
+                Ok(json!({
+                    "default_root_mode": default_root_mode(data).as_str(),
+                    "budget_percent": memory_budget_percent(data),
+                    "auto_hibernate_minutes": auto_pause_minutes(data),
+                }))
+            }
             "profile.list" => {
                 let _: NoParams = parse_params(params)?;
                 Ok(presets::list())
@@ -2522,7 +2604,8 @@ impl CommandProvider for AvoProvider {
             "device.create" | "device.create_from_profile" => {
                 let _profiles = self.profiles.lock().await;
                 let create = if method == "device.create_from_profile" {
-                    parse_params::<presets::FromProfile>(params)?.create()?
+                    let default_root = default_root_mode(&ctx.daemon.paths().data);
+                    parse_params::<presets::FromProfile>(params)?.create(default_root)?
                 } else {
                     parse_params(params)?
                 };
@@ -3444,11 +3527,20 @@ impl CommandProvider for AvoProvider {
                     .ok_or_else(|| MikoError::not_found("the Avo boot has stopped"))?
                     .instance;
                 if method == "avo.app_window_rotate" {
-                    return Ok(json!(
-                        instance
-                            .rotate_app_window(target.scanout, target.window_id)
-                            .await?
-                    ));
+                    let package = instance.app_window_package(target.scanout, target.window_id)?;
+                    let updated = instance
+                        .rotate_app_window(target.scanout, target.window_id)
+                        .await?;
+                    drop(slot);
+                    self.sync_follower_app_window_size(
+                        sync.as_ref(),
+                        target.boot_id,
+                        &package,
+                        updated.width,
+                        updated.height,
+                    )
+                    .await;
+                    return Ok(json!(updated));
                 }
                 instance
                     .close_app_window(target.scanout, target.window_id)
@@ -3467,6 +3559,36 @@ impl CommandProvider for AvoProvider {
                     }
                 }
                 Ok(json!({}))
+            }
+            "avo.app_window_resize" => {
+                let params: AppWindowResize = parse_params(params)?;
+                let target = params.target;
+                let vm = self.by_boot(target.boot_id).await?;
+                let sync = self.sync.lock().await;
+                let mut slot = vm.session.lock().await;
+                let instance = &mut slot
+                    .as_mut()
+                    .ok_or_else(|| MikoError::not_found("the Avo boot has stopped"))?
+                    .instance;
+                let package = instance.app_window_package(target.scanout, target.window_id)?;
+                let updated = instance
+                    .resize_app_window(
+                        target.scanout,
+                        target.window_id,
+                        params.width,
+                        params.height,
+                    )
+                    .await?;
+                drop(slot);
+                self.sync_follower_app_window_size(
+                    sync.as_ref(),
+                    target.boot_id,
+                    &package,
+                    updated.width,
+                    updated.height,
+                )
+                .await;
+                Ok(json!(updated))
             }
             "avo.app_window_input" => {
                 let params: AppWindowInput = parse_params(params)?;
@@ -3641,12 +3763,12 @@ impl CommandProvider for AvoProvider {
                             let session = slot.as_mut().ok_or_else(|| {
                                 MikoError::not_found("a synchronization follower stopped")
                             })?;
-                            let (scanout, id) = session
-                                .instance
-                                .app_window_for_package(&package)
-                                .ok_or_else(|| {
-                                MikoError::not_found("the follower app window is closed")
-                            })?;
+                            let (scanout, id) = ensure_follower_app_window(
+                                &mut session.instance,
+                                &package,
+                                (geometry.0, geometry.1),
+                            )
+                            .await?;
                             if session.instance.app_window_input_busy(scanout, id, 0)? {
                                 return Ok(());
                             }
@@ -4243,4 +4365,52 @@ impl CommandProvider for AvoProvider {
             _ => Err(MikoError::not_found(method)),
         }
     }
+}
+
+impl AvoProvider {
+    async fn sync_follower_app_window_size(
+        &self,
+        sync: Option<&SyncSession>,
+        leader: Uuid,
+        package: &str,
+        width: u32,
+        height: u32,
+    ) {
+        let Some(active) = sync.filter(|active| active.leader == leader) else {
+            return;
+        };
+        for &boot in &active.followers {
+            if let Ok(follower) = self.by_boot(boot).await
+                && let Some(session) = follower.session.lock().await.as_mut()
+                && let Some((scanout, id)) = session.instance.app_window_for_package(package)
+            {
+                let _ = session
+                    .instance
+                    .resize_app_window(scanout, id, width, height)
+                    .await;
+            }
+        }
+    }
+}
+
+async fn ensure_follower_app_window(
+    instance: &mut Instance,
+    package: &str,
+    leader_size: (u32, u32),
+) -> MikoResult<(u8, Uuid)> {
+    if let Some(found) = instance.app_window_for_package(package) {
+        return Ok(found);
+    }
+    let opened = instance.open_app_window(package).await?;
+    if (opened.width, opened.height) != leader_size {
+        let _ = instance
+            .resize_app_window(
+                opened.scanout,
+                opened.window_id,
+                leader_size.0,
+                leader_size.1,
+            )
+            .await;
+    }
+    Ok((opened.scanout, opened.window_id))
 }

@@ -43,6 +43,21 @@ enum AvoAppShortcuts {
         SHA256.hash(data: Data(value.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
+    static func cachedMetadata(device: String, package: String) -> (name: String, icon: String?)? {
+        let files = FileManager.default
+        let directory = files.homeDirectoryForCurrentUser.appendingPathComponent("Applications/miko Apps/\(component(device))", isDirectory: true)
+        guard let bundles = try? files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return nil }
+        for bundle in bundles where bundle.pathExtension == "app" {
+            let info = NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))
+            guard info?["MikoShortcutPackage"] as? String == package else { continue }
+            let name = (info?["CFBundleDisplayName"] as? String) ?? (info?["CFBundleName"] as? String)
+            guard let name, !name.isEmpty else { continue }
+            let icon = bundle.appendingPathComponent("Contents/Resources/AppIcon.icns")
+            return (name, files.fileExists(atPath: icon.path) ? icon.path : nil)
+        }
+        return nil
+    }
+
     private static func component(_ value: String) -> String {
         let cleaned = value.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         return cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "App" : cleaned
@@ -193,7 +208,7 @@ struct AvoAppWindowKey: Hashable {
     let package: String
 }
 
-private struct AvoAppDisplay: Decodable {
+struct AvoAppDisplay: Decodable {
     struct Frame: Decodable { let shm_name: String }
     let boot_id: String
     let window_id: String
@@ -212,20 +227,49 @@ enum AppFollowerState: Equatable {
     case opening, ready, missing, closed, failed(String)
 }
 
+struct AvoAppLaunchNotice: Equatable {
+    let key: AvoAppWindowKey
+    var name: String
+    var icon: String?
+}
+
+private final class AvoRemoteAppHost {
+    let key: AvoAppWindowKey
+    let digest: String
+    var app: AndroidApp
+    var runningApplication: NSRunningApplication?
+    var ready = false
+
+    init(key: AvoAppWindowKey, digest: String, app: AndroidApp, runningApplication: NSRunningApplication?) {
+        self.key = key
+        self.digest = digest
+        self.app = app
+        self.runningApplication = runningApplication
+    }
+}
+
 final class AvoAppWindows: ObservableObject {
     private weak var model: CenterModel?
     @Published private var windows: [AvoAppWindowKey: AvoAppWindow] = [:]
-    @Published private var opening = Set<AvoAppWindowKey>()
+    @Published private var remoteHosts: [AvoAppWindowKey: AvoRemoteAppHost] = [:]
+    @Published private(set) var opening = Set<AvoAppWindowKey>()
+    @Published private(set) var launchHUDNotice: AvoAppLaunchNotice?
     private var requestedForeground: AvoAppWindowKey?
-    private weak var requestingWindow: NSWindow?
-    private var requestingApplication: pid_t?
-    private var frontWindow: NSWindow? {
-        NSApp.keyWindow ?? NSApp.orderedWindows.first { $0.isVisible && !$0.isMiniaturized && $0.isOnActiveSpace }
-    }
     private var mappingOnOpen = Set<AvoAppWindowKey>()
     @Published private(set) var followerStates: [AvoAppWindowKey: AppFollowerState] = [:]
     private var waitingForBoot: [String: [(AndroidApp, AvoAppWindowKey, Bool)]] = [:]
+    private var pendingLaunchOrder: [AvoAppLaunchNotice] = []
+    private var dismissedHUDKeys = Set<AvoAppWindowKey>()
+    private var hudRevealWork: DispatchWorkItem?
+    private var launchHUD: AvoLaunchHUDController?
     private var syncUpdates: AnyCancellable?
+    private var catalogUpdates: AnyCancellable?
+    private var hostObservers: [NSObjectProtocol] = []
+    private var hostPollTimer: Timer?
+
+    private var usesIndependentHosts: Bool {
+        Bundle.main.bundleIdentifier != nil && model?.usesCenterFixture != true
+    }
 
     func deviceID(for window: NSWindow?) -> String? {
         windows.first { $0.value.window === window }?.key.device
@@ -247,16 +291,89 @@ final class AvoAppWindows: ObservableObject {
 
     init(model: CenterModel) {
         self.model = model
+        guard !model.isAppHost else { return }
+        let home = AvoAppHostNotification.resolveHomeKey()
+        let distributed = DistributedNotificationCenter.default()
+        hostObservers = [
+            distributed.addObserver(forName: AvoAppHostNotification.ready, object: home, queue: .main) { [weak self] note in
+                guard let self,
+                      let device = note.userInfo?["device"] as? String,
+                      let package = note.userInfo?["package"] as? String else { return }
+                let key = AvoAppWindowKey(device: device, package: package)
+                self.opening.remove(key)
+                self.finishLaunchHUD(key: key)
+                if let host = self.remoteHosts[key] {
+                    host.ready = true
+                    if let pid = note.userInfo?["pid"] as? Int {
+                        host.runningApplication = NSRunningApplication(processIdentifier: pid_t(pid))
+                    }
+                    self.objectWillChange.send()
+                }
+            },
+            distributed.addObserver(forName: AvoAppHostNotification.closed, object: home, queue: .main) { [weak self] note in
+                guard let self,
+                      let device = note.userInfo?["device"] as? String,
+                      let package = note.userInfo?["package"] as? String else { return }
+                let key = AvoAppWindowKey(device: device, package: package)
+                self.opening.remove(key)
+                self.finishLaunchHUD(key: key)
+                if self.remoteHosts.removeValue(forKey: key) != nil {
+                    if let session = self.model?.syncHub.session,
+                       session.leader == device || session.followers.contains(where: { $0.device == device }) {
+                        self.followerStates[key] = .closed
+                    }
+                }
+            },
+        ]
+        hostPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self, !self.remoteHosts.isEmpty else { return }
+            let stale = self.remoteHosts.filter { $0.value.runningApplication?.isTerminated == true }.map(\.key)
+            for key in stale {
+                self.remoteHosts.removeValue(forKey: key)
+                self.opening.remove(key)
+                self.finishLaunchHUD(key: key)
+            }
+        }
         syncUpdates = model.syncHub.$session.sink { [weak self] session in
             guard let self else { return }
             guard let session else { self.followerStates.removeAll(); return }
-            for (key, window) in Array(self.windows) where key.device == session.leader {
-                for follower in session.followers where self.windows[AvoAppWindowKey(device: follower.device, package: key.package)] == nil {
+            let leaderKeys = Set(self.windows.keys.filter { $0.device == session.leader })
+                .union(self.remoteHosts.keys.filter { $0.device == session.leader })
+            for key in leaderKeys {
+                guard let app = self.windows[key]?.app ?? self.remoteHosts[key]?.app else { continue }
+                for follower in session.followers {
                     let followerKey = AvoAppWindowKey(device: follower.device, package: key.package)
-                    if self.followerStates[followerKey] == nil { self.open(window.app, device: follower.device, activate: false) }
+                    if !self.hasWindow(device: follower.device, package: key.package),
+                       self.followerStates[followerKey] == nil {
+                        self.open(app, device: follower.device, activate: false)
+                    }
                 }
             }
         }
+        let center = NotificationCenter.default
+        center.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            self?.syncLaunchHUD(immediate: true)
+        }
+        center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            self?.syncLaunchHUD(immediate: false)
+        }
+        catalogUpdates = model.$lastInstalledApps
+            .receive(on: RunLoop.main)
+            .sink { [weak self] catalog in
+                guard let self, !self.pendingLaunchOrder.isEmpty else { return }
+                var changed = false
+                for index in self.pendingLaunchOrder.indices {
+                    let key = self.pendingLaunchOrder[index].key
+                    if let app = catalog[key.device]?.first(where: { $0.package == key.package }) {
+                        if self.pendingLaunchOrder[index].name != app.name || self.pendingLaunchOrder[index].icon != app.icon {
+                            self.pendingLaunchOrder[index].name = app.name
+                            self.pendingLaunchOrder[index].icon = app.icon
+                            changed = true
+                        }
+                    }
+                }
+                if changed { self.syncLaunchHUD(immediate: false) }
+            }
     }
 
     func stopRecording(device: String) -> Bool {
@@ -264,16 +381,30 @@ final class AvoAppWindows: ObservableObject {
         return false
     }
 
-    func hasWindow(device: String) -> Bool { windows.keys.contains { $0.device == device } }
-    func hasWindow(device: String, package: String) -> Bool { windows[AvoAppWindowKey(device: device, package: package)] != nil }
+    func hasWindow(device: String) -> Bool {
+        windows.keys.contains { $0.device == device } || remoteHosts.keys.contains { $0.device == device }
+    }
+
+    func hasWindow(device: String, package: String) -> Bool {
+        let key = AvoAppWindowKey(device: device, package: package)
+        return windows[key] != nil || remoteHosts[key] != nil
+    }
+
     func isOpening(device: String, package: String) -> Bool { opening.contains(AvoAppWindowKey(device: device, package: package)) }
     var layoutWindows: [(NSWindow, DeviceWindowLayoutSpec?)] {
         windows.values.sorted { $0.window.windowNumber < $1.window.windowNumber }.map { ($0.window, $0.gridLayoutSpec) }
     }
-    var hasWindows: Bool { !windows.isEmpty }
+    var hasWindows: Bool { !windows.isEmpty || !remoteHosts.isEmpty }
+    var hasBlockingWindows: Bool { !windows.isEmpty }
 
     func setBadge(device: String, package: String, count: Int) {
-        windows[AvoAppWindowKey(device: device, package: package)]?.setBadge(count)
+        let key = AvoAppWindowKey(device: device, package: package)
+        windows[key]?.setBadge(count)
+        if let remote = remoteHosts[key] {
+            DistributedNotificationCenter.default().postNotificationName(
+                AvoAppHostNotification.badge, object: remote.digest,
+                userInfo: ["count": count], deliverImmediately: true)
+        }
     }
 
     func receivePlayback(_ data: [String: Any]) {
@@ -286,7 +417,13 @@ final class AvoAppWindows: ObservableObject {
 
     func followersReady(device: String, package: String) -> Bool {
         guard let session = model?.syncHub.session, session.leader == device else { return true }
-        return session.followers.allSatisfy { windows[AvoAppWindowKey(device: $0.device, package: package)] != nil }
+        return session.followers.allSatisfy { follower in
+            if let apps = model?.lastInstalledApps[follower.device],
+               !apps.contains(where: { $0.package == package }) {
+                return false
+            }
+            return true
+        }
     }
 
     func retryFollower(_ app: AndroidApp, device: String) {
@@ -310,17 +447,107 @@ final class AvoAppWindows: ObservableObject {
     }
 
     func focus(device: String, package: String) -> Bool {
-        guard let window = windows[AvoAppWindowKey(device: device, package: package)] else { return false }
-        window.focus()
-        return true
+        let key = AvoAppWindowKey(device: device, package: package)
+        if let window = windows[key] {
+            window.focus()
+            return true
+        }
+        if let remote = remoteHosts[key], remote.runningApplication?.isTerminated != true {
+            DistributedNotificationCenter.default().postNotificationName(
+                AvoAppHostNotification.activate, object: remote.digest,
+                userInfo: ["openMapping": false], deliverImmediately: true)
+            remote.runningApplication?.activate(options: [])
+            return true
+        }
+        return false
     }
 
     func openMapping(_ app: AndroidApp, device: String) {
         let key = AvoAppWindowKey(device: device, package: app.package)
         if let window = windows[key] { window.focus(); window.openMapping(); return }
+        if let remote = remoteHosts[key], remote.runningApplication?.isTerminated != true {
+            DistributedNotificationCenter.default().postNotificationName(
+                AvoAppHostNotification.activate, object: remote.digest,
+                userInfo: ["openMapping": true], deliverImmediately: true)
+            remote.runningApplication?.activate(options: [])
+            return
+        }
         guard model?.devices.contains(where: { $0.id == device }) == true else { return }
         mappingOnOpen.insert(key)
         open(app, device: device)
+    }
+
+    func beginShortcutLaunch(device: String, package: String) {
+        let key = AvoAppWindowKey(device: device, package: package)
+        guard !hasWindow(device: device, package: package) else { return }
+        let app = model?.lastInstalledApps[device]?.first(where: { $0.package == package })
+        let fallback = app == nil ? AvoAppShortcuts.cachedMetadata(device: device, package: package) : nil
+        let running = model?.devices.first(where: { $0.id == device })?.running == true
+        scheduleLaunchHUD(key: key, name: app?.name ?? fallback?.name ?? package, icon: app?.icon ?? fallback?.icon, immediate: !running)
+    }
+
+    func endShortcutLaunch(device: String, package: String) {
+        finishLaunchHUD(key: AvoAppWindowKey(device: device, package: package))
+    }
+
+    func refreshLaunchHUDVisibility() {
+        syncLaunchHUD(immediate: true)
+    }
+
+    private var shouldSuppressHUD: Bool {
+        guard let center = model?.centerWindow else { return false }
+        return NSApp.isActive && center.isVisible && !center.isMiniaturized && center.isOnActiveSpace
+    }
+
+    private func scheduleLaunchHUD(key: AvoAppWindowKey, name: String, icon: String?, immediate: Bool) {
+        dismissedHUDKeys.remove(key)
+        let notice = AvoAppLaunchNotice(key: key, name: name, icon: icon)
+        pendingLaunchOrder.removeAll { $0.key == key }
+        pendingLaunchOrder.append(notice)
+        if immediate || launchHUDNotice != nil {
+            syncLaunchHUD(immediate: true)
+        } else if hudRevealWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                self?.hudRevealWork = nil
+                self?.syncLaunchHUD(immediate: true)
+            }
+            hudRevealWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
+    }
+
+    private func finishLaunchHUD(key: AvoAppWindowKey) {
+        pendingLaunchOrder.removeAll { $0.key == key }
+        dismissedHUDKeys.remove(key)
+        syncLaunchHUD(immediate: false)
+    }
+
+    fileprivate func dismissLaunchHUD(for key: AvoAppWindowKey) {
+        dismissedHUDKeys.insert(key)
+        syncLaunchHUD(immediate: false)
+    }
+
+    private func syncLaunchHUD(immediate: Bool) {
+        guard let target = pendingLaunchOrder.last(where: { !dismissedHUDKeys.contains($0.key) }) else {
+            hudRevealWork?.cancel()
+            hudRevealWork = nil
+            launchHUDNotice = nil
+            launchHUD?.hide()
+            return
+        }
+        if shouldSuppressHUD {
+            launchHUDNotice = nil
+            launchHUD?.hide()
+            return
+        }
+        guard immediate || launchHUDNotice != nil else { return }
+        hudRevealWork?.cancel()
+        hudRevealWork = nil
+        launchHUDNotice = target
+        if launchHUD == nil, let model {
+            launchHUD = AvoLaunchHUDController(model: model, appWindows: self)
+        }
+        launchHUD?.show()
     }
 
     func open(_ app: AndroidApp, device: String, activate: Bool = true) {
@@ -328,12 +555,26 @@ final class AvoAppWindows: ObservableObject {
         let key = AvoAppWindowKey(device: device, package: app.package)
         if activate {
             requestedForeground = windows[key] == nil ? key : nil
-            requestingWindow = frontWindow
-            requestingApplication = NSWorkspace.shared.frontmostApplication?.processIdentifier
         }
         if let existing = windows[key] {
+            finishLaunchHUD(key: key)
             if activate { model.rememberOpenedApp(app, device: device); existing.focus() }
             return
+        }
+        if let remote = remoteHosts[key], remote.runningApplication?.isTerminated != true {
+            finishLaunchHUD(key: key)
+            if activate {
+                model.rememberOpenedApp(app, device: device)
+                DistributedNotificationCenter.default().postNotificationName(
+                    AvoAppHostNotification.activate, object: remote.digest,
+                    userInfo: ["openMapping": false], deliverImmediately: true)
+                remote.runningApplication?.activate(options: [])
+            }
+            return
+        }
+        remoteHosts.removeValue(forKey: key)
+        if activate {
+            scheduleLaunchHUD(key: key, name: app.name, icon: app.icon, immediate: !entry.running)
         }
         guard opening.insert(key).inserted else { return }
         if !activate {
@@ -350,6 +591,7 @@ final class AvoAppWindows: ObservableObject {
                 case .success: self?.launch(app, key: key, activate: activate)
                 case .failure(let error):
                     self?.opening.remove(key)
+                    if activate { self?.finishLaunchHUD(key: key) }
                     if self?.requestedForeground == key { self?.requestedForeground = nil }
                     self?.mappingOnOpen.remove(key)
                     if activate { model?.showError(error) } else { self?.followerStates[key] = .failed(model?.readable(error) ?? error.localizedDescription) }
@@ -364,9 +606,10 @@ final class AvoAppWindows: ObservableObject {
                 case .success:
                     for (app, key, activate) in requests { self.launch(app, key: key, activate: activate) }
                 case .failure(let error):
-                    for (_, key, _) in requests {
+                    for (_, key, activate) in requests {
                         self.opening.remove(key)
                         self.mappingOnOpen.remove(key)
+                        if activate { self.finishLaunchHUD(key: key) }
                         if self.requestedForeground == key { self.requestedForeground = nil }
                     }
                     for (_, key, activate) in requests {
@@ -378,16 +621,36 @@ final class AvoAppWindows: ObservableObject {
     }
 
     private func launch(_ app: AndroidApp, key: AvoAppWindowKey, activate: Bool) {
+        // Sync followers without an explicit window use headless offscreen VirtualDisplays
+        // inside the daemon so follower Dock apps are never popped up uninvited.
+        if !activate {
+            model?.call("avo.app_window_open", ["device": key.device, "package": key.package]) { [weak self] result in
+                guard let self, let model = self.model else { return }
+                self.opening.remove(key)
+                switch result {
+                case .success:
+                    self.followerStates[key] = .ready
+                case .failure(let error):
+                    self.followerStates[key] = .failed(model.readable(error))
+                }
+            }
+            return
+        }
+        if usesIndependentHosts,
+           let executable = Bundle.main.executableURL {
+            launchStandaloneProcess(app, key: key, executable: executable)
+            return
+        }
         model?.call("avo.app_window_open", ["device": key.device, "package": key.package]) { [weak self] result in
             guard let self, let model = self.model else { return }
             self.opening.remove(key)
+            if activate { self.finishLaunchHUD(key: key) }
             do {
                 let display = try model.decode(result.get(), as: AvoAppDisplay.self)
                 do {
                     let window = try AvoAppWindow(app: app, display: display, device: key.device, model: model)
                     self.windows[key] = window
-                    if !activate { self.followerStates[key] = .ready }
-                    else { self.followerStates.removeValue(forKey: key) }
+                    self.followerStates.removeValue(forKey: key)
                     window.onClose = { [weak self] in
                         guard let self else { return }
                         self.windows.removeValue(forKey: key)
@@ -396,12 +659,10 @@ final class AvoAppWindows: ObservableObject {
                             self.followerStates[key] = .closed
                         }
                     }
-                    let requested = self.requestedForeground == key
-                    let shouldFocus = requested && self.requestingWindow === self.frontWindow &&
-                        self.requestingApplication == NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    let shouldFocus = self.requestedForeground == key
                     let openMapping = self.mappingOnOpen.remove(key) != nil
-                    if requested { self.requestedForeground = nil }
-                    if activate || requested { model.rememberOpenedApp(app, device: key.device) }
+                    if shouldFocus { self.requestedForeground = nil }
+                    if activate || shouldFocus { model.rememberOpenedApp(app, device: key.device) }
                     if shouldFocus {
                         window.focus()
                         if openMapping { window.openMapping() }
@@ -409,12 +670,14 @@ final class AvoAppWindows: ObservableObject {
                         window.mappingWhenFocused = openMapping
                         window.window.orderBack(nil)
                     }
-                    window.startDockIcon(app: app)
                     window.setBadge(model.avoMacBridge.count(device: key.device, package: key.package))
                     if let session = model.syncHub.session, session.leader == key.device {
                         for follower in session.followers {
                             let followerKey = AvoAppWindowKey(device: follower.device, package: app.package)
-                            if self.followerStates[followerKey] == nil { self.open(app, device: follower.device, activate: false) }
+                            if !self.hasWindow(device: follower.device, package: app.package),
+                               self.followerStates[followerKey] == nil {
+                                self.open(app, device: follower.device, activate: false)
+                            }
                         }
                     }
                 } catch {
@@ -424,12 +687,82 @@ final class AvoAppWindows: ObservableObject {
             } catch {
                 self.mappingOnOpen.remove(key)
                 if self.requestedForeground == key { self.requestedForeground = nil }
-                if activate { model.showError(error) } else { self.followerStates[key] = .failed(model.readable(error)) }
+                model.showError(error)
+            }
+        }
+    }
+
+    private func launchStandaloneProcess(_ app: AndroidApp, key: AvoAppWindowKey, executable: URL) {
+        guard let model else { return }
+        let home = AvoAppHostNotification.resolveHomeKey()
+        let envHome = ProcessInfo.processInfo.environment["MIKO_HOME"] ?? ""
+        let root = URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("app-windows", isDirectory: true)
+        let hostBundle = Bundle.main.bundleURL
+        let deviceName = model.devices.first(where: { $0.id == key.device })?.name ?? key.device
+        let multipleDevices = model.lastInstalledApps.values.filter { $0.contains(where: { $0.package == app.package }) }.count > 1
+        let title = multipleDevices ? "\(app.name) — \(deviceName)" : app.name
+        let labeledApp = AndroidApp(package: app.package, name: title, icon: app.icon)
+        let icon = app.icon.flatMap { WbImageCache.image(atPath: $0)?.tiffRepresentation }
+            ?? NSApp.applicationIconImage?.tiffRepresentation
+        let openMapping = mappingOnOpen.remove(key) != nil
+        if requestedForeground == key { requestedForeground = nil }
+        let digest = AvoAppHostNotification.digest(home: home, device: key.device, package: key.package)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak model] in
+            do {
+                let bundle = try AvoAppHostBundle.build(root: root, home: home, envHome: envHome, device: key.device, app: labeledApp,
+                                                        hostBundle: hostBundle, executable: executable, icon: icon)
+                DispatchQueue.main.async {
+                    guard let self, let model else { return }
+                    let configuration = NSWorkspace.OpenConfiguration()
+                    configuration.activates = true
+                    if openMapping { configuration.arguments = [AvoAppHostNotification.openMappingArgument] }
+                    NSWorkspace.shared.openApplication(at: bundle, configuration: configuration) { [weak self, weak model] runningApp, error in
+                        DispatchQueue.main.async {
+                            guard let self, let model else { return }
+                            if let error {
+                                self.opening.remove(key)
+                                self.finishLaunchHUD(key: key)
+                                model.showError(error)
+                                return
+                            }
+                            let host = AvoRemoteAppHost(key: key, digest: digest, app: app, runningApplication: runningApp)
+                            self.remoteHosts[key] = host
+                            self.followerStates.removeValue(forKey: key)
+                            model.rememberOpenedApp(app, device: key.device)
+                            if let session = model.syncHub.session, session.leader == key.device {
+                                for follower in session.followers {
+                                    let followerKey = AvoAppWindowKey(device: follower.device, package: app.package)
+                                    if !self.hasWindow(device: follower.device, package: app.package),
+                                       self.followerStates[followerKey] == nil {
+                                        self.open(app, device: follower.device, activate: false)
+                                    }
+                                }
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                                guard let self, self.opening.contains(key) else { return }
+                                self.opening.remove(key)
+                                self.finishLaunchHUD(key: key)
+                            }
+                        }
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.opening.remove(key)
+                    self?.finishLaunchHUD(key: key)
+                    model?.showError(error)
+                }
             }
         }
     }
 
     func closeAll() {
+        let home = AvoAppHostNotification.resolveHomeKey()
+        if !remoteHosts.isEmpty {
+            DistributedNotificationCenter.default().postNotificationName(AvoAppHostNotification.close, object: home, userInfo: nil, deliverImmediately: true)
+            remoteHosts.removeAll()
+        }
         for window in Array(windows.values) { window.window.close() }
     }
 
@@ -438,13 +771,149 @@ final class AvoAppWindows: ObservableObject {
     }
 
     func close(device: String) -> Bool {
+        let home = AvoAppHostNotification.resolveHomeKey()
+        if remoteHosts.keys.contains(where: { $0.device == device }) {
+            DistributedNotificationCenter.default().postNotificationName(
+                AvoAppHostNotification.close, object: home, userInfo: ["device": device], deliverImmediately: true)
+            for key in Array(remoteHosts.keys) where key.device == device {
+                remoteHosts.removeValue(forKey: key)
+            }
+        }
         for (key, window) in Array(windows) where key.device == device { window.window.performClose(nil) }
         return !windows.keys.contains { $0.device == device }
     }
 
     func closeForQuit() -> Bool {
+        let home = AvoAppHostNotification.resolveHomeKey()
+        if !remoteHosts.isEmpty {
+            DistributedNotificationCenter.default().postNotificationName(
+                AvoAppHostNotification.close, object: home, userInfo: nil, deliverImmediately: true)
+            remoteHosts.removeAll()
+        }
         for window in Array(windows.values) { window.window.performClose(nil) }
         return windows.isEmpty
+    }
+}
+
+private final class AvoLaunchHUDController {
+    private weak var model: CenterModel?
+    private let panel: NSPanel
+    private let hosting: NSHostingView<AvoLaunchHUDView>
+
+    init(model: CenterModel, appWindows: AvoAppWindows) {
+        self.model = model
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 336, height: 74),
+                        styleMask: [.nonactivatingPanel, .borderless],
+                        backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        hosting = NSHostingView(rootView: AvoLaunchHUDView(model: model, appWindows: appWindows) { [weak appWindows] key in
+            appWindows?.dismissLaunchHUD(for: key)
+        })
+        hosting.sizingOptions = [.intrinsicContentSize]
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView = MikoGlassPanelSurface.makeBackdrop(content: hosting, cornerRadius: 18)
+    }
+
+    func show() {
+        panel.appearance = model?.windowAppearance
+        hosting.layoutSubtreeIfNeeded()
+        let size = NSSize(width: max(320, hosting.fittingSize.width), height: max(68, hosting.fittingSize.height))
+        let screen = model?.centerWindow?.screen
+            ?? NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
+            ?? NSScreen.main
+        if let visible = screen?.visibleFrame {
+            let origin = NSPoint(x: visible.maxX - size.width - 16, y: visible.maxY - size.height - 14)
+            panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        } else {
+            panel.setContentSize(size)
+        }
+        panel.orderFrontRegardless()
+        panel.invalidateShadow()
+    }
+
+    func hide() {
+        panel.orderOut(nil)
+    }
+}
+
+private struct AvoLaunchHUDView: View {
+    @ObservedObject var model: CenterModel
+    @ObservedObject var appWindows: AvoAppWindows
+    let dismiss: (AvoAppWindowKey) -> Void
+
+    var body: some View {
+        if let notice = appWindows.launchHUDNotice {
+            let resolvedApp = model.lastInstalledApps[notice.key.device]?.first { $0.package == notice.key.package }
+            let displayName = resolvedApp?.name ?? notice.name
+            let iconPath = resolvedApp?.icon ?? notice.icon
+            let device = model.devices.first { $0.id == notice.key.device }
+            let engineName = device.map { model.engineDisplayName($0) }
+            let status = model.progress(for: notice.key.device)
+                ?? (device?.running == true
+                    ? model.text("正在打开应用窗口…", "Opening app window…")
+                    : model.text("正在启动引擎…", "Starting the engine…"))
+            let fraction = model.bootProgressFraction(for: notice.key.device)
+            HStack(spacing: 12) {
+                WbAppIcon(symbol: WbIcon.appEmpty, imagePath: iconPath, size: 38)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Text(displayName)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(WbColor.textPrimary)
+                            .lineLimit(1)
+                        if let engineName {
+                            Text("· \(engineName)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(WbColor.textPrimary.opacity(0.72))
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(status)
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(WbColor.textPrimary.opacity(0.76))
+                        .lineLimit(1)
+                    AvoSlimProgressBar(value: fraction,
+                                       trackColor: WbColor.textPrimary.opacity(0.14),
+                                       fillColor: WbColor.accent)
+                        .padding(.top, 1)
+                }
+                Spacer(minLength: 4)
+                Button { dismiss(notice.key) } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(WbColor.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(WbColor.textPrimary.opacity(0.06), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(model.text("隐藏启动提示", "Hide launch indicator"))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(width: 336)
+            .modifier(AvoHUDRimFallback(cornerRadius: 18))
+        }
+    }
+}
+
+private struct AvoHUDRimFallback: ViewModifier {
+    let cornerRadius: CGFloat
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+        } else {
+            content
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                .overlay(RoundedRectangle(cornerRadius: cornerRadius).strokeBorder(WbColor.textPrimary.opacity(0.12), lineWidth: 1))
+        }
     }
 }
 
@@ -452,12 +921,14 @@ private final class AvoDebugHostingView: NSHostingView<PlayerDebugOverlay> {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-private final class AvoAppWindow: NSObject, NSWindowDelegate {
+final class AvoAppWindow: NSObject, NSWindowDelegate {
     let window: NSWindow
     let app: AndroidApp
     private let video: AvoPlayerView
     private let translation = ScreenTranslation()
     private weak var model: CenterModel?
+    private let standaloneHost: Bool
+    private let onConsoleAction: ((String) -> Void)?
     private var display: AvoAppDisplay
     private let device: String
     private let input = AvoAppInputView(frame: .zero)
@@ -468,6 +939,14 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
     private var recordingStatusView: NSView?
     private var closeRecordingProgress: NSAlert?
     private var closingWithRecording = false
+
+    private var resizeWork: DispatchWorkItem?
+    private var resizing = false
+    private var liveResizing = false
+    private var presentedFirstFrame = false
+    private var lastCommittedPixelSize: (width: Int, height: Int)
+    private var lastObservedContentSize = NSSize.zero
+    private var syncLocked: Bool { mappingTransport.syncRole != .off }
 
     var menuSidebarVisible: Bool? {
         guard !chrome.pictureInPicture, !window.styleMask.contains(.fullScreen) else { return nil }
@@ -498,6 +977,7 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
     private var mappingUpdates: AnyCancellable?
     private var playbackUpdates: AnyCancellable?
     private var syncUpdates: AnyCancellable?
+    private var catalogUpdates: AnyCancellable?
     private var mappedPoints: [Int: (Int, Int)] = [:]
     private var pressedKeys: [UInt16: String] = [:]
     private var keyMeta = 0
@@ -510,20 +990,25 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
     private var pictureRestore: (frame: NSRect, level: NSWindow.Level, behavior: NSWindow.CollectionBehavior)?
     private var poll: Timer?
     private var eventMonitor: Any?
-    private var dock: AvoAppDockIcon?
     private var touching = false
+    private var pinchState: (centerX: Double, centerY: Double, separation: Double)?
     private var sending = false
     private var queuedInputs: [(params: [String: Any], drag: Bool)] = []
     var onClose: (() -> Void)?
+    var onDisplayClosed: (() -> Void)?
     var mappingWhenFocused = false
 
-    init(app: AndroidApp, display: AvoAppDisplay, device: String, model: CenterModel) throws {
+    init(app: AndroidApp, display: AvoAppDisplay, device: String, model: CenterModel,
+         standaloneHost: Bool = false, onConsoleAction: ((String) -> Void)? = nil) throws {
         guard let metal = MTLCreateSystemDefaultDevice() else { throw CocoaError(.featureUnsupported) }
         video = try AvoPlayerView(renderingWith: metal)
         self.app = app
         self.display = display
         self.device = device
         self.model = model
+        self.standaloneHost = standaloneHost
+        self.onConsoleAction = onConsoleAction
+        self.lastCommittedPixelSize = (display.width, display.height)
         let aspect = CGFloat(display.width) / CGFloat(display.height)
         videoAspect = aspect
         let size = GameWindowDefaultSize.content(visible: NSScreen.main?.visibleFrame, aspect: aspect, side: 0, decorations: 28)
@@ -537,7 +1022,6 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         let multipleDevices = model.lastInstalledApps.values.filter { $0.contains(where: { $0.package == app.package }) }.count > 1
         let title = multipleDevices ? "\(app.name) — \(deviceName)" : app.name
         window.title = title
-        window.contentAspectRatio = NSSize(width: display.width, height: display.height)
         window.isReleasedWhenClosed = false
         let background = PlayerWindowBackgroundView()
         background.install(content: content, title: title)
@@ -619,6 +1103,7 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
             let locked = follower && (session?.options.lock_followers ?? true)
             self.mappingTransport.syncFollowerLocked = locked
             self.mappingScreen.setSyncState(role: role, locked: locked)
+            self.applyAspectPolicy()
         }
         input.onText = { [weak self] in self?.sendText($0) }
         input.onDrop = { [weak self] url in
@@ -635,16 +1120,18 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         }
         chrome.sidebarVisible = nativeTitlebar
         applyTitlebarStyle()
+        applyAspectPolicy()
+        lastObservedContentSize = input.bounds.size
         window.center()
         video.onDisplaySize = { [weak self] size in
             guard let self, size.height > 0 else { return }
             let aspect = size.width / size.height
             let changedOrientation = (aspect > 1) != (self.videoAspect > 1)
             self.videoAspect = aspect
-            self.window.contentAspectRatio = self.nativeTitlebar || self.sidebarShown ? .zero : size
+            self.applyAspectPolicy()
             self.mappingTransport.avoFrameSize(size)
             self.mappingScreen.setAvoGeometry(size, rotation: Int(self.display.rotation ?? 0))
-            if changedOrientation, let spec = self.gridLayoutSpec {
+            if changedOrientation, (self.syncLocked || self.chrome.rotating), let spec = self.gridLayoutSpec {
                 let old = self.window.frame
                 let visible = (self.window.screen ?? NSScreen.main)?.visibleFrame ?? old
                 let width = min(old.height - spec.decorations, visible.width - spec.side, (visible.height - spec.decorations) * aspect)
@@ -656,10 +1143,12 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         }
         video.useFrame(named: display.frame.shm_name, rotation: display.rotation ?? 0)
         video.onFramePresented = { [weak self] width, height, rotation in
-            self?.mappingTransport.avoFramePresented(width: width, height: height, rotation: rotation)
+            guard let self else { return }
+            self.presentedFirstFrame = true
+            self.mappingTransport.avoFramePresented(width: width, height: height, rotation: rotation)
         }
         poll = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel]) {
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel, .magnify]) {
             [weak self] event in
             guard let self, event.window === self.window else { return event }
             if event.type == .keyDown, !event.isARepeat,
@@ -731,14 +1220,62 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         window.makeFirstResponder(input)
     }
 
-    func startDockIcon(app: AndroidApp) {
-        guard Bundle.main.bundleIdentifier != nil else { return }
-        let dock = AvoAppDockIcon(token: display.window_id, focus: { [weak self] in self?.focus() }, close: { [weak self] in self?.window.performClose(nil) })
-        self.dock = dock
-        dock.launch(app: AndroidApp(package: app.package, name: window.title, icon: app.icon))
+    func setBadge(_ count: Int) {
+        if standaloneHost {
+            NSApp.dockTile.badgeLabel = count > 0 ? String(count) : nil
+        }
     }
 
-    func setBadge(_ count: Int) { dock?.setBadge(count) }
+    private func applyAspectPolicy() {
+        let lockRatio = chrome.pictureInPicture || syncLocked
+        window.contentAspectRatio = (lockRatio && !nativeTitlebar && !sidebarShown)
+            ? NSSize(width: videoAspect, height: 1) : .zero
+        if syncLocked {
+            resizeWork?.cancel()
+            resizeWork = nil
+        }
+    }
+
+    private func scheduleResize(delay: TimeInterval) {
+        resizeWork?.cancel()
+        resizeWork = nil
+        guard presentedFirstFrame, !liveResizing, !chrome.pictureInPicture, !chrome.rotating,
+              !syncLocked, !mappingTransport.syncFollowerLocked, !window.isMiniaturized, !resizing else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.resizeWork = nil
+            self?.commitResizeIfNeeded()
+        }
+        resizeWork = work
+        if delay <= 0 {
+            DispatchQueue.main.async(execute: work)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func commitResizeIfNeeded() {
+        guard presentedFirstFrame, !liveResizing, !chrome.pictureInPicture, !chrome.rotating,
+              !syncLocked, !mappingTransport.syncFollowerLocked, !window.isMiniaturized, !resizing,
+              let model else { return }
+        let bounds = input.bounds.size
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let scale = max(1.0, window.backingScaleFactor)
+        let targetW = min(2560, max(320, (Int((bounds.width * scale).rounded()) / 8) * 8))
+        let targetH = min(2560, max(320, (Int((bounds.height * scale).rounded()) / 2) * 2))
+        guard abs(targetW - lastCommittedPixelSize.width) >= 16 || abs(targetH - lastCommittedPixelSize.height) >= 16 else { return }
+        resizing = true
+        lastCommittedPixelSize = (targetW, targetH)
+        releaseTouch()
+        mappingScreen.releaseHeldInputs()
+        model.call("avo.app_window_resize", display.target.merging(["width": targetW, "height": targetH]) { _, new in new }) { [weak self] result in
+            guard let self else { return }
+            self.resizing = false
+            if case .success(let value) = result, let next = try? model.decode(value, as: AvoAppDisplay.self) {
+                self.lastCommittedPixelSize = (next.width, next.height)
+                self.applyDisplay(next)
+            }
+        }
+    }
 
     private func refresh() {
         model?.call("avo.status", ["device": device]) { [weak self] result in
@@ -751,7 +1288,7 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
             switch result {
             case .success(let value):
                 if let next = try? model.decode(value, as: AvoAppDisplay.self) {
-                    if !self.chrome.rotating { self.applyDisplay(next) }
+                    if !self.chrome.rotating && !self.resizing { self.applyDisplay(next) }
                 }
             case .failure(let error):
                 if (error as? CenterMessageError)?.code == "not_found" { self.window.close() }
@@ -771,6 +1308,7 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
             mappingScreen.releaseHeldInputs()
         }
         display = next
+        lastCommittedPixelSize = (next.width, next.height)
         video.useFrame(named: next.frame.shm_name, rotation: next.rotation ?? 0)
     }
 
@@ -822,7 +1360,7 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
             return true
         case .scrollWheel:
             let point = video.convert(event.locationInWindow, from: nil)
-            guard video.bounds.contains(point), !touching else { return false }
+            guard video.bounds.contains(point), !touching, pinchState == nil else { return false }
             let x = normalized(point.x / video.bounds.width)
             let y = normalized(1 - point.y / video.bounds.height)
             let distance = Int(max(-6000, min(6000, event.scrollingDeltaY * 220)))
@@ -832,6 +1370,44 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
             enqueue(["position": naturalPoint(x, min(32767, max(0, y + distance)))], drag: true)
             enqueue([:])
             return true
+        case .magnify:
+            let bounds = video.bounds
+            guard bounds.width > 0, bounds.height > 0, !touching else { return false }
+            let width = min(bounds.width, bounds.height * videoAspect)
+            let height = min(bounds.height, bounds.width / videoAspect)
+            let screen = NSRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+            switch event.phase {
+            case .began:
+                let loc = video.convert(event.locationInWindow, from: nil)
+                let cx = screen.width > 0 ? Double(min(1, max(0, (loc.x - screen.minX) / screen.width))) : 0.5
+                let cy = screen.height > 0 ? Double(min(1, max(0, (screen.maxY - loc.y) / screen.height))) : 0.5
+                let separation = 0.14
+                guard let pair = PlayerTouch.pinchPair(centerX: cx, centerY: cy, separation: separation) else { return false }
+                pinchState = (cx, cy, separation)
+                mappingTransport.noteInput()
+                let p1 = naturalPoint(normalized(CGFloat(pair.0.x)), normalized(CGFloat(pair.0.y)))
+                let p2 = naturalPoint(normalized(CGFloat(pair.1.x)), normalized(CGFloat(pair.1.y)))
+                enqueue(["points": [["id": 1, "x": p1[0], "y": p1[1]], ["id": PlayerTouch.secondFingerID, "x": p2[0], "y": p2[1]]]])
+                return true
+            case .changed:
+                guard var state = pinchState else { return false }
+                let factor = max(0.2, 1.0 + Double(event.magnification))
+                state.separation = min(0.90, max(0.03, state.separation * factor))
+                guard let pair = PlayerTouch.pinchPair(centerX: state.centerX, centerY: state.centerY, separation: state.separation) else { return false }
+                pinchState = state
+                mappingTransport.noteInput()
+                let p1 = naturalPoint(normalized(CGFloat(pair.0.x)), normalized(CGFloat(pair.0.y)))
+                let p2 = naturalPoint(normalized(CGFloat(pair.1.x)), normalized(CGFloat(pair.1.y)))
+                enqueue(["points": [["id": 1, "x": p1[0], "y": p1[1]], ["id": PlayerTouch.secondFingerID, "x": p2[0], "y": p2[1]]]], drag: true)
+                return true
+            case .ended, .cancelled:
+                guard pinchState != nil else { return false }
+                pinchState = nil
+                enqueue(["points": []])
+                return true
+            default:
+                return false
+            }
         case .keyDown:
             if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "v" {
                 if let text = NSPasteboard.general.string(forType: .string) { enqueue(["paste": text]) }
@@ -909,14 +1485,8 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
     }
 
     private func sendText(_ text: String) {
-        var part = ""
-        for character in text {
-            if part.utf8.count + character.utf8.count > 256, !part.isEmpty {
-                enqueue(["text": part]); part = ""
-            }
-            part.append(character)
-        }
-        if !part.isEmpty { enqueue(["text": part]) }
+        guard !text.isEmpty else { return }
+        enqueue(["text": text])
     }
 
     private func applyTitlebarStyle() {
@@ -931,18 +1501,37 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
             back: { [weak self] in self?.enqueue(["key": 4]) },
             rotate: { [weak self] in self?.rotateWindow() },
             mapping: { [weak self] in self?.openMapping() },
-            sync: { [weak self] in guard let self else { return }; self.model?.openSyncPanel(preselect: [self.device], app: self.app) },
+            sync: { [weak self] in
+                guard let self else { return }
+                if self.standaloneHost { self.onConsoleAction?("sync") }
+                else { self.model?.openSyncPanel(preselect: [self.device], app: self.app) }
+            },
             gamepad: { [weak self] in self?.openGamepad() },
             scripts: { [weak self] in guard let self else { return }; self.scripts.present(transport: self.mappingTransport) },
             scriptRecord: { [weak self] in self?.mappingTransport.scriptRecordStart() },
             scriptStop: { [weak self] in guard let self else { return }; self.mappingTransport.scriptRecordStop(name: PlayerScriptFormat.suggestedRecordingName(language: self.mappingTransport.language)) },
-            center: { (NSApp.delegate as? CenterWindowPresenting)?.showCenterWindow() },
-            tools: { [weak self] in guard let self else { return }; self.model?.openAdvanced(self.device, name: self.window.title, relativeTo: self.window) },
+            center: { [weak self] in
+                if self?.standaloneHost == true { self?.onConsoleAction?("center") }
+                else { (NSApp.delegate as? CenterWindowPresenting)?.showCenterWindow() }
+            },
+            tools: { [weak self] in
+                guard let self else { return }
+                if self.standaloneHost { self.onConsoleAction?("tools") }
+                else { self.model?.openAdvanced(self.device, name: self.window.title, relativeTo: self.window) }
+            },
             screenshot: { [weak self] in self?.saveScreenshot() }, translation: translation,
             debug: { [weak self] in self?.toggleDebugOverlay() },
             record: { [weak self] in self?.toggleRecording() },
-            install: { [weak self] in guard let self else { return }; self.model?.chooseFile(device: self.device, apk: true) },
-            send: { [weak self] in guard let self else { return }; self.model?.chooseFile(device: self.device, apk: false) },
+            install: { [weak self] in
+                guard let self else { return }
+                if self.standaloneHost { self.onConsoleAction?("install") }
+                else { self.model?.chooseFile(device: self.device, apk: true) }
+            },
+            send: { [weak self] in
+                guard let self else { return }
+                if self.standaloneHost { self.onConsoleAction?("send") }
+                else { self.model?.chooseFile(device: self.device, apk: false) }
+            },
             fullscreen: { [weak self] in
                 guard let self else { return }
                 if self.chrome.pictureInPicture { self.togglePictureInPicture() }
@@ -1008,7 +1597,7 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         for button: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             window.standardWindowButton(button)?.isHidden = !nativeTitlebar
         }
-        if !window.styleMask.contains(.fullScreen), !chrome.pictureInPicture {
+        if !window.styleMask.contains(.fullScreen), !chrome.pictureInPicture, syncLocked {
             var frame = window.frame
             let top = frame.maxY
             let side = sidebarShown ? WbLayout.windowDeviceToolbarWidth : 0
@@ -1016,6 +1605,7 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
             frame.origin.y = top - frame.height
             window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true)
         }
+        applyAspectPolicy()
     }
 
     private func toggleDebugOverlay() {
@@ -1055,7 +1645,7 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         sidebarShown = show
         sidebarView?.isHidden = !show
         inputTrailing?.constant = show ? -WbLayout.windowDeviceToolbarWidth : 0
-        window.contentAspectRatio = (nativeTitlebar || show) ? .zero : NSSize(width: videoAspect, height: 1)
+        applyAspectPolicy()
         if delta != 0, !window.styleMask.contains(.fullScreen) {
             var frame = window.frame
             frame.size.width += delta
@@ -1074,11 +1664,37 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         guard !sender.styleMask.contains(.fullScreen) else { return frameSize }
         let decoration = nativeTitlebar ? WbLayout.windowDeviceToolbarWidth : 0
         let side = sidebarShown ? WbLayout.windowDeviceToolbarWidth : 0
+        if !syncLocked && !chrome.pictureInPicture {
+            let minWidth = side + (nativeTitlebar ? 240 : 200)
+            let minHeight = decoration + 180
+            return NSSize(width: max(minWidth, frameSize.width), height: max(minHeight, frameSize.height))
+        }
         let proposedHeight = max(minimumVideoHeight, frameSize.height - decoration)
         let widthHeight = max(minimumVideoHeight, (frameSize.width - side) / videoAspect)
         let currentHeight = sender.frame.height - decoration
         let height = abs(proposedHeight - currentHeight) >= abs(widthHeight - currentHeight) ? proposedHeight : widthHeight
         return NSSize(width: round(height * videoAspect) + side, height: round(height) + decoration)
+    }
+
+    func windowWillStartLiveResize(_ notification: Notification) {
+        liveResizing = true
+        resizeWork?.cancel()
+        resizeWork = nil
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        liveResizing = false
+        lastObservedContentSize = input.bounds.size
+        scheduleResize(delay: 0)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        let current = input.bounds.size
+        guard presentedFirstFrame, !liveResizing else { return }
+        if abs(current.width - lastObservedContentSize.width) >= 8 || abs(current.height - lastObservedContentSize.height) >= 8 {
+            lastObservedContentSize = current
+            scheduleResize(delay: 0.25)
+        }
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -1292,6 +1908,10 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         releaseTouch()
+        if pinchState != nil {
+            pinchState = nil
+            enqueue(["points": []])
+        }
         mappingScreen.releaseHeldInputs()
         for key in pressedKeys.values { if let code = androidKey(key) { enqueue(["key": code, "key_name": key, "key_down": false, "key_meta": 0]) } }
         pressedKeys.removeAll()
@@ -1371,6 +1991,8 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        resizeWork?.cancel()
+        resizeWork = nil
         debugOverlay?.removeFromSuperview()
         debugOverlay = nil
         if translation.active { translation.toggle() }
@@ -1382,8 +2004,9 @@ private final class AvoAppWindow: NSObject, NSWindowDelegate {
         poll?.invalidate()
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
         queuedInputs.removeAll()
-        dock?.close()
-        model?.call("avo.app_window_close", display.target) { _ in }
+        model?.call("avo.app_window_close", display.target) { [weak self] _ in
+            self?.onDisplayClosed?()
+        }
         onClose?()
     }
 }
@@ -1458,13 +2081,13 @@ private struct AvoAppWindowControls: View {
                     .padding(.trailing, 10)
             }
             if chrome.pictureInPicture {
-                Button(action: picture) { Image(systemName: "pip.exit").frame(width: 29, height: 28).contentShape(Rectangle()) }
+                Button(action: picture) { Image(systemName: "pip.exit").frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }
                     .help(t("退出画中画", "Exit Picture in Picture", language)).accessibilityLabel(t("退出画中画", "Exit Picture in Picture", language))
             } else {
                 if !compact {
-                    Button(action: back) { Image(systemName: WbIcon.back).frame(width: 29, height: 28).contentShape(Rectangle()) }.help(t("返回", "Back", language)).accessibilityLabel(t("返回", "Back", language))
-                    Button(action: mapping) { Image(systemName: "keyboard").frame(width: 29, height: 28).contentShape(Rectangle()) }.help(t("键位映射", "Key Mapping", language)).accessibilityLabel(t("键位映射", "Key Mapping", language))
-                    Button(action: sync) { Image(systemName: "rectangle.on.rectangle").frame(width: 29, height: 28).contentShape(Rectangle()) }.help(t("同步器", "Synchronizer", language)).accessibilityLabel(t("同步器", "Synchronizer", language))
+                    Button(action: back) { Image(systemName: WbIcon.back).frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }.help(t("返回", "Back", language)).accessibilityLabel(t("返回", "Back", language))
+                    Button(action: mapping) { Image(systemName: "keyboard").frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }.help(t("键位映射", "Key Mapping", language)).accessibilityLabel(t("键位映射", "Key Mapping", language))
+                    Button(action: sync) { Image(systemName: "rectangle.on.rectangle").frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }.help(t("同步器", "Synchronizer", language)).accessibilityLabel(t("同步器", "Synchronizer", language))
                 }
                 recordingMenu
                 if native {
@@ -1477,7 +2100,7 @@ private struct AvoAppWindowControls: View {
                 }
                 if !native {
                     Button(action: toggleSidebar) {
-                        Image(systemName: chrome.sidebarVisible ? WbIcon.hideDetails : WbIcon.showDetails).frame(width: 29, height: 28).contentShape(Rectangle())
+                        Image(systemName: chrome.sidebarVisible ? WbIcon.hideDetails : WbIcon.showDetails).frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle())
                     }.accessibilityLabel(chrome.sidebarVisible ? t("隐藏侧边栏", "Hide Sidebar", language) : t("显示侧边栏", "Show Sidebar", language))
                 }
                 if !native { moreControl(compact: compact) }
@@ -1498,7 +2121,7 @@ private struct AvoAppWindowControls: View {
             }
             Button(t("管理操作录制…", "Manage Operation Recordings…", language), action: scripts)
         } label: {
-            Image(systemName: videoRecording.symbol).frame(width: 29, height: 28).contentShape(Rectangle())
+            Image(systemName: videoRecording.symbol).frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle())
                 .foregroundStyle(videoRecording.activeTint ?? Color.primary)
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -1519,7 +2142,7 @@ private struct AvoAppWindowControls: View {
     private func moreControl(compact: Bool) -> some View {
         Menu {
             moreMenuContent(compact: compact, includesSidebarTools: true)
-        } label: { Image(systemName: "ellipsis").frame(width: 29, height: 28).contentShape(Rectangle()) }
+        } label: { Image(systemName: "ellipsis").frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .help(t("更多控制", "More controls", language))
         .accessibilityLabel(t("更多控制", "More controls", language))
@@ -1604,7 +2227,7 @@ private struct AvoAppRecordingStatus: View {
             actions().fixedSize()
         }
         .font(.system(size: 11, weight: .medium))
-        .buttonStyle(.bordered).controlSize(.mini)
+        .buttonStyle(WbPillButtonStyle()).controlSize(.mini)
         .padding(.horizontal, 7).padding(.vertical, 4)
         .modifier(PlayerCanvasGlassSurface(cornerRadius: 8))
     }
@@ -1639,177 +2262,5 @@ private struct AvoAppToolSidebar: View {
                 PlayerSidebarTool(symbol: "gamecontroller", label: t("游戏手柄", "Game Controllers", language), action: controls.gamepad),
             ],
         ]
-    }
-}
-
-final class AvoAppDockIcon {
-    private let token: String
-    private let focus: () -> Void
-    private let closeWindow: () -> Void
-    private var application: NSRunningApplication?
-    private var observers: [NSObjectProtocol] = []
-    private var closed = false
-    private var badgeCount = 0
-
-    init(token: String, focus: @escaping () -> Void, close: @escaping () -> Void) {
-        self.token = token
-        self.focus = focus
-        self.closeWindow = close
-    }
-
-    func launch(app: AndroidApp) {
-        let center = DistributedNotificationCenter.default()
-        observers = [
-            center.addObserver(forName: AvoDockShim.activate, object: token, queue: .main) { [weak self] _ in self?.focus() },
-            center.addObserver(forName: AvoDockShim.quit, object: token, queue: .main) { [weak self] _ in self?.closeWindow() },
-            center.addObserver(forName: AvoDockShim.ready, object: token, queue: .main) { [weak self] _ in self?.sendBadge() },
-        ]
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("miko-app-windows", isDirectory: true)
-        guard let executable = Bundle.main.executableURL else { return }
-        let token = token
-        let icon = app.icon.flatMap { WbImageCache.image(atPath: $0)?.tiffRepresentation }
-            ?? NSApp.applicationIconImage?.tiffRepresentation
-        let pid = ProcessInfo.processInfo.processIdentifier
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                let bundle = try AvoDockShim.build(root: root, app: app, token: token, pid: pid, executable: executable, icon: icon)
-                DispatchQueue.main.async {
-                    guard let self, !self.closed else {
-                        try? FileManager.default.removeItem(at: bundle)
-                        return
-                    }
-                    let configuration = NSWorkspace.OpenConfiguration()
-                    configuration.activates = false
-                    NSWorkspace.shared.openApplication(at: bundle, configuration: configuration) { app, error in
-                        DispatchQueue.main.async {
-                            if self.closed { app?.terminate() }
-                            else { self.application = app }
-                            if let error {
-                                try? FileManager.default.removeItem(at: bundle)
-                                NSLog("miko Dock shim: %@", error.localizedDescription)
-                            }
-                        }
-                    }
-                }
-            } catch { NSLog("miko Dock shim: %@", error.localizedDescription) }
-        }
-    }
-
-    func setBadge(_ count: Int) {
-        badgeCount = count
-        sendBadge()
-    }
-
-    private func sendBadge() {
-        DistributedNotificationCenter.default().postNotificationName(AvoDockShim.badge, object: token,
-            userInfo: ["count": badgeCount], deliverImmediately: true)
-    }
-
-    func close() {
-        guard !closed else { return }
-        closed = true
-        for observer in observers { DistributedNotificationCenter.default().removeObserver(observer) }
-        application?.terminate()
-    }
-}
-
-final class AvoDockShim: NSObject, NSApplicationDelegate {
-    static let activate = Notification.Name("ly.miko.Miko.app-window.activate")
-    static let quit = Notification.Name("ly.miko.Miko.app-window.quit")
-    static let ready = Notification.Name("ly.miko.Miko.app-window.ready")
-    static let badge = Notification.Name("ly.miko.Miko.app-window.badge")
-    private let token: String
-    private let parent: NSRunningApplication
-    private var poll: Timer?
-    private var badgeObserver: NSObjectProtocol?
-
-    private init(token: String, parent: NSRunningApplication) {
-        self.token = token
-        self.parent = parent
-    }
-
-    static func runIfNeeded() {
-        guard let token = Bundle.main.object(forInfoDictionaryKey: "MikoAppWindow") as? String,
-              let pid = Bundle.main.object(forInfoDictionaryKey: "MikoAppParent") as? Int32 else { return }
-        guard let parent = NSRunningApplication(processIdentifier: pid), MikoApplicationIdentity.isHost(parent.bundleIdentifier) else { exit(0) }
-        let shim = AvoDockShim(token: token, parent: parent)
-        let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
-        app.delegate = shim
-        if let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "png").flatMap(NSImage.init(contentsOf:)) {
-            app.applicationIconImage = icon
-        }
-        withExtendedLifetime(shim) { app.run() }
-        exit(0)
-    }
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        badgeObserver = DistributedNotificationCenter.default().addObserver(forName: Self.badge, object: token, queue: .main) { note in
-            let count = note.userInfo?["count"] as? Int ?? 0
-            NSApp.dockTile.badgeLabel = count > 0 ? String(count) : nil
-        }
-        DistributedNotificationCenter.default().postNotificationName(Self.ready, object: token, deliverImmediately: true)
-        poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            if self?.parent.isTerminated == true { NSApp.terminate(nil) }
-        }
-    }
-
-    func applicationDidBecomeActive(_ notification: Notification) { requestFocus() }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        requestFocus()
-        return false
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        poll?.invalidate()
-        if let badgeObserver { DistributedNotificationCenter.default().removeObserver(badgeObserver) }
-        DistributedNotificationCenter.default().postNotificationName(Self.quit, object: token, deliverImmediately: true)
-        try? FileManager.default.removeItem(at: Bundle.main.bundleURL)
-    }
-
-    private func requestFocus() {
-        DistributedNotificationCenter.default().postNotificationName(Self.activate, object: token, deliverImmediately: true)
-    }
-
-    // Avo ShimBuilder's per-app bundle and ad-hoc signing, scoped to the window's lifetime.
-    static func build(root: URL, app: AndroidApp, token: String, pid: Int32, executable: URL, icon: Data?) throws -> URL {
-        guard let id = UUID(uuidString: token) else { throw CocoaError(.fileWriteInvalidFileName) }
-        let bundleID = "ly.miko.Miko.app-window.\(id.uuidString.lowercased())"
-        let bundle = root.appendingPathComponent("\(id.uuidString).app", isDirectory: true)
-        let contents = bundle.appendingPathComponent("Contents", isDirectory: true)
-        let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
-        let resources = contents.appendingPathComponent("Resources", isDirectory: true)
-        let files = FileManager.default
-        try files.createDirectory(at: macOS, withIntermediateDirectories: true)
-        do {
-            try files.createDirectory(at: resources, withIntermediateDirectories: true)
-            try files.copyItem(at: executable, to: macOS.appendingPathComponent("Miko"))
-            let plist: [String: Any] = [
-                "CFBundlePackageType": "APPL", "CFBundleIdentifier": bundleID, "CFBundleExecutable": "Miko",
-                "CFBundleName": app.name, "CFBundleDisplayName": app.name, "CFBundleIconFile": "AppIcon.icns",
-                "MikoAppWindow": token, "MikoAppParent": Int(pid),
-            ]
-            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-                .write(to: contents.appendingPathComponent("Info.plist"))
-            if let icon, let image = NSBitmapImageRep(data: icon)?.cgImage,
-               let destination = CGImageDestinationCreateWithURL(resources.appendingPathComponent("AppIcon.icns") as CFURL,
-                                                                 UTType.icns.identifier as CFString, 1, nil) {
-                CGImageDestinationAddImage(destination, image, nil)
-                CGImageDestinationFinalize(destination)
-            }
-            if let icon, let png = NSBitmapImageRep(data: icon)?.representation(using: .png, properties: [:]) {
-                try png.write(to: resources.appendingPathComponent("AppIcon.png"))
-            }
-            let sign = Process()
-            sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-            sign.arguments = ["--force", "--sign", "-", "--identifier", bundleID, bundle.path]
-            try sign.run()
-            sign.waitUntilExit()
-            guard sign.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
-            return bundle
-        } catch {
-            try? files.removeItem(at: bundle)
-            throw error
-        }
     }
 }

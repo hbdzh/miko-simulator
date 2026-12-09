@@ -85,7 +85,7 @@ struct EditDeviceView: View {
                         .disabled(saving)
                         .keyboardShortcut(.cancelAction)
                     Button(model.text("保存", "Save")) { save() }
-                        .buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
+                        .buttonStyle(WbPillButtonStyle(prominent: true))
                         .disabled(saving)
                         .keyboardShortcut(.defaultAction)
                 }

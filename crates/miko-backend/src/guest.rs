@@ -1,7 +1,9 @@
 //! Per-boot Avo guest helper connection. ADB only installs and starts app_process.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 mod links;
@@ -101,8 +103,18 @@ struct Request {
     reply: oneshot::Sender<MikoResult<Option<String>>>,
 }
 
+#[derive(Default)]
+struct TypingClipboard {
+    saved: Option<Option<String>>,
+    typed: HashSet<String>,
+    restore_task: Option<JoinHandle<()>>,
+}
+
 #[derive(Clone)]
-pub struct GuestClient(mpsc::Sender<Request>);
+pub struct GuestClient {
+    tx: mpsc::Sender<Request>,
+    typing: Arc<StdMutex<TypingClipboard>>,
+}
 
 impl GuestClient {
     pub async fn media_action(&self, command: &str, position_ms: u64) -> MikoResult<()> {
@@ -137,7 +149,7 @@ impl GuestClient {
     async fn call(&self, command: String) -> MikoResult<Option<String>> {
         let (reply, result) = oneshot::channel();
         timeout(TIMEOUT, async {
-            self.0
+            self.tx
                 .send(Request { command, reply })
                 .await
                 .map_err(|_| unavailable())?;
@@ -152,11 +164,90 @@ impl GuestClient {
     }
 
     pub async fn set_clipboard(&self, text: &str) -> MikoResult<()> {
+        if let Ok(mut state) = self.typing.lock()
+            && state.saved.is_some()
+        {
+            state.saved = Some(Some(text.to_owned()));
+        }
         self.send_text("set", text).await
     }
 
     pub async fn input_text(&self, text: &str) -> MikoResult<()> {
-        self.send_text("text", text).await
+        self.paste_temporary(None, text).await
+    }
+
+    pub async fn input_text_on_display(&self, display: u32, text: &str) -> MikoResult<()> {
+        self.paste_temporary(Some(display), text).await
+    }
+
+    pub async fn paste_on_display(&self, display: u32, text: &str) -> MikoResult<()> {
+        self.set_clipboard(text).await?;
+        const KEYCODE_V: u16 = 50;
+        const META_CTRL_ON: u32 = 0x1000;
+        self.display_key(display, KEYCODE_V, true, META_CTRL_ON)
+            .await?;
+        self.display_key(display, KEYCODE_V, false, META_CTRL_ON)
+            .await
+    }
+
+    async fn paste_temporary(&self, display: Option<u32>, text: &str) -> MikoResult<()> {
+        if text.len() > MAX_GUEST_TEXT_BYTES {
+            return Err(MikoError::usage("clipboard text exceeds 256 KiB"));
+        }
+        let needs_snapshot = {
+            let mut state = self
+                .typing
+                .lock()
+                .map_err(|_| MikoError::unexpected("clipboard state lock poisoned"))?;
+            if let Some(task) = state.restore_task.take() {
+                task.abort();
+            }
+            state.saved.is_none()
+        };
+        if needs_snapshot {
+            let current = self.clipboard().await.ok().flatten();
+            if let Ok(mut state) = self.typing.lock()
+                && state.saved.is_none()
+            {
+                state.saved = Some(current);
+            }
+        }
+        if let Ok(mut state) = self.typing.lock() {
+            state.typed.insert(text.to_owned());
+        }
+        let result = match display {
+            None => self.send_text("text", text).await,
+            Some(display) => {
+                self.send_text("set", text).await?;
+                const KEYCODE_V: u16 = 50;
+                const META_CTRL_ON: u32 = 0x1000;
+                self.display_key(display, KEYCODE_V, true, META_CTRL_ON)
+                    .await?;
+                self.display_key(display, KEYCODE_V, false, META_CTRL_ON)
+                    .await
+            }
+        };
+        let client = self.clone();
+        let task = tokio::spawn(async move {
+            sleep(Duration::from_secs(1)).await;
+            let previous = {
+                let Ok(mut state) = client.typing.lock() else {
+                    return;
+                };
+                state.typed.clear();
+                state.restore_task = None;
+                state.saved.take().map(|saved| saved.unwrap_or_default())
+            };
+            if let Some(previous) = previous {
+                let _ = client.send_text("set", &previous).await;
+            }
+        });
+        if let Ok(mut state) = self.typing.lock() {
+            state.restore_task = Some(task);
+        } else {
+            task.abort();
+        }
+        result
     }
 
     async fn send_text(&self, command: &str, text: &str) -> MikoResult<()> {
@@ -214,6 +305,8 @@ impl Guest {
         notify: impl Fn(GuestEvent) + Send + Sync + 'static,
     ) -> Self {
         let (sender, mut requests) = mpsc::channel(16);
+        let typing = Arc::new(StdMutex::new(TypingClipboard::default()));
+        let task_typing = typing.clone();
         let task = tokio::spawn(async move {
             let adb = adb.with_timeout(TIMEOUT);
             let mut installed = false;
@@ -243,6 +336,7 @@ impl Guest {
                         &mut requests,
                         &mut environment,
                         links_uid,
+                        &task_typing,
                         &notify,
                     )
                     .await
@@ -257,7 +351,7 @@ impl Guest {
             }
         });
         Self {
-            client: GuestClient(sender),
+            client: GuestClient { tx: sender, typing },
             task,
         }
     }
@@ -335,6 +429,7 @@ async fn serve(
     requests: &mut mpsc::Receiver<Request>,
     environment: &mut Option<String>,
     links_uid: Option<u32>,
+    typing: &StdMutex<TypingClipboard>,
     notify: &impl Fn(GuestEvent),
 ) -> MikoResult<()> {
     let uid = links_uid.map_or_else(|| "-1".into(), |uid| uid.to_string());
@@ -381,7 +476,7 @@ async fn serve(
         return Err(MikoError::unexpected("unsupported guest helper greeting"));
     }
     if let Some(command) = environment.as_deref() {
-        let response = exchange(&mut writer, &mut lines, command, notify).await?;
+        let response = exchange(&mut writer, &mut lines, command, typing, notify).await?;
         if let Some(body) = response.strip_prefix("error ") {
             tracing::warn!(error = %decode(body)?, "applying the Mac environment in Android");
         } else if response != "ok" {
@@ -394,12 +489,12 @@ async fn serve(
         tokio::select! {
             next = lines.next_line() => {
                 let line = next.map_err(guest_io)?.ok_or_else(unavailable)?;
-                receive_event(&line, notify);
+                receive_event(&line, typing, notify);
             }
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
                 if request.reply.is_closed() { continue; }
-                let response = exchange(&mut writer, &mut lines, &request.command, notify).await?;
+                let response = exchange(&mut writer, &mut lines, &request.command, typing, notify).await?;
                 let result = if response == "ok" {
                     Ok(None)
                 } else if let Some(body) = response.strip_prefix("ok ") {
@@ -419,6 +514,7 @@ async fn exchange(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     command: &str,
+    typing: &StdMutex<TypingClipboard>,
     notify: &impl Fn(GuestEvent),
 ) -> MikoResult<String> {
     timeout(TIMEOUT, async {
@@ -429,7 +525,7 @@ async fn exchange(
                 .next_line()
                 .await?
                 .ok_or(io::ErrorKind::UnexpectedEof)?;
-            if !receive_event(&line, notify) {
+            if !receive_event(&line, typing, notify) {
                 return Ok(line);
             }
         }
@@ -439,12 +535,30 @@ async fn exchange(
     .map_err(guest_io)
 }
 
-fn receive_event(line: &str, notify: &impl Fn(GuestEvent)) -> bool {
+fn receive_event(
+    line: &str,
+    typing: &StdMutex<TypingClipboard>,
+    notify: &impl Fn(GuestEvent),
+) -> bool {
     if line == "packages_changed" {
         notify(GuestEvent::PackagesChanged);
         return true;
     }
-    if line == "clip" || line.starts_with("clip ") {
+    if line == "clip" {
+        notify(GuestEvent::ClipboardChanged);
+        return true;
+    }
+    if let Some(body) = line.strip_prefix("clip ") {
+        if let Ok(text) = decode(body)
+            && let Ok(mut state) = typing.lock()
+        {
+            if state.typed.contains(&text) {
+                return true;
+            }
+            if state.saved.is_some() {
+                state.saved = Some(Some(text));
+            }
+        }
         notify(GuestEvent::ClipboardChanged);
         return true;
     }

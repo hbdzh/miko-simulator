@@ -61,7 +61,7 @@ struct CustomResolutionView: View {
                     onConfirm(resolution)
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                .buttonStyle(WbPillButtonStyle(prominent: true)).keyboardShortcut(.defaultAction)
                 .disabled(resolution == nil)
             }
         }
@@ -310,6 +310,12 @@ struct NewDeviceView: View {
                 let defaults = UserDefaults.standard
                 let savedMode = defaults.string(forKey: "defaultRootMode") ?? ""
                 rootMode = savedMode.isEmpty ? (defaults.bool(forKey: "defaultRootEnabled") ? "magisk" : "none") : savedMode
+                model.call("settings.get") { result in
+                    if case .success(let value) = result, let data = value as? [String: Any],
+                       let mode = data["default_root_mode"] as? String, ["none", "adb", "magisk"].contains(mode) {
+                        rootMode = mode
+                    }
+                }
             }
             if name.isEmpty {
                 var number = 1
@@ -612,7 +618,7 @@ struct NewDeviceView: View {
         .disabled(disabled)
         .keyboardShortcut(.defaultAction)
         .tint(WbColor.accent)
-        button.buttonStyle(.borderedProminent).controlSize(.regular)
+        button.buttonStyle(WbPillButtonStyle(prominent: true))
     }
     private func create() {
         let parameters: [String: Any]

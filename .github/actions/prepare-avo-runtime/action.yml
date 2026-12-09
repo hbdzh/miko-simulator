@@ -6,25 +6,26 @@ runs:
     - uses: actions/checkout@v4
       with:
         repository: nizwar/avo
-        ref: 23fbb0d22dec815c84d704d91c76b6a4406d7bbc
+        ref: 60fbf33e98bb8402ab76e163642eb66ef711e9de
         path: target/avo-source
         persist-credentials: false
     - name: Apply miko audio controls
       shell: bash
       run: git -C target/avo-source apply "$GITHUB_WORKSPACE/packaging/avo/output-mute.patch"
-    - name: Extract the pinned renderer and adb
+    - name: Extract the pinned renderer, bluetooth controller and adb
       shell: bash
       run: |
         set -euo pipefail
         work=$(mktemp -d "$RUNNER_TEMP/miko-avo.XXXXXX")
         mkdir "$work/mount"
-        curl -fL --retry 3 'https://github.com/nizwar/avo/releases/download/v1.1.0/Avo-1.1.0-b126.dmg' -o "$work/Avo.dmg"
-        echo "41b5b753a962321f2095aab786556785e2ab13e87227b584d7c80e61dc7f31e2  $work/Avo.dmg" | shasum -a 256 -c -
+        curl -fL --retry 3 'https://github.com/nizwar/avo/releases/download/v1.1.1/Avo-1.1.1-b127.dmg' -o "$work/Avo.dmg"
+        echo "1fdea232d044f50a475bb63d5f413c6837209ae93afb98ee537fc0ee01e2bbc0  $work/Avo.dmg" | shasum -a 256 -c -
         curl -fL --retry 3 'https://dl.google.com/android/repository/platform-tools_r37.0.0-darwin.zip' -o "$work/platform-tools.zip"
         echo "094a1395683c509fd4d48667da0d8b5ef4d42b2abfcd29f2e8149e2f989357c7  $work/platform-tools.zip" | shasum -a 256 -c -
         unzip -q "$work/platform-tools.zip" platform-tools/adb platform-tools/NOTICE.txt -d "$work"
         hdiutil attach "$work/Avo.dmg" -readonly -nobrowse -mountpoint "$work/mount"
         trap 'hdiutil detach "$work/mount"' EXIT
         ditto "$work/mount/Avo.app/Contents/Resources/gfxstream" "$work/gfxstream"
-        printf 'MIKO_AVO_SOURCE=%s\nMIKO_GFXSTREAM_DIR=%s\nMIKO_PLATFORM_TOOLS_DIR=%s\n' \
-          "$GITHUB_WORKSPACE/target/avo-source" "$work/gfxstream" "$work/platform-tools" >> "$GITHUB_ENV"
+        ditto "$work/mount/Avo.app/Contents/Resources/bluetooth" "$work/bluetooth"
+        printf 'MIKO_AVO_SOURCE=%s\nMIKO_GFXSTREAM_DIR=%s\nMIKO_BLUETOOTH_DIR=%s\nMIKO_PLATFORM_TOOLS_DIR=%s\n' \
+          "$GITHUB_WORKSPACE/target/avo-source" "$work/gfxstream" "$work/bluetooth" "$work/platform-tools" >> "$GITHUB_ENV"

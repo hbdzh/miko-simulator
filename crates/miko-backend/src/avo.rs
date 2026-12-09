@@ -78,6 +78,7 @@ struct Frames {
     cameras: std::collections::BTreeSet<u8>,
     disk_full: bool,
     bluetooth_controller: bool,
+    bluetooth_hci_port: Option<u16>,
 }
 
 pub struct DisplayChange {
@@ -912,6 +913,12 @@ impl Instance {
             .and_then(|(state, _)| state.borrow().audio.clone())
     }
 
+    pub fn bluetooth_hci_port(&self) -> Option<u16> {
+        self.frames
+            .as_ref()
+            .and_then(|(state, _)| state.borrow().bluetooth_hci_port)
+    }
+
     /// True while the VMM reports that disk writes are waiting for space.
     pub fn disk_full(&self) -> bool {
         self.frames
@@ -1333,7 +1340,11 @@ async fn subscribe(mut control: Control) -> MikoResult<(watch::Receiver<Frames>,
                     }
                 }
                 (Some("bluetooth"), Some("hci")) => {
-                    sender.send_modify(|frames| frames.bluetooth_controller = true)
+                    let port = words.next().and_then(|value| value.parse::<u16>().ok());
+                    sender.send_modify(|frames| {
+                        frames.bluetooth_controller = true;
+                        frames.bluetooth_hci_port = port;
+                    });
                 }
                 (Some("audio"), Some("playback")) => {
                     if let (Some(Ok(epoch)), Some(name)) = (

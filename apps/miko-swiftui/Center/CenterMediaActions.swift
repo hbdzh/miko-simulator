@@ -75,6 +75,18 @@ extension CenterModel {
         }
         startWhenReady(100)
     }
+    func recordHeadless(device: String, seconds: Int) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.nameFieldStringValue = text("miko 后台录屏.mp4", "miko background recording.mp4")
+        guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
+        if FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        operation("media.record", id: device, params: ["path": url.path, "seconds": max(1, seconds)], then: {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        })
+    }
     func launch(_ app:AndroidApp, device:String) {
         openGame(device)
         call("app.launch", ["device":device,"package":app.package]) { [weak self] result in

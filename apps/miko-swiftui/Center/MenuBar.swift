@@ -92,6 +92,7 @@ private struct CenterStatusPanel: View {
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 ForEach(recent, id: \.app.package) { item in
+                    let isOpening = appWindows.isOpening(device: item.device.id, package: item.app.package)
                     Button { openApp(item.app, item.device.id) } label: {
                         HStack(spacing: 8) {
                             WbAppIcon(symbol: WbIcon.appEmpty, imagePath: item.app.icon, size: 24)
@@ -100,9 +101,16 @@ private struct CenterStatusPanel: View {
                                 Text(model.appInstanceLabel(item.device)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
-                            Text(t("打开", "Open")).font(.caption).foregroundStyle(.secondary)
+                            if isOpening {
+                                HStack(spacing: 4) {
+                                    ProgressView().controlSize(.mini)
+                                    Text(t("启动中", "Starting")).font(.caption).foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Text(t("打开", "Open")).font(.caption).foregroundStyle(.secondary)
+                            }
                         }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).disabled(model.busy.contains(item.device.id))
+                    }.buttonStyle(.plain).disabled(model.busy.contains(item.device.id) || isOpening)
                 }
             }
             Divider()
@@ -111,17 +119,22 @@ private struct CenterStatusPanel: View {
                 Text(t("暂无引擎", "No engines")).foregroundStyle(.secondary)
             } else {
                 ForEach(devices) { device in
-                    HStack(spacing: 8) {
-                        Circle().fill(device.running ? (device.paused == true ? Color.orange : Color.green) : Color.secondary.opacity(0.5)).frame(width: 7, height: 7)
-                        Text(model.engineDisplayName(device)).lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(model.isStartingDevice(device.id) ? t("启动中", "Starting") : device.statusText(language: model.language))
-                            .font(.caption).foregroundStyle(.secondary)
-                        if model.isStartingDevice(device.id) {
-                            Button(t("取消", "Cancel")) { stop(device.id) }.disabled(!model.canCancelStart(device.id))
-                        } else if device.running {
-                            if device.paused == true { Button(t("唤醒", "Wake")) { wake(device.id) } }
-                            Button(t("停止", "Stop")) { stop(device.id) }.disabled(model.busy.contains(device.id))
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Circle().fill(device.running ? (device.paused == true ? Color.orange : Color.green) : Color.secondary.opacity(0.5)).frame(width: 7, height: 7)
+                            Text(model.engineDisplayName(device)).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(model.isStartingDevice(device.id) ? t("启动中", "Starting") : device.statusText(language: model.language))
+                                .font(.caption).foregroundStyle(.secondary)
+                            if model.isStartingDevice(device.id) {
+                                Button(t("取消", "Cancel")) { stop(device.id) }.disabled(!model.canCancelStart(device.id))
+                            } else if device.running {
+                                if device.paused == true { Button(t("唤醒", "Wake")) { wake(device.id) } }
+                                Button(t("停止", "Stop")) { stop(device.id) }.disabled(model.busy.contains(device.id))
+                            }
+                        }
+                        if model.isStartingDevice(device.id), let progress = model.progress(for: device.id) {
+                            WbProgressLine(text: progress, value: model.bootProgressFraction(for: device.id))
                         }
                     }
                 }
@@ -151,7 +164,7 @@ private struct CenterStatusPanel: View {
 
 /// Builds and validates the native menus. Owned by the app delegate; retained
 /// for the life of the process.
-final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation, NSPopoverDelegate {
+final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation {
     private weak var model: CenterModel?
     private weak var presenter: CenterWindowPresenting?
     private var cancellables = Set<AnyCancellable>()
@@ -160,9 +173,11 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     private weak var windowMenu: NSMenu?
     private weak var appearanceMenu: NSMenu?
     private var statusItem: NSStatusItem?
-    private let statusPopover = NSPopover()
+    private var statusPanel: MikoFloatingGlassPanel?
+    private var statusHosting: NSHostingView<CenterStatusPanel>?
     private var statusGlobalMouseMonitor: Any?
     private var statusLocalMouseMonitor: Any?
+    private var statusLocalKeyMonitor: Any?
     private var statusDeactivateObserver: NSObjectProtocol?
     private var loadingStatusApps = Set<String>()
 
@@ -190,7 +205,12 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         model.$language
             .dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.install() }
+            .sink { [weak self] _ in self?.install(); self?.updateStatusItemAppearance() }
+            .store(in: &cancellables)
+        model.$busy
+            .combineLatest(model.avoAppWindows.$opening, model.avoAppWindows.$launchHUDNotice)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _, _ in self?.updateStatusItemAppearance() }
             .store(in: &cancellables)
     }
 
@@ -202,46 +222,76 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         model?.text(chinese, english) ?? english
     }
 
+    private func updateStatusItemAppearance() {
+        guard let button = statusItem?.button, let model else { return }
+        let launching = model.devices.contains { model.isStartingDevice($0.id) }
+            || !model.avoAppWindows.opening.isEmpty
+            || model.avoAppWindows.launchHUDNotice != nil
+        let symbol = launching ? "iphone.radiowaves.left.and.right" : "iphone"
+        let tip = launching ? t("miko 模拟器 · 正在启动", "miko simulator · Starting") : t("miko 模拟器", "miko simulator")
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+        image?.isTemplate = true
+        button.image = image
+        button.toolTip = tip
+    }
+
     // MARK: - Menu bar
 
     func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let image = NSImage(systemSymbolName: "iphone", accessibilityDescription: t("miko 模拟器", "miko simulator"))
-        image?.isTemplate = true
-        item.button?.image = image
-        item.button?.toolTip = t("miko 模拟器", "miko simulator")
+        statusItem = item
+        updateStatusItemAppearance()
         item.button?.target = self
         item.button?.action = #selector(statusItemClicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        statusPopover.behavior = .transient
-        statusPopover.delegate = self
+        let panel = MikoGlassPanelSurface.makeFloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 260))
         if let model {
-            let controller = NSHostingController(rootView: CenterStatusPanel(model: model, appWindows: model.avoAppWindows, syncHub: model.syncHub,
-                openCenter: { [weak self] in self?.statusPopover.performClose(nil); self?.model?.appLibrarySection = .home; self?.model?.appCenterRequest += 1; self?.showCenter() },
-                openDevices: { [weak self] in self?.statusPopover.performClose(nil); self?.model?.showAllDevices() },
-                openApp: { [weak self] app, id in self?.statusPopover.performClose(nil); self?.model?.openSeparateAppWindow(app, device: id) },
+            let hosting = NSHostingView(rootView: CenterStatusPanel(model: model, appWindows: model.avoAppWindows, syncHub: model.syncHub,
+                openCenter: { [weak self] in self?.closeStatusPopover(); DispatchQueue.main.async { self?.model?.appLibrarySection = .home; self?.model?.appCenterRequest += 1; self?.showCenter() } },
+                openDevices: { [weak self] in self?.closeStatusPopover(); DispatchQueue.main.async { self?.model?.showAllDevices() } },
+                openApp: { [weak self] app, id in self?.closeStatusPopover(); DispatchQueue.main.async { self?.model?.openSeparateAppWindow(app, device: id) } },
                 wake: { [weak self] id in
                     self?.model?.call("avo.status", ["device": id, "hold_active": true]) { [weak self] result in
                         if case .failure(let error) = result { self?.model?.showError(error) }
                         self?.model?.refresh()
                     }
                 },
-                stop: { [weak self] id in self?.statusPopover.performClose(nil); self?.model?.stop(id) },
-                synchronizer: { [weak self] in self?.statusPopover.performClose(nil); self?.model?.openSyncPanel() },
-                settings: { [weak self] in self?.statusPopover.performClose(nil); self?.model?.present(.settings) },
-                quit: { [weak self] in self?.statusPopover.performClose(nil); NSApp.terminate(nil) }))
-            controller.sizingOptions = .preferredContentSize
-            statusPopover.contentViewController = controller
+                stop: { [weak self] id in self?.closeStatusPopover(); self?.model?.stop(id) },
+                synchronizer: { [weak self] in self?.closeStatusPopover(); DispatchQueue.main.async { self?.model?.openSyncPanel() } },
+                settings: { [weak self] in self?.closeStatusPopover(); DispatchQueue.main.async { self?.model?.present(.settings) } },
+                quit: { [weak self] in self?.closeStatusPopover(); NSApp.terminate(nil) }))
+            hosting.sizingOptions = [.intrinsicContentSize]
+            hosting.wantsLayer = true
+            hosting.layer?.backgroundColor = NSColor.clear.cgColor
+            panel.contentView = MikoGlassPanelSurface.makeBackdrop(content: hosting, cornerRadius: 18)
+            statusHosting = hosting
         }
-        statusItem = item
+        statusPanel = panel
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
-        if statusPopover.isShown { closeStatusPopover(); return }
+        if statusPanel?.isVisible == true { closeStatusPopover(); return }
         model?.refresh()
         for device in model?.devices.filter({ $0.running && $0.paused != true }) ?? [] { loadStatusApps(device: device.id) }
+        guard let panel = statusPanel, let hosting = statusHosting else { return }
+        panel.appearance = model?.windowAppearance
+        hosting.layoutSubtreeIfNeeded()
+        let size = NSSize(width: 320, height: max(120, hosting.fittingSize.height))
+        if let buttonWindow = sender.window {
+            let buttonRect = buttonWindow.convertToScreen(sender.convert(sender.bounds, to: nil))
+            let visible = buttonWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+            var x = buttonRect.midX - size.width / 2
+            if let visible {
+                x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
+            }
+            let y = buttonRect.minY - size.height - 6
+            panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        } else {
+            panel.setContentSize(size)
+        }
         installStatusPopoverMonitors()
-        statusPopover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+        panel.makeKeyAndOrderFront(nil)
+        panel.invalidateShadow()
     }
 
     func removeStatusItem() {
@@ -251,15 +301,10 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         statusItem = nil
     }
 
-    func popoverDidClose(_ notification: Notification) {
-        removeStatusPopoverMonitors()
-    }
-
     private func closeStatusPopover() {
         removeStatusPopoverMonitors()
-        guard statusPopover.isShown else { return }
-        statusPopover.performClose(nil)
-        if statusPopover.isShown { statusPopover.close() }
+        guard statusPanel?.isVisible == true else { return }
+        statusPanel?.orderOut(nil)
     }
 
     private func installStatusPopoverMonitors() {
@@ -268,13 +313,17 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
             self?.closeStatusPopover()
         }
         statusLocalMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
-            guard let self, self.statusPopover.isShown else { return event }
-            let popoverWindow = self.statusPopover.contentViewController?.view.window
+            guard let self, self.statusPanel?.isVisible == true else { return event }
             let buttonWindow = self.statusItem?.button?.window
-            if event.window !== popoverWindow && event.window !== buttonWindow {
+            if event.window !== self.statusPanel && event.window !== buttonWindow {
                 self.closeStatusPopover()
             }
             return event
+        }
+        statusLocalKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.statusPanel?.isVisible == true, event.window === self.statusPanel, event.keyCode == 53 else { return event }
+            self.closeStatusPopover()
+            return nil
         }
         statusDeactivateObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
             self?.closeStatusPopover()
@@ -289,6 +338,10 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         if let statusLocalMouseMonitor {
             NSEvent.removeMonitor(statusLocalMouseMonitor)
             self.statusLocalMouseMonitor = nil
+        }
+        if let statusLocalKeyMonitor {
+            NSEvent.removeMonitor(statusLocalKeyMonitor)
+            self.statusLocalKeyMonitor = nil
         }
         if let statusDeactivateObserver {
             NotificationCenter.default.removeObserver(statusDeactivateObserver)
@@ -597,13 +650,13 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     @objc private func openCenterAction() { showCenter() }
     @objc private func openPaletteAction() {
         guard !isCenterModalContext else { return }
-        let owner = NSApp.keyWindow ?? NSApp.mainWindow
-        if owner == nil { showCenter() }
-        model?.openPalette(relativeTo: owner ?? NSApp.keyWindow)
+        if model?.visibleWindowOwner() == nil { showCenter() }
+        model?.openPalette(relativeTo: model?.visibleWindowOwner())
     }
     @objc private func openTasksAction() {
         guard !isCenterModalContext else { return }
-        model?.openTasks()
+        if model?.visibleWindowOwner() == nil { showCenter() }
+        model?.openTasks(relativeTo: model?.visibleWindowOwner())
     }
     @objc private func openSynchronizerAction() {
         guard !isCenterModalContext else { return }

@@ -11,6 +11,8 @@ final class DeviceToolsNativePanel: LightweightPanel {
                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
         // Device tools is a movable utility window, unlike the borderless
         // transient panels that also inherit LightweightPanel.
+        isFloatingPanel = false
+        hidesOnDeactivate = false
         configureWorkspaceHeader(identifier: "miko.toolbox")
         collectionBehavior.insert(.fullScreenNone)
         contentMinSize = NSSize(width: 660, height: 460)
@@ -80,7 +82,10 @@ final class DeviceToolsPanelController: NSWindowController, NSWindowDelegate {
             if candidate === panel { owner = panel.parent; break }
             ancestor = candidate.parent ?? candidate.sheetParent
         }
-        let needsPlacement = !panel.isVisible || panel.parent !== owner
+        if let candidate = owner, !candidate.isVisible || candidate.isMiniaturized {
+            owner = nil
+        }
+        let needsPlacement = (!panel.isVisible && !panel.isMiniaturized) || panel.parent !== owner
         if let old = panel.parent, old !== owner { old.removeChildWindow(panel) }
         if let ownerObserver { NotificationCenter.default.removeObserver(ownerObserver) }
         if let owner {
@@ -104,7 +109,9 @@ final class DeviceToolsPanelController: NSWindowController, NSWindowDelegate {
         }
         let list = panel.contentView.flatMap { sidebar(in: $0) }
         panel.initialFirstResponder = list
+        if panel.isMiniaturized { panel.deminiaturize(nil) }
         panel.makeKeyAndOrderFront(nil)
+        NSApp?.activate(ignoringOtherApps: true)
         // SwiftUI can automatically focus the first form field while the panel
         // is being presented. Start new presentations on the navigation list,
         // but preserve an editor the user is already using in a visible panel.

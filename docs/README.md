@@ -20,7 +20,7 @@
 ## 历史资料
 
 - [旧版播放器操作录制](player-scripts.md)。
-- [存储迁移约束](storage-migration-design.md)、[画面性能记录](display-performance.md)及[旧版运行时溯源](runtime-provenance-local.md)。
+- [存储迁移约束](storage-migration-design.md)及[画面性能记录](display-performance.md)。
 
 ## 设计
 

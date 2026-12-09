@@ -2,3 +2,4 @@
 "CFBundleName" = "miko 模拟器";
 "NSCameraUsageDescription" = "miko 使用你选定的 Mac 摄像头作为 Android 设备的摄像头来源。";
 "NSMicrophoneUsageDescription" = "启用后，miko 将 Mac 麦克风提供给你选定的 Android 设备。";
+"NSBluetoothAlwaysUsageDescription" = "启用蓝牙共享后，miko 允许运行中的 Android 设备发现并配对 Mac 附近的蓝牙 LE 外设。";

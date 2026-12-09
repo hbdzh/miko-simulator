@@ -411,7 +411,7 @@ struct RootDevToolsView: View {
                                             detail: t("之后的下一次启动会执行冷启动。请先保存游戏进度。",
                                                       "The next start will be a cold boot. Save your game first."))
                         }
-                        .buttonStyle(.borderedProminent).tint(WbColor.accent).disabled(propsSaving)
+                        .buttonStyle(WbPillButtonStyle(prominent: true)).disabled(propsSaving)
                         Button(t("取消", "Cancel")) { draft.editing = false; propsError = "" }
                             .buttonStyle(WbPillButtonStyle())
                             .disabled(propsSaving)

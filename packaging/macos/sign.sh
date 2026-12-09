@@ -52,6 +52,7 @@ case "$kind" in
         sign "$helpers/gfxstream/lib64/vulkan/libvulkan.dylib"
         sign "$helpers/gfxstream/lib64/vulkan/libMoltenVK.dylib"
         sign --entitlements "$script_dir/avo-vmm.entitlements" "$helpers/avo-vmm"
+        [ ! -e "$helpers/rootcanal" ] || sign "$helpers/rootcanal"
         sign "$helpers/adb"
         sign "$helpers/miko"
         sign "$helpers/miko-center-bridge"

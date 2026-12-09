@@ -1,2 +1,3 @@
 "CFBundleDisplayName" = "miko simulator";
 "CFBundleName" = "miko simulator";
+"NSBluetoothAlwaysUsageDescription" = "miko lets a running Android device discover and bond with nearby Bluetooth LE peripherals when you enable Bluetooth sharing.";

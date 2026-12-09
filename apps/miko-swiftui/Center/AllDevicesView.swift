@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 struct DevicePreview: View {
     @ObservedObject var model: CenterModel
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
     let device: Device
     let width: CGFloat
     let height: CGFloat
@@ -32,6 +33,7 @@ struct AllDevicesView: View {
     @ObservedObject var model: CenterModel
     @ObservedObject private var appWindows: AvoAppWindows
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
     @State private var budget: DeviceBudget?
     @State private var budgetError = false
     @State private var budgetLoading = false
@@ -170,14 +172,14 @@ struct AllDevicesView: View {
                     .frame(height: 26)
                     .background(
                         selecting ? AnyShapeStyle(WbColor.accent)
-                            : (blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.08)) : AnyShapeStyle(WbColor.control)),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            : WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme),
+                        in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(selecting ? Color.clear : (blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderSubtle), lineWidth: 0.5)
+                        RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
+                            .strokeBorder(selecting ? Color.clear : WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme), lineWidth: 0.5)
                     )
-                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                    .contentShape(RoundedRectangle(cornerRadius: WbRadius.md))
             }
             .buttonStyle(.plain)
             .disabled(model.devices.isEmpty)
@@ -199,12 +201,12 @@ struct AllDevicesView: View {
                     .padding(.horizontal, 10)
                     .frame(height: 26)
                     .background(
-                        blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.08)) : AnyShapeStyle(WbColor.control),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme),
+                        in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderSubtle, lineWidth: 0.5)
+                        RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
+                            .strokeBorder(WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme), lineWidth: 0.5)
                     )
             }
             .menuStyle(.borderlessButton)
@@ -239,8 +241,8 @@ struct AllDevicesView: View {
                             .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(WbColor.textSecondary)
                     } else {
-                        ProgressView(value: budget.fraction)
-                            .tint(budget.used_mb > budget.budget_mb ? WbColor.warning : WbColor.accent)
+                        AvoSlimProgressBar(value: budget.fraction,
+                                           fillColor: budget.used_mb > budget.budget_mb ? WbColor.warning : WbColor.accent)
                             .frame(width: 56)
                         Text("\(DeviceBudget.gigabytes(budget.used_mb)) / \(DeviceBudget.gigabytes(budget.budget_mb))")
                             .font(.system(size: 11.5).monospacedDigit())
@@ -259,7 +261,7 @@ struct AllDevicesView: View {
     }
 
     private var viewModeSwitch: some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
         return HStack(spacing: 2) {
             viewModeButton(grid: false, symbol: "list.bullet", label: t("列表视图", "List view"))
             viewModeButton(grid: true, symbol: "square.grid.2x2", label: t("卡片视图", "Grid view"))
@@ -267,11 +269,11 @@ struct AllDevicesView: View {
         .padding(2)
         .frame(height: 26)
         .background(
-            blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.07)) : AnyShapeStyle(WbColor.control),
+            WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme),
             in: shape
         )
         .overlay(
-            shape.strokeBorder(blur.isEnabled ? Color.primary.opacity(0.12) : WbColor.borderSubtle, lineWidth: 0.5)
+            shape.strokeBorder(WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme), lineWidth: 0.5)
                 .allowsHitTesting(false)
         )
     }
@@ -430,8 +432,8 @@ struct AllDevicesView: View {
                         Text(t("未限制 · 已配置 ", "Unlimited · configured ") + DeviceBudget.gigabytes(budget.used_mb))
                             .font(.caption.monospacedDigit()).fixedSize()
                     } else {
-                        ProgressView(value: budget.fraction)
-                            .tint(budget.used_mb > budget.budget_mb ? .orange : .accentColor)
+                        AvoSlimProgressBar(value: budget.fraction,
+                                           fillColor: budget.used_mb > budget.budget_mb ? WbColor.warning : WbColor.accent)
                             .frame(minWidth: 50, maxWidth: .infinity)
                         Text("\(DeviceBudget.gigabytes(budget.used_mb)) / \(DeviceBudget.gigabytes(budget.budget_mb))")
                             .font(.caption.monospacedDigit()).fixedSize()
@@ -628,7 +630,7 @@ struct AllDevicesView: View {
                 .padding(.vertical, 6)
                 .background(
                     Color.primary.opacity(blur.isEnabled ? 0.05 : 0.035),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
                 )
             }
             HStack(spacing: 8) {
@@ -640,24 +642,24 @@ struct AllDevicesView: View {
                 EngineActionsButton(model: model, device: device)
                     .frame(width: 28, height: 28)
                     .background(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.045),
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
             }
             BatchResultLine(batch: model.batchOperations, id: device.id, language: model.language)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(WbCardMaterial(radius: 14))
+        .modifier(WbCardMaterial(radius: WbRadius.xl))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: WbRadius.xl, style: .continuous)
                 .fill(Color.primary.opacity(hovered ? 0.03 : 0))
                 .allowsHitTesting(false)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: WbRadius.xl, style: .continuous)
                 .stroke(selected ? WbColor.accent : Color.clear, lineWidth: 1.5)
                 .allowsHitTesting(false)
         )
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: WbRadius.xl, style: .continuous))
         .onHover { isInside in hoveredDeviceID = isInside ? device.id : (hoveredDeviceID == device.id ? nil : hoveredDeviceID) }
         .onTapGesture {
             if selecting { activate(device) }
@@ -783,7 +785,7 @@ struct AllDevicesView: View {
             EngineActionsButton(model: model, device: device)
                 .frame(width: 28, height: 28)
                 .background(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.045),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
         }
     }
 
@@ -794,8 +796,8 @@ struct AllDevicesView: View {
                 .foregroundStyle(WbColor.negative)
                 .frame(width: 28, height: 28)
                 .background(Color.primary.opacity(blur.isEnabled ? 0.07 : 0.05),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 6))
+                            in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: WbRadius.sm))
         }
         .buttonStyle(.plain)
         .help(t("停止引擎", "Stop engine"))
@@ -812,8 +814,8 @@ struct AllDevicesView: View {
                 .foregroundStyle(WbColor.textSecondary)
                 .frame(width: 28, height: 28)
                 .background(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.045),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 6))
+                            in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: WbRadius.sm))
         }
         .buttonStyle(.plain)
         .help(t("工具箱", "Toolbox"))
@@ -829,8 +831,8 @@ struct AllDevicesView: View {
                 .foregroundStyle(WbColor.textSecondary)
                 .frame(width: 28, height: 28)
                 .background(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.045),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 6))
+                            in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: WbRadius.sm))
         }
         .buttonStyle(.plain)
         .help(t("引擎配置", "Engine settings"))
@@ -1023,17 +1025,18 @@ private struct BatchResultLine: View {
                 case .queued:
                     Text(t("等待中", "Queued"))
                 case .running(let message, let fraction):
-                    if let fraction { ProgressView(value: min(1, max(0, fraction))).frame(width: 70) }
-                    else { ProgressView().controlSize(.mini) }
+                    if let fraction {
+                        AvoSlimProgressBar(value: min(1, max(0, fraction))).frame(width: 70)
+                    } else { ProgressView().controlSize(.mini) }
                     Text(message.isEmpty ? t("进行中", "Running") : OperationMessages.progress(message, language: language)).lineLimit(2)
                 case .succeeded:
                     Label(t("完成", "Completed"), systemImage: "checkmark.circle").foregroundStyle(.green)
                 case .failed(let message):
                     Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red).lineLimit(3)
-                    if !batch.running { Button(t("重试", "Retry")) { batch.retry(id) } }
+                    if !batch.running { Button(t("重试", "Retry")) { batch.retry(id) }.buttonStyle(WbPillButtonStyle()).controlSize(.small) }
                 case .cancelled:
                     Text(t("已取消", "Cancelled")).foregroundStyle(.secondary)
-                    if !batch.running { Button(t("重试", "Retry")) { batch.retry(id) } }
+                    if !batch.running { Button(t("重试", "Retry")) { batch.retry(id) }.buttonStyle(WbPillButtonStyle()).controlSize(.small) }
                 }
                 Spacer(minLength: 0)
             }.font(.caption)

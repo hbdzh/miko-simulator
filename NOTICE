@@ -55,6 +55,10 @@ Third-party attributions:
 - Avo VMM, Copyright 2026 Avo contributors, BSD 3-Clause. The application
   builds the upstream engine from source. crates/miko-sdk/src/cuttlefish.rs
   adapts its Android sparse image expansion. The license is reproduced below.
+- RootCanal (AOSP virtual Bluetooth controller, commit
+  574dc62546e0adcfacb6d6df4776f9d4f24d32d8), Copyright The Android Open Source
+  Project and contributors, Apache License 2.0, with third-party dependency
+  notices in Contents/Resources/licenses/bluetooth/.
 - gfxstream, Copyright The Android Open Source Project, Apache License 2.0,
   with MIT-style headers. Vulkan Loader and MoltenVK, Copyright Khronos
   Group contributors, Apache License 2.0. Their upstream licenses and notices

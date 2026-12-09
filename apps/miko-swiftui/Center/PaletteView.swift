@@ -140,7 +140,7 @@ private struct PaletteRow: View {
         .padding(.horizontal, WbSpace.md)
         .frame(height: 54)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(selected ? WbColor.accentContainer : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .background(selected ? WbColor.accentContainer : Color.clear, in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
         .contentShape(Rectangle())
     }
 }

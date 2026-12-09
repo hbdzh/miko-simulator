@@ -56,6 +56,8 @@ final class ScreenView: NSView, NSTextInputClient {
     private var gesture: PlayerGesture = .single
     private var secondFingerDown = false
     private var secondFinger: (x: Double, y: Double)?
+    private var pinchState: (centerX: Double, centerY: Double, separation: Double, first: (x: Double, y: Double), second: (x: Double, y: Double))?
+    private var mappedAnchors: [UInt16: (x: Double, y: Double)] = [:]
     private var pendingKey: (UInt16, String)?
     private var pressedKeys: [UInt16: String] = [:]
     private var pressedModifiers: Set<String> = []
@@ -289,6 +291,43 @@ final class ScreenView: NSView, NSTextInputClient {
         let rect = imageRect
         return rect.height > 0 ? Double(rect.width / rect.height) : 1.0
     }
+    override func magnify(with event: NSEvent) {
+        guard !inputBlocked, transport?.mapping.editing != true, !dragging else { return }
+        window?.makeFirstResponder(self)
+        switch event.phase {
+        case .began:
+            let point = normalized(event).map { (Double($0.0), Double($0.1)) } ?? (0.5, 0.5)
+            let separation = 0.14
+            guard let pair = PlayerTouch.pinchPair(centerX: point.0, centerY: point.1, separation: separation) else { return }
+            releaseMappedKeys()
+            transport?.takeOverGamepadMapping()
+            pinchState = (point.0, point.1, separation, pair.0, pair.1)
+            transport?.noteInput()
+            transport?.send(["type": "touch", "x": pair.0.x, "y": pair.0.y, "down": true])
+            transport?.send(["type": "mapped_touch", "id": PlayerTouch.secondFingerID, "x": pair.1.x, "y": pair.1.y, "down": true])
+        case .changed:
+            guard var state = pinchState else { return }
+            let factor = max(0.2, 1.0 + Double(event.magnification))
+            state.separation = min(0.90, max(0.03, state.separation * factor))
+            guard let pair = PlayerTouch.pinchPair(centerX: state.centerX, centerY: state.centerY, separation: state.separation) else { return }
+            state.first = pair.0
+            state.second = pair.1
+            pinchState = state
+            transport?.noteInput()
+            transport?.send(["type": "touch", "x": pair.0.x, "y": pair.0.y, "down": true])
+            transport?.send(["type": "mapped_touch", "id": PlayerTouch.secondFingerID, "x": pair.1.x, "y": pair.1.y, "down": true])
+        case .ended, .cancelled:
+            releasePinch()
+        default:
+            break
+        }
+    }
+    private func releasePinch() {
+        guard let state = pinchState else { return }
+        pinchState = nil
+        transport?.send(["type": "mapped_touch", "id": PlayerTouch.secondFingerID, "x": state.second.x, "y": state.second.y, "down": false])
+        transport?.send(["type": "touch", "x": state.first.x, "y": state.first.y, "down": false])
+    }
     override func mouseDown(with event: NSEvent) {
         if syncFollowerLocked {
             transport?.showSyncLockedHint()
@@ -395,6 +434,8 @@ final class ScreenView: NSView, NSTextInputClient {
         dragging = false
         secondFingerDown = false
         secondFinger = nil
+        pinchState = nil
+        mappedAnchors.removeAll()
         gesture = .single
     }
     override func rightMouseDown(with event: NSEvent) {
@@ -656,6 +697,8 @@ final class ScreenView: NSView, NSTextInputClient {
         dragging = false
         secondFingerDown = false
         secondFinger = nil
+        pinchState = nil
+        mappedAnchors.removeAll()
         pendingKey = nil
         pressedKeys.removeAll()
         pressedModifiers.removeAll()
@@ -677,6 +720,7 @@ final class ScreenView: NSView, NSTextInputClient {
         releaseManualInputs()
     }
     private func releaseManualInputs() {
+        releasePinch()
         if secondFingerDown, let secondFinger { sendSecondFinger(secondFinger, down: false) }
         secondFingerDown = false
         secondFinger = nil
@@ -856,11 +900,14 @@ final class ScreenView: NSView, NSTextInputClient {
             } else if !beginMouseAim(key: code, binding: binding) { return }
         }
         mappingPhysicalKeys.insert(code)
-        mappedKeys[code] = (id, binding.x, binding.y)
+        let usesJitter = binding.action == .tap || binding.action == .repeatHold || binding.action == .repeatToggle
+        let landing = usesJitter ? MappingTouchJitter.point(x: binding.x, y: binding.y) : (x: binding.x, y: binding.y)
+        mappedAnchors[code] = (binding.x, binding.y)
+        mappedKeys[code] = (id, landing.x, landing.y)
         mappedActions[code] = binding.action
         transport?.noteInput()
         if binding.action.holdsOwnershipBetweenTouches { transport?.send(["type": "mapping_hold", "id": Int(code), "active": true]) }
-        transport?.send(["type": "mapped_touch", "id": id, "x": binding.x, "y": binding.y, "down": true])
+        transport?.send(["type": "mapped_touch", "id": id, "x": landing.x, "y": landing.y, "down": true])
         if binding.action == .repeatHold || binding.action == .repeatToggle {
             repeatCycles[code] = MappingRepeatCycle()
             let token = UUID(); mappingTokens[code] = token
@@ -879,7 +926,14 @@ final class ScreenView: NSView, NSTextInputClient {
             guard var cycle = self.repeatCycles[keyCode] else { return }
             let down = cycle.advance()
             self.repeatCycles[keyCode] = cycle
-            self.transport?.send(["type": "mapped_touch", "id": value.id, "x": value.x, "y": value.y, "down": down])
+            let point: (x: Double, y: Double)
+            if down, let anchor = self.mappedAnchors[keyCode] {
+                point = MappingTouchJitter.point(x: anchor.x, y: anchor.y)
+                self.mappedKeys[keyCode] = (value.id, point.x, point.y)
+            } else {
+                point = (value.x, value.y)
+            }
+            self.transport?.send(["type": "mapped_touch", "id": value.id, "x": point.x, "y": point.y, "down": down])
             self.scheduleRepeat(keyCode, interval: interval, token: token)
         }
         mappingTimers[keyCode] = work
@@ -912,6 +966,7 @@ final class ScreenView: NSView, NSTextInputClient {
         let action = mappedActions.removeValue(forKey: keyCode)
         var cycle = repeatCycles.removeValue(forKey: keyCode)
         let wasDown = cycle?.stopNeedsUp() ?? false
+        mappedAnchors.removeValue(forKey: keyCode)
         guard let value = mappedKeys.removeValue(forKey: keyCode) else { return }
         if action != .repeatHold && action != .repeatToggle || wasDown {
             transport?.send(["type": "mapped_touch", "id": value.id, "x": value.x, "y": value.y, "down": false])

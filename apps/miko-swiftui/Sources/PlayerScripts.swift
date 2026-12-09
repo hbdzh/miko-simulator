@@ -363,10 +363,14 @@ final class PlayerScriptsWindowController: NSWindowController, NSWindowDelegate,
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     func show() {
-        window?.positionForOpening(relativeTo: NSApp.keyWindow)
+        let owner = [NSApp?.keyWindow, NSApp?.mainWindow].compactMap { $0 }.first {
+            $0.isVisible && !$0.isMiniaturized
+        }
+        window?.positionForOpening(relativeTo: owner)
         transport.scriptList()
+        if let window, window.isMiniaturized { window.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp?.activate(ignoringOtherApps: true)
     }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace, .init("miko.recordings.new"), .space, .init("miko.recordings.import")] }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarAllowedItemIdentifiers(toolbar) }

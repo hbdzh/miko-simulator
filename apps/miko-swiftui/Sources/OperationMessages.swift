@@ -127,18 +127,10 @@ enum OperationMessages {
                 return language == 0
                     ? message
                     : "目标磁盘空间不足：\(message)"
-            case "storage.missing_qemu_img":
-                return language == 0
-                    ? "qemu-img was not found; install or configure an Android SDK before migrating device disks."
-                    : "未找到 qemu-img 工具，无法校验设备磁盘镜像；请先安装或配置 Android SDK。"
             case "storage.devices_active":
                 return language == 0
                     ? "One or more devices are still running or have open files. Stop all devices and try again."
                     : "仍有设备处于运行状态或磁盘文件被占用，请先停止所有设备后重试。"
-            case "storage.incomplete_snapshot":
-                return language == 0
-                    ? "An incomplete snapshot was found. Boot and cleanly save or remove it before migrating."
-                    : "发现不完整的快照文件，请先启动设备并完整保存或清理异常快照后再迁移。"
             case "storage.symlink_unsupported":
                 return language == 0
                     ? "Symbolic links inside the data directory cannot be migrated automatically."

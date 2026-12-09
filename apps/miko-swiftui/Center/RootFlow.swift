@@ -648,7 +648,7 @@ struct FullRootView: View {
                 }
                 Spacer()
                 Button(t("完成", "Done")) { closePage() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(WbPillButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
             case .failed:
                 Button(t("复制日志", "Copy log")) {
@@ -662,14 +662,14 @@ struct FullRootView: View {
                 Button(t("回退到无 Root", "Revert to unrooted"), role: .destructive) { confirmRevert = true }
                     .buttonStyle(WbPillButtonStyle())
                 Button(t("重试", "Try again")) { store.retry() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(WbPillButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
             case .unverified:
                 Spacer()
                 Button(t("回退到无 Root", "Revert to unrooted"), role: .destructive) { confirmRevert = true }
                     .buttonStyle(WbPillButtonStyle())
                 Button(t("重试", "Try again")) { store.retry() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(WbPillButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
             case .stopped:
                 Spacer()

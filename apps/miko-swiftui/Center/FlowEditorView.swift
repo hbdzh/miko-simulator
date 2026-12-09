@@ -124,6 +124,7 @@ private struct FlowDraftFile: Codable {
 struct FlowEditorView: View {
     @ObservedObject var model: CenterModel
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
     let initialDevices: Set<String>
     var closeActions: FlowEditorCloseActions? = nil
     @State private var savedName: String
@@ -242,12 +243,12 @@ struct FlowEditorView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(
-                        blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.08)) : AnyShapeStyle(WbColor.control),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme),
+                        in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderSubtle, lineWidth: 0.5)
+                        RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
+                            .strokeBorder(WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme), lineWidth: 0.5)
                     )
             }
             .menuStyle(.borderlessButton)
@@ -315,7 +316,7 @@ struct FlowEditorView: View {
                 .frame(width: 58, height: 58)
                 .background(
                     blur.isEnabled ? AnyShapeStyle(WbColor.accent.opacity(0.16)) : AnyShapeStyle(WbColor.accentContainer),
-                    in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: WbRadius.xl, style: .continuous)
                 )
             VStack(spacing: 5) {
                 Text(t("开始编排自动化流程", "Build your automation workflow"))
@@ -396,9 +397,9 @@ struct FlowEditorView: View {
                                 }
                             }
                         }
-                        .background(boxFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(boxFill, in: RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous)
                                 .strokeBorder(boxBorder, lineWidth: 0.75)
                                 .allowsHitTesting(false)
                         )
@@ -423,9 +424,9 @@ struct FlowEditorView: View {
                             }.padding(.horizontal, 12).frame(minHeight: 40)
                         }
                         .font(.system(size: 12))
-                        .background(boxFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(boxFill, in: RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous)
                                 .strokeBorder(boxBorder, lineWidth: 0.75)
                                 .allowsHitTesting(false)
                         )
@@ -676,6 +677,7 @@ struct FlowEditorView: View {
 private struct FlowNodesEditor: View {
     @ObservedObject var model: CenterModel
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var nodes: [FlowDraftNode]
     let device: String?
     let recordings: Result<[PlayerScriptSummary], Error>?
@@ -733,6 +735,7 @@ private struct FlowNodeEditor: View {
     let remove: () -> Void
     let move: (Int) -> Void
     @State private var capture = false
+    @State private var inspectUI = false
     private func t(_ zh:String,_ en:String)->String { model.text(zh,en) }
     private var types: [(String,String)] { [
         ("wait",t("固定等待","Wait")),("tap",t("点击坐标","Tap point")),("tap_element",t("点击元素","Tap element")),
@@ -754,7 +757,15 @@ private struct FlowNodeEditor: View {
                 }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }
             if ["tap","swipe"].contains(node.type) {
-                HStack { field("X", $node.x); field("Y", $node.y) }
+                HStack {
+                    field("X", $node.x); field("Y", $node.y)
+                    if node.type == "tap", let device {
+                        Button(t("拾取坐标…", "Pick UI…")) { inspectUI = true }
+                            .buttonStyle(WbPillButtonStyle())
+                            .controlSize(.small)
+                            .disabled(!model.devices.contains(where: { $0.id == device && $0.running }))
+                    }
+                }
                 if node.type == "swipe" {
                     HStack { field(t("终点 X", "End X"), $node.endX); field(t("终点 Y", "End Y"), $node.endY) }
                 }
@@ -791,6 +802,22 @@ private struct FlowNodeEditor: View {
         .padding(12)
         .modifier(WbCardMaterial(radius: 12))
         .sheet(isPresented:$capture) { FlowTemplateCapture(model:model,device:device,path:$node.template) }
+        .sheet(isPresented:$inspectUI) {
+            if let device {
+                AndroidUIInspectorSheet(model: model, deviceID: device) { picked in
+                    if node.type == "tap" {
+                        if let x = picked.normalizedX, let y = picked.normalizedY {
+                            node.x = String(format: "%.3f", x)
+                            node.y = String(format: "%.3f", y)
+                        }
+                    } else {
+                        if !picked.resourceID.isEmpty { node.resourceID = picked.resourceID }
+                        if !picked.text.isEmpty { node.value = picked.text }
+                        else if !picked.contentDesc.isEmpty && node.resourceID.isEmpty { node.value = picked.contentDesc }
+                    }
+                }
+            }
+        }
     }
     @ViewBuilder private var recordingPicker: some View {
         if device == nil {
@@ -840,7 +867,16 @@ private struct FlowNodeEditor: View {
                 Text(t("图像模板","Image template")).tag("template")
             }.pickerStyle(.segmented)
             if node.locatorType == "ui" {
-                HStack { TextField(t("文本（可选）","Text (optional)"),text:$node.value); TextField(t("Resource ID（可选）","Resource ID (optional)"),text:$node.resourceID) }
+                HStack {
+                    TextField(t("文本（可选）","Text (optional)"),text:$node.value)
+                    TextField(t("Resource ID（可选）","Resource ID (optional)"),text:$node.resourceID)
+                    if let device {
+                        Button(t("拾取控件…", "Inspect UI…")) { inspectUI = true }
+                            .buttonStyle(WbPillButtonStyle())
+                            .controlSize(.small)
+                            .disabled(!model.devices.contains(where: { $0.id == device && $0.running }))
+                    }
+                }
             } else {
                 HStack {
                     TextField(t("参考 PNG 路径","Reference PNG path"),text:$node.template)
@@ -958,7 +994,10 @@ final class FlowEditorWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         closeActions.request = nil
         let keepAlive = self
+        let closing = window
+        let model = self.model
         model?.flowEditorWindows.removeAll { $0 === self }
+        model?.syncActivationPolicy(closing: closing)
         DispatchQueue.main.async { _ = keepAlive }
     }
 }
@@ -967,8 +1006,6 @@ extension CenterModel {
     func openFlowEditor(initialDevices: Set<String>) {
         let controller = FlowEditorWindowController(model: self, initialDevices: initialDevices)
         flowEditorWindows.append(controller)
-        controller.window?.positionForOpening(relativeTo: NSApp.keyWindow ?? centerWindow)
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        presentWorkspaceWindow(controller.window)
     }
 }

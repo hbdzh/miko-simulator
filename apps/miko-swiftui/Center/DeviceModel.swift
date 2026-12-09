@@ -83,6 +83,10 @@ final class CenterModel: ObservableObject {
     private var batchMutationPending = false
     private var batchRequest = 0
     private lazy var avoClipboard = AvoClipboard(model: self)
+    private let bluetoothCoordinator = MikoBluetoothCoordinator()
+    @Published var shareMacBluetooth = UserDefaults.standard.bool(forKey: "shareMacBluetooth")
+    @Published private(set) var activeBluetoothDevice: String?
+    private var bluetoothSyncGeneration = 0
     private let lifecycle = CenterDeviceLifecycle()
     @Published var recording = Set<String>()
     @Published private var bootProgress: [String:Double] = [:]
@@ -285,12 +289,13 @@ final class CenterModel: ObservableObject {
     var players: [String: GameWindowController] { windowRegistry.players }
     let bridgeExecutable: String
     let centerExecutable: String
+    let isAppHost: Bool
     var onPlayersChanged: (() -> Void)?
     let syncHub = SyncHub()
     let syncPanel = SyncPanelCoordinator()
 
-    init(center: String, bridge: String) throws {
-        bridgeExecutable = bridge; centerExecutable = center
+    init(center: String, bridge: String, isAppHost: Bool = false) throws {
+        bridgeExecutable = bridge; centerExecutable = center; self.isAppHost = isAppHost
         requestUpdates = requests.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         try startBridge()
         configureSyncHub()
@@ -340,7 +345,9 @@ final class CenterModel: ObservableObject {
     /// Requests the state the center needs from a fresh bridge: preferences,
     /// paths, devices and jobs (also used after a reconnect).
     private func bootstrapBridge() {
-        for id in Array(cardHardware.keys) { refreshCardHardware(id) }
+        if !isAppHost {
+            for id in Array(cardHardware.keys) { refreshCardHardware(id) }
+        }
         call("center.prefs.get") { [weak self] result in
             if case .success(let value) = result, let prefs = value as? [String:Any] {
                 self?.language = prefs["language"] as? Int ?? 1
@@ -353,16 +360,18 @@ final class CenterModel: ObservableObject {
         call("center.paths") { [weak self] result in
             if case .success(let value) = result, let paths = value as? [String:Any] {
                 self?.dataDirectory = paths["data"] as? String
-                if let data = paths["data"] as? String {
+                if self?.isAppHost == false, let data = paths["data"] as? String {
                     self?.loadAppCatalog(dataDirectory: data)
                 }
             }
         }
         refresh()
-        refreshJobs()
         refreshSyncStatus()
-        if !usesCenterFixture { refreshRemoteBatch() }
-        if !deviceQuery.isEmpty { searchDeviceApps() }
+        if !isAppHost {
+            refreshJobs()
+            if !usesCenterFixture { refreshRemoteBatch() }
+            if !deviceQuery.isEmpty { searchDeviceApps() }
+        }
     }
 
     private func bridgeTerminated(session: Int) {
@@ -542,7 +551,7 @@ final class CenterModel: ObservableObject {
         guard bridge.isRunning, bridge.canWrite, let data = try? JSONSerialization.data(withJSONObject:["id":id,"method":method,"params":params]) else {
             done(.failure(CenterMessageError(message: text("后台未连接", "The background service is not connected")))); return
         }
-        let readOnly = ["sync.status", "batch.status", "host.budget", "memory_budget.get", "device.list", "device.details", "app.list", "app.inspect", "image.list", "image.inventory", "image.offer", "image.offers", "profile.list", "sdk.status", "settings.get", "cache.list", "center.about", "center.paths", "center.prefs.get", "center.quit", "center.storage.estimate", "avo.app_window_info", "battery.get", "gps.get", "gps.route_status", "network.get", "network.proxy.get", "network.shaping.get", "identity.get", "file.sync.list", "input.gamepad.list", "input.gamepad.get", "sensor.get", "logcat.dump", "root.cacert.list", "device.props.get", "dev.get", "clipboard.get", "jobs.list", "jobs.get", "daemon.status", "script.list", "flow.status", "flow.validate"]
+        let readOnly = ["sync.status", "batch.status", "host.budget", "memory_budget.get", "device.list", "device.details", "avo.list", "avo.ui_dump", "app.list", "app.inspect", "image.list", "image.inventory", "image.offer", "image.offers", "profile.list", "sdk.status", "settings.get", "cache.list", "center.about", "center.paths", "center.prefs.get", "center.quit", "center.storage.estimate", "avo.app_window_info", "battery.get", "gps.get", "gps.route_status", "network.get", "network.proxy.get", "network.shaping.get", "identity.get", "file.sync.list", "input.gamepad.list", "input.gamepad.get", "sensor.get", "logcat.dump", "root.cacert.list", "device.props.get", "dev.get", "clipboard.get", "jobs.list", "jobs.get", "daemon.status", "script.list", "flow.status", "flow.validate"]
         requests.register(id: id, method: method, device: params["device"] as? String,
                           mutation: !readOnly.contains(method), progress: onProgress, completion: done)
         if method == "device.details" || method == "host.budget" || readTimeout != nil {
@@ -602,12 +611,12 @@ final class CenterModel: ObservableObject {
                 }
                 if topic == "device.changed", syncHub.session != nil { refreshSyncStatus() }
                 if topic.hasPrefix("device.clipboard."), let data = event["data"] as? [String: Any] {
-                    avoClipboard.receive(topic, data: data)
+                    if !isAppHost { avoClipboard.receive(topic, data: data) }
                     return
                 }
                 if (topic.hasPrefix("device.notification.") || topic == "device.web_link" || topic == "device.media"),
                    let data = event["data"] as? [String: Any] {
-                    avoMacBridge.receive(topic, data: data)
+                    if !isAppHost { avoMacBridge.receive(topic, data: data) }
                     return
                 }
                 if topic == "device.apps.changed", let data = event["data"] as? [String: Any],
@@ -942,9 +951,59 @@ final class CenterModel: ObservableObject {
         panelCoordinator.dismissCurrent(after: completion)
     }
 
+    private var centerWorkspaceWindows: [NSWindow] {
+        var windows: [NSWindow] = []
+        if let centerWindow { windows.append(centerWindow) }
+        if let settings = settingsWindow?.window { windows.append(settings) }
+        if let engine = engineManagementWindow?.window { windows.append(engine) }
+        if let status = systemStatusWindow?.window { windows.append(status) }
+        if let sync = syncPanel.window { windows.append(sync) }
+        if let sheetWindow = deviceSheetPanel?.window { windows.append(sheetWindow) }
+        for controller in flowEditorWindows {
+            if let window = controller.window { windows.append(window) }
+        }
+        return windows
+    }
+
+    var hasVisibleCenterWorkspaceWindow: Bool {
+        centerWorkspaceWindows.contains { $0.isVisible && !$0.isMiniaturized }
+    }
+
+    func miniaturizedCenterSecondaryWindow() -> NSWindow? {
+        centerWorkspaceWindows.first { $0 !== centerWindow && $0.isMiniaturized }
+    }
+
+    func syncActivationPolicy(closing window: NSWindow? = nil) {
+        guard let app = NSApp else { return }
+        let keepRegular = centerWorkspaceWindows.contains {
+            $0 !== window && ($0.isVisible || $0.isMiniaturized)
+        }
+        let target: NSApplication.ActivationPolicy = keepRegular ? .regular : .accessory
+        if app.activationPolicy() != target {
+            app.setActivationPolicy(target)
+        }
+        avoAppWindows.refreshLaunchHUDVisibility()
+    }
+
+    func visibleWindowOwner(preferring owner: NSWindow? = nil) -> NSWindow? {
+        let candidates: [NSWindow?] = [owner, NSApp?.keyWindow, NSApp?.mainWindow, centerWindow]
+        return candidates.compactMap { $0 }.first {
+            $0.isVisible && !$0.isMiniaturized && !($0 is MikoFloatingGlassPanel)
+        }
+    }
+
+    func presentWorkspaceWindow(_ window: NSWindow?, relativeTo owner: NSWindow? = nil) {
+        guard let window else { return }
+        NSApp?.setActivationPolicy(.regular)
+        window.positionForOpening(relativeTo: visibleWindowOwner(preferring: owner))
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp?.activate(ignoringOtherApps: true)
+    }
+
     func openPalette(relativeTo owner: NSWindow? = NSApp.keyWindow) {
         guard !formBlocks(owner) else { revealForm(); return }
-        paletteOwner = owner
+        paletteOwner = visibleWindowOwner(preferring: owner)
         requestManagedPanel(.palette)
     }
     func togglePalette() {
@@ -966,7 +1025,7 @@ final class CenterModel: ObservableObject {
     }
     func dismissOverlay() { closeOverlay() }
     func openTasks(relativeTo owner: NSWindow? = NSApp.keyWindow) {
-        taskOwner = owner ?? centerWindow
+        taskOwner = visibleWindowOwner(preferring: owner)
         guard !formBlocks(taskOwner) else { revealForm(); return }
         if !tasksOpen { quitReason = nil }
         requestManagedPanel(.tasks)
@@ -979,9 +1038,7 @@ final class CenterModel: ObservableObject {
     func taskPanelDidClose() { setTasksOpen(false) }
     private func openSettingsWindow(relativeTo owner: NSWindow?) {
         if settingsWindow == nil { settingsWindow = SettingsWindowController(model: self) }
-        settingsWindow?.window?.positionForOpening(relativeTo: owner ?? centerWindow)
-        settingsWindow?.showWindow(nil)
-        settingsWindow?.window?.makeKeyAndOrderFront(nil)
+        presentWorkspaceWindow(settingsWindow?.window, relativeTo: owner)
     }
 
     func openFirstEngineSetup() {
@@ -1053,8 +1110,8 @@ final class CenterModel: ObservableObject {
     func finishImageManagement() {
         settingsShowsImages = false
         imageInventoryDidChange()
-        if let origin = imageReturnWindow, origin.isVisible {
-            origin.makeKeyAndOrderFront(nil)
+        if let origin = imageReturnWindow, origin.isVisible, !origin.isMiniaturized {
+            presentWorkspaceWindow(origin)
         }
         imageReturnWindow = nil
     }
@@ -1130,7 +1187,7 @@ final class CenterModel: ObservableObject {
     var quitBlockReason: String? {
         if migratingStorage { return text("正在迁移引擎数据，请等待完成。", "Migrating engine data; wait for it to finish.") }
         if hasActiveRecording || !recording.isEmpty { return text("请先停止录屏并等待保存完成。", "Stop recording and wait for it to be saved first.") }
-        if hasPlayers || avoAppWindows.hasWindows { return self.text("请先关闭游戏窗口。", "Close the game window first.") }
+        if hasPlayers || avoAppWindows.hasBlockingWindows { return self.text("请先关闭游戏窗口。", "Close the game window first.") }
         return quitWorkBlockReason
     }
 
@@ -1164,7 +1221,7 @@ final class CenterModel: ObservableObject {
         if active > 0 {
             return self.text("还有 \(active) 个后台任务正在运行。取消它们或等待完成后再退出。", "\(active) background task(s) are still running. Cancel them or wait for them to finish before quitting.")
         }
-        if requests.mutationMethods.contains(where: { !["device.start", "device.restart", "avo.start", "device.stop", "device.stop_task", "avo.status", "avo.foreground", "avo.input", "avo.app_window_input", "avo.app_window_close", "input.gamepad.feedback", "input.gamepad.disconnect", "sync.report"].contains($0) }) {
+        if requests.mutationMethods.contains(where: { !["device.start", "device.restart", "avo.start", "device.stop", "device.stop_task", "avo.status", "avo.foreground", "avo.input", "avo.app_window_input", "avo.app_window_resize", "avo.app_window_close", "input.gamepad.feedback", "input.gamepad.disconnect", "sync.report"].contains($0) }) {
             return self.text("正在等待当前引擎操作完成…", "Waiting for the current engine operation to finish…")
         }
         return nil
@@ -1347,10 +1404,12 @@ final class CenterModel: ObservableObject {
     }
     private func applyDeviceList(_ list: [Device]) {
 
-        avoMacBridge.updateDiskFullDevices(list)
-        if !usesCenterFixture { androidWidgets.update(list) }
-        if !usesCenterFixture { avoClipboard.setRunning(list.contains(where: \.running)) }
-        avoMacBridge.retainRunningDevices(Set(list.filter(\.running).map(\.id)))
+        if !isAppHost {
+            avoMacBridge.updateDiskFullDevices(list)
+            if !usesCenterFixture { androidWidgets.update(list) }
+            if !usesCenterFixture { avoClipboard.setRunning(list.contains(where: \.running)) }
+            avoMacBridge.retainRunningDevices(Set(list.filter(\.running).map(\.id)))
+        }
         let ids = Set(list.map(\.id))
         if let enginePage, !ids.contains(enginePage.deviceID) { afterEngineEdit = nil; finishEnginePage() }
         let retainedApps = lastInstalledApps.filter { ids.contains($0.key) }
@@ -1396,6 +1455,7 @@ final class CenterModel: ObservableObject {
         }
         reconcileSearchSelection()
         syncPlayerLaunchStates()
+        syncBluetoothBridge()
     }
 
     func loadCardHardware(_ id: String) {
@@ -1480,10 +1540,8 @@ final class CenterModel: ObservableObject {
         if engineManagementWindow == nil {
             showingAllDevices = true
             engineManagementWindow = EngineManagementWindowController(model: self)
-            engineManagementWindow?.window?.positionForOpening(relativeTo: source ?? NSApp.keyWindow ?? centerWindow)
         }
-        if let window = engineManagementWindow?.window, window.isMiniaturized { window.deminiaturize(nil) }
-        engineManagementWindow?.window?.makeKeyAndOrderFront(nil)
+        presentWorkspaceWindow(engineManagementWindow?.window, relativeTo: source)
     }
     func setDeviceSelection(_ id: String?) {
         guard let id else {
@@ -1496,6 +1554,48 @@ final class CenterModel: ObservableObject {
             return
         }
         if selected != id { select(id) }
+        syncBluetoothBridge()
+    }
+
+    func setShareMacBluetooth(_ enabled: Bool) {
+        guard shareMacBluetooth != enabled else { return }
+        shareMacBluetooth = enabled
+        UserDefaults.standard.set(enabled, forKey: "shareMacBluetooth")
+        syncBluetoothBridge()
+    }
+
+    func syncBluetoothBridge() {
+        guard !isAppHost else { return }
+        bluetoothSyncGeneration &+= 1
+        let generation = bluetoothSyncGeneration
+        guard shareMacBluetooth, connection.isOnline, !stopping else {
+            bluetoothCoordinator.stopActive()
+            activeBluetoothDevice = nil
+            return
+        }
+        guard devices.contains(where: \.running) else {
+            bluetoothCoordinator.sync(runningEndpoints: [], preferredDevice: selected, enabled: true)
+            activeBluetoothDevice = bluetoothCoordinator.activeDevice
+            return
+        }
+        let preferred = selected
+        call("avo.list") { [weak self] result in
+            guard let self, self.bluetoothSyncGeneration == generation else { return }
+            guard self.shareMacBluetooth, !self.stopping, case .success(let value) = result,
+                  let list = try? self.decode(value, as: [AvoPlayerConnection].self) else {
+                if !self.shareMacBluetooth {
+                    self.bluetoothCoordinator.stopActive()
+                    self.activeBluetoothDevice = nil
+                }
+                return
+            }
+            let endpoints = list.compactMap { item -> (device: String, bootID: String, port: UInt16)? in
+                guard let port = item.bluetooth_hci_port, port > 0 else { return nil }
+                return (item.device, item.boot_id, port)
+            }
+            self.bluetoothCoordinator.sync(runningEndpoints: endpoints, preferredDevice: preferred, enabled: true)
+            self.activeBluetoothDevice = self.bluetoothCoordinator.activeDevice
+        }
     }
     func select(_ id:String) {
         directEditLoadingID = nil
@@ -1800,7 +1900,7 @@ final class CenterModel: ObservableObject {
                 guard players[id] == nil else { return }
             } else if !hidden {
                 if let startupScreen { existing.centerOnScreen(startupScreen) }
-                if foregroundStart { centerWindow?.orderOut(nil); NSApp.setActivationPolicy(.accessory) }
+                if foregroundStart { centerWindow?.orderOut(nil); syncActivationPolicy(closing: centerWindow) }
                 focusOrOpenDeviceWindow(id)
                 onOpen?(existing)
                 if foregroundStart { DispatchQueue.main.async { [weak existing] in existing?.focusFromMenu() } }
@@ -2033,7 +2133,7 @@ final class CenterModel: ObservableObject {
                 }
                 if foregroundStart && player.window?.isVisible == true {
                     self.centerWindow?.orderOut(nil)
-                    NSApp.setActivationPolicy(.accessory)
+                    self.syncActivationPolicy(closing: self.centerWindow)
                     DispatchQueue.main.async { [weak player] in player?.focusFromMenu() }
                 }
                 player.transport.onForegroundChanged = { [weak self, weak player] in
@@ -2612,7 +2712,7 @@ final class CenterModel: ObservableObject {
             return
         }
         closePlayers()
-        if hasPlayers || avoAppWindows.hasWindows {
+        if hasPlayers || avoAppWindows.hasBlockingWindows {
             completion(.failure(CenterMessageError(message: text("请先关闭所有引擎窗口。", "Close all engine windows first."))))
             return
         }
@@ -2667,6 +2767,7 @@ final class CenterModel: ObservableObject {
 
     func close() {
         stopping = true
+        bluetoothCoordinator.stopActive()
         androidWidgets.closeAll()
         avoClipboard.setRunning(false)
         avoAppWindows.closeAll()

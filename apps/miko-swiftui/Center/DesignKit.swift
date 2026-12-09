@@ -14,33 +14,33 @@ import SwiftUI
 struct WbPillButtonStyle: ButtonStyle {
     var prominent = false
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.controlSize) private var controlSize
 
     func makeBody(configuration: Configuration) -> some View {
-        let compact = controlSize == .small || controlSize == .mini
+        let isMini = controlSize == .mini
+        let compact = controlSize == .small || isMini
         let foreground = prominent ? WbColor.accentOnAccent
             : (configuration.role == .destructive ? WbColor.negative : WbColor.textPrimary)
-        let background: AnyShapeStyle = if prominent {
-            AnyShapeStyle(WbColor.accent)
-        } else if blur.isEnabled {
-            AnyShapeStyle(Color.primary.opacity(configuration.isPressed ? 0.14 : 0.08))
-        } else {
-            AnyShapeStyle(WbColor.control)
-        }
-        let border = prominent ? Color.clear : (blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderSubtle)
+        let accentFill = configuration.role == .destructive ? WbColor.negative : WbColor.accent
+        let background = prominent
+            ? AnyShapeStyle(accentFill)
+            : WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme, pressed: configuration.isPressed)
+        let border = prominent ? Color.clear
+            : WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme)
         configuration.label
             .font(.system(size: compact ? 11 : 12, weight: .medium))
             .foregroundStyle(foreground)
-            .padding(.horizontal, compact ? 10 : 14)
-            .padding(.vertical, compact ? 4 : 6)
-            .background(background, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.horizontal, isMini ? 8 : (compact ? 10 : 14))
+            .padding(.vertical, isMini ? 3 : (compact ? 4 : 6))
+            .background(background, in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
                     .strokeBorder(border, lineWidth: 0.5)
             )
-            .opacity(isEnabled ? (configuration.isPressed && prominent ? 0.8 : 1.0) : 0.45)
-            .contentShape(RoundedRectangle(cornerRadius: 7))
+            .opacity(isEnabled ? (configuration.isPressed && (prominent || (!blur.isEnabled && colorScheme == .dark)) ? 0.8 : 1.0) : 0.45)
+            .contentShape(RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous))
     }
 }
 
@@ -61,10 +61,11 @@ struct WbSegmentedControl<Value: Hashable>: View {
     var fontSize: CGFloat = 12
     var inset: CGFloat = 3
     @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
 
     @ViewBuilder var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: WbRadius.lg, style: .continuous)
         let segments = HStack(spacing: 0) {
             ForEach(options.indices, id: \.self) { index in
                 let option = options[index]
@@ -78,7 +79,7 @@ struct WbSegmentedControl<Value: Hashable>: View {
                     .foregroundStyle(selected ? WbColor.accentOnAccent : WbColor.textPrimary)
                     .frame(maxWidth: .infinity, minHeight: segmentHeight)
                     .background(selected ? WbColor.accent : .clear,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -99,11 +100,13 @@ struct WbSegmentedControl<Value: Hashable>: View {
             default: break
             }
         }
+        let trackFill = WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme)
+        let trackBorder = WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme)
         segments
-            .background(blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.08)) : AnyShapeStyle(WbColor.control), in: shape)
+            .background(trackFill, in: shape)
             .overlay {
-                if blur.isEnabled {
-                    shape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5).allowsHitTesting(false)
+                if blur.isEnabled || colorScheme == .light {
+                    shape.strokeBorder(trackBorder, lineWidth: 0.75).allowsHitTesting(false)
                 }
             }
     }
@@ -114,16 +117,9 @@ struct WbSegmentedControl<Value: Hashable>: View {
 /// Shared opaque card used throughout the app.
 struct WbCardMaterial: ViewModifier {
     var radius: CGFloat = 16
-    @ObservedObject private var blur = MikoWindowBlur.shared
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        content
-            .background {
-                shape.fill(blur.isEnabled ? AnyShapeStyle(WbColor.raised.opacity(0.28)) : AnyShapeStyle(WbColor.raised))
-                    .allowsHitTesting(false)
-            }
-            .overlay(shape.strokeBorder(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderDefault).allowsHitTesting(false))
+        content.modifier(PlayerGlassSurface(cornerRadius: radius))
     }
 }
 
@@ -467,7 +463,7 @@ struct WbNavigationButton: View {
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
             .background(fill,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -490,8 +486,7 @@ struct WbProgressLine: View {
                 .foregroundStyle(WbColor.textSecondary)
                 .lineLimit(1)
             if let value {
-                ProgressView(value: min(max(value, 0), 1))
-                    .progressViewStyle(.linear)
+                AvoSlimProgressBar(value: min(max(value, 0), 1))
                     .frame(minWidth: 120)
             }
         }

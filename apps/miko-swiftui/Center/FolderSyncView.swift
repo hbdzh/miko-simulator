@@ -246,7 +246,7 @@ struct FolderSyncView: View {
                 Button(t("更换 Mac 文件夹…", "Change Mac folder…"), action: pickAndStartSync)
                 Button(t("取消", "Cancel")) { configuringSync = false }.keyboardShortcut(.cancelAction)
                 Button(t("开始同步", "Start sync"), action: startSync)
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .buttonStyle(WbPillButtonStyle(prominent: true)).keyboardShortcut(.defaultAction)
                     .disabled(!running || !validRemotePath)
             }
         }
@@ -265,9 +265,9 @@ struct FolderSyncView: View {
         .help(t("选择 Mac 文件夹开始同步", "Choose a Mac folder to sync"))
 
         if running && !working {
-            button.buttonStyle(.borderedProminent).controlSize(.regular).tint(WbColor.accent)
+            button.buttonStyle(WbPillButtonStyle(prominent: true))
         } else {
-            button.buttonStyle(WbPillButtonStyle()).controlSize(.regular)
+            button.buttonStyle(WbPillButtonStyle())
         }
     }
 
@@ -433,7 +433,7 @@ struct FolderSyncView: View {
                     Text(t("保留一侧会替换另一侧；保留两者会将其中一份改名。", "Keeping one replaces the other. Keeping both renames one copy."))
                         .foregroundStyle(.secondary)
                     DeviceToolActions {
-                        Button(t("保留两者", "Keep Both")) { resolve("keep_both") }.buttonStyle(.borderedProminent)
+                        Button(t("保留两者", "Keep Both")) { resolve("keep_both") }.buttonStyle(WbPillButtonStyle(prominent: true))
                         Button(t("保留 Mac", "Keep Mac")) { resolve("keep_local") }
                         Button(t("保留引擎", "Keep Engine")) { resolve("keep_remote") }
                     }.disabled(working)
@@ -442,7 +442,7 @@ struct FolderSyncView: View {
                         Button(localExists ? t("从 Mac 恢复到引擎", "Restore to Engine from Mac")
                                            : t("从引擎恢复到 Mac", "Restore to Mac from Engine")) {
                             resolve("keep_both")
-                        }.buttonStyle(.borderedProminent)
+                        }.buttonStyle(WbPillButtonStyle(prominent: true))
                         Button(localExists ? t("从 Mac 也删除…", "Also Delete from Mac…")
                                            : t("从引擎也删除…", "Also Delete from Engine…"), role: .destructive) {
                             resolve(localExists ? "keep_remote" : "keep_local")

@@ -12,8 +12,9 @@ extension NSWindow {
     }
 
     func positionForOpening(relativeTo owner: NSWindow?) {
-        guard !isVisible, owner !== self else { return }
-        setFrameOrigin(centeredOrigin(relativeTo: owner, size: frame.size))
+        guard !isVisible, !isMiniaturized, owner !== self else { return }
+        let visibleOwner = owner.flatMap { ($0.isVisible && !$0.isMiniaturized) ? $0 : nil }
+        setFrameOrigin(centeredOrigin(relativeTo: visibleOwner, size: frame.size))
     }
 }
 

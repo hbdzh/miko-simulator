@@ -74,9 +74,9 @@ Android 16 的首次配置使用 `adb remount`，会关闭目标设备的系统�
 
 `device.create` 和 `device.edit` 接受 `root_enabled`，`device.details` 和 `device.list` 返回该设置。默认关闭，修改后在下次冷启动生效。首次启用时会为该设备生成独立的 `init_boot` 副本。
 
-独立窗口通过 `avo.app_window_open` 在已运行设备的次级 scanout 上启动应用。响应包含 `boot_id`、`window_id`、`scanout`、`width`、`height` 和 `frame`。通过 `avo.app_window_info` 查询帧，通过 `avo.app_window_input` 发送触点坐标 `position: [x,y]`、Android `key`、`text` 或剪贴板 `paste`。`paste` 和非 ASCII 文本需要 Guest Helper，并会更新设备剪贴板；剪贴板文本上限为 256 KiB。空触点请求抬起手指。`avo.app_window_close` 释放次级显示。
+独立窗口通过 `avo.app_window_open` 在已运行设备的次级 scanout 上启动应用。响应包含 `boot_id`、`window_id`、`scanout`、`width`、`height` 和 `frame`。通过 `avo.app_window_info` 查询帧，通过 `avo.app_window_input` 发送触点坐标 `position: [x,y]`、Android `key`、`text` 或剪贴板 `paste`。`text` 通道（含 CJK / Emoji）使用 Guest Helper 备份设备剪贴板、注入后防抖恢复原剪贴板内容，避免污染 Android 剪贴板；剪贴板文本上限为 256 KiB。空触点请求抬起手指。`avo.app_window_close` 释放次级显示。
 
-`avo.app_window_rotate` 接受相同的 `boot_id`、`window_id` 和 `scanout`，切换独立显示的横竖尺寸并返回更新后的显示信息。Android 会重新连接显示并恢复应用，游戏可能重新布局。
+`avo.app_window_rotate` 接受相同的 `boot_id`、`window_id` 和 `scanout`，切换独立显示的横竖尺寸并返回更新后的显示信息；`avo.app_window_resize` 额外接受目标 `width`、`height`（宽度按 8 像素对齐，高度按 2 像素对齐，范围 320–2560），在窗口缩放时重连虚拟显示并通知同期跟随端同步尺寸。Android 会重新连接显示并恢复应用。
 
 `avo.app_window_input` 也接受 `points`：最多 10 个 `{ "id": 数字, "x": 数字, "y": 数字 }` 对象，表示当前所有触点；坐标范围为 0–32767，空数组抬起全部手指。`points` 与单点 `position` 为两种提交方式。
 
@@ -86,7 +86,7 @@ Android 16 的首次配置使用 `adb remount`，会关闭目标设备的系统�
 
 `avo.record_start` 同样可通过 `app_window` 指定录制来源；该录制只采集指定窗口的输入。
 
-同步开启后，主控设备独立应用窗口的输入转发至跟随设备中相同包名的独立窗口；坐标适配使用两个独立窗口各自的画面尺寸，不受设备主屏方向影响。跟随设备的本地输入默认锁定，可在 `avo.sync` 的 options 中通过 `lock_followers` 关闭；`jitter_ms` 可设置 0–20 毫秒随机转发延迟。跟随窗口尚未打开时不能接收输入；停止同步或控制连接断开时释放跟随端触点。
+同步开启后，主控设备独立应用窗口的输入转发至跟随设备中相同包名的独立窗口；坐标适配使用两个独立窗口各自的画面尺寸，不受设备主屏方向影响。若跟随设备尚未开启该应用的独立窗口，守护进程会按需在离屏虚拟显示上为其打开对应应用后再转发输入，无需强制弹出前台桌面窗。跟随设备的本地输入默认锁定，可在 `avo.sync` 的 options 中通过 `lock_followers` 关闭；`jitter_ms` 可设置 0–20 毫秒随机转发延迟。停止同步或控制连接断开时释放跟随端触点。
 
 `device.create` 和 `device.edit` 接受 `host_web_links`，`device.details` 返回生效值。自动默认只为唯一的日常设备开启，多设备或自动化设备关闭。修改后在下次启动时生效。`device.web_link` 携带 `device`、`boot_id` 和 `payload.url`。`device.notification.posted` 携带 `payload.notification {key,package,title,body,actions}`，其中 `actions` 的条目含 `index`、`title`、`reply` 和 `hint`；移除事件 `device.notification.removed` 携带 `payload.key`。`notification.action` 接收 `device`、`boot_id`、`key`、`index` 和可选的回复 `text`，仅对当前设备启动代生效。macOS 界面负责显示通知及打开网页。
 
@@ -275,6 +275,18 @@ Launch an installed app on its own Avo scanout
 |---|---|---|---|
 | `device` | string | yes |  |
 | `package` | string | yes |  |
+
+#### `avo.app_window_resize`
+
+Resize an app window's virtual display · long-running (job)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `boot_id` | uuid | yes |  |
+| `window_id` | uuid | yes |  |
+| `scanout` | integer | yes |  |
+| `width` | integer | yes |  |
+| `height` | integer | yes |  |
 
 #### `avo.app_window_rotate`
 
@@ -1474,6 +1486,24 @@ Shake the Avo virtual device
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes | Device name or id. |
+
+### `settings.*`
+
+#### `settings.get`
+
+Read default device policies
+
+No params.
+
+#### `settings.set`
+
+Update default device policies
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `default_root_mode` | `none` \| `adb` \| `magisk` |  | Default Root mode for new devices: none, adb, or magisk. |
+| `budget_percent` | integer |  | Percentage of host physical memory, or 0 to disable the limit. |
+| `auto_hibernate_minutes` | integer |  | Minutes of inactivity before pausing idle devices, or 0 to disable. |
 
 ### `sync.*`
 

@@ -13,7 +13,7 @@ cargo xtask release --rehearsal
 
 应用包在 `Contents/Helpers/` 内置 avo-vmm、gfxstream、MoltenVK 和 adb。Cuttlefish arm64 系统镜像由用户单独提供。`--scan` 检查包内是否误带额外的 SDK 文件、系统镜像或 APK。
 
-`--rehearsal` 使用 ad-hoc 签名，在临时目录验证 DMG、MCPB、安装、启动和卸载，生成 `target/release-rehearsal/report.md`。`apps/miko-swiftui/package-test.sh` 调用同一流程。
+`--rehearsal` 使用 ad-hoc 签名，在临时目录验证 DMG、MCPB、安装、启动和卸载，生成 `target/release-rehearsal/report.md`。
 
 ## 自动流程与发行限制
 

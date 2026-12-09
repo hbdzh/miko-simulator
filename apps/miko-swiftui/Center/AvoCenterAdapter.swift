@@ -86,14 +86,12 @@ extension CenterModel {
                 result["tools_sdk"] = URL(fileURLWithPath: adb).deletingLastPathComponent().deletingLastPathComponent().path
             }
             done(.success(result))
-        case "settings.get":
-            done(.success(["default_root_mode": "none", "budget_percent": 80] as [String: Any]))
         case "sync.status", "sync.start", "sync.stop", "sync.set_leader", "sync.set_options", "sync.add_follower", "sync.remove_follower", "sync.display", "sync.set_display", "sync.report":
             routeAvoSync(method, params, done: done)
-        case "center.paths", "center.about", "center.prefs.get", "center.prefs.set", "center.quit", "center.storage.estimate", "center.storage.migrate", "cache.list", "cache.prune",
+        case "center.paths", "center.about", "center.prefs.get", "center.prefs.set", "center.quit", "center.storage.estimate", "center.storage.migrate", "cache.list", "cache.prune", "settings.get", "settings.set",
              "device.stop", "device.edit", "device.reset", "device.delete", "device.connect_info", "app.list", "app.inspect", "app.launch", "app.uninstall",
              "image.remove", "image.offer", "image.offers", "image.install", "file.install", "file.push", "file.pull", "file.sync.start", "file.sync.stop", "file.sync.list", "file.sync.resolve", "logcat.dump", "logcat.clear", "logcat.follow",
-             "media.screenshot", "clipboard.get", "clipboard.set", "flow.validate", "flow.run", "flow.status", "flow.control",
+             "media.screenshot", "media.record", "clipboard.get", "clipboard.set", "flow.validate", "flow.run", "flow.status", "flow.control",
              "host.budget", "memory_budget.get", "memory_budget.set", "root.status", "root.set", "root.verify", "root.system_write", "root.auto_grant", "root.module.install", "root.cacert.install", "root.cacert.list", "root.cacert.verify", "root.cacert.remove", "device.props.get", "device.props.set", "phone.gsm", "phone.sms", "phone.call", "identity.get", "identity.set", "gps.get", "gps.set", "gps.reset", "camera.get", "camera.set", "microphone.get", "microphone.set", "audio.output.get", "audio.output.set", "system.activity", "widget.list", "widget.open", "widget.close", "dev.get", "dev.set",
              "battery.get", "battery.set", "battery.reset", "sensor.shake", "sensor.get", "sensor.set", "sensor.reset", "audio.inject", "audio.stop", "fingerprint.enable", "fingerprint.touch", "notification.action", "media.control", "auto_pause.get", "auto_pause.set",
              "gps.route", "gps.route_status", "gps.route_control", "gps.route_stop",
@@ -127,7 +125,8 @@ extension CenterModel {
     }
 
     func avoRuntime() -> String? {
-        let bundle = Bundle.main.bundleURL
+        let bundle = (Bundle.main.object(forInfoDictionaryKey: "MikoAppHostBundle") as? String).map { URL(fileURLWithPath: $0) }
+            ?? Bundle.main.bundleURL
         let appDirectory = bundle.deletingLastPathComponent()
         let files = FileManager.default
         return [bundle.path, ProcessInfo.processInfo.environment["MIKO_AVO_RUNTIME_APP"],
@@ -142,7 +141,9 @@ extension CenterModel {
 
     func avoAdb() -> String? {
         let env = ProcessInfo.processInfo.environment
-        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/adb").path
+        let hostBundle = (Bundle.main.object(forInfoDictionaryKey: "MikoAppHostBundle") as? String).map { URL(fileURLWithPath: $0) }
+            ?? Bundle.main.bundleURL
+        let bundled = hostBundle.appendingPathComponent("Contents/Helpers/adb").path
         return [bundled, env["MIKO_AVO_ADB"], env["ANDROID_HOME"].map { $0 + "/platform-tools/adb" },
                 env["ANDROID_SDK_ROOT"].map { $0 + "/platform-tools/adb" },
                 "/Volumes/External/SDK/android-sdk/platform-tools/adb",

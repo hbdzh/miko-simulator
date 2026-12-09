@@ -343,7 +343,10 @@ final class EngineManagementWindowController: NSWindowController, NSWindowDelega
 
     func windowWillClose(_ notification: Notification) {
         let keepAlive = self
+        let closing = window
+        let model = self.model
         model?.engineManagerClosed()
+        model?.syncActivationPolicy(closing: closing)
         DispatchQueue.main.async { _ = keepAlive }
     }
 }

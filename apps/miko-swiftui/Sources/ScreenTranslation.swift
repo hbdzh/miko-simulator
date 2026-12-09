@@ -205,7 +205,7 @@ private struct ScreenTranslationView: View {
                             .lineLimit(2).help(model.message)
                         if model.failedTranslation {
                             Button(t("重试", "Retry", model.language), action: model.retry)
-                                .buttonStyle(.bordered).controlSize(.small)
+                                .buttonStyle(WbPillButtonStyle()).controlSize(.small)
                         }
                     }
                     .padding(8)

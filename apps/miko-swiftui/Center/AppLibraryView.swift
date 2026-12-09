@@ -113,14 +113,7 @@ struct AppLibraryView: View {
                 }
             }
             Text(status.detail).font(.caption).foregroundStyle(.secondary)
-            Group {
-                if let fraction = status.fraction {
-                    ProgressView(value: fraction)
-                } else {
-                    ProgressView()
-                }
-            }.progressViewStyle(.linear)
-                .tint(WbColor.accent)
+            AvoSlimProgressBar(value: status.fraction)
                 .accessibilityLabel(status.title)
         }
         .frame(maxWidth: 420)
@@ -206,10 +199,9 @@ struct AppLibraryView: View {
         if !model.devices.isEmpty {
             Button { model.chooseAppPackages() } label: {
                 Label(model.text("安装应用", "Install Apps"), systemImage: "plus")
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(WbColor.borderDefault))
-            }.buttonStyle(.plain)
-                .disabled(model.installingAppPackages).fixedSize()
+            }
+            .buttonStyle(WbPillButtonStyle())
+            .disabled(model.installingAppPackages).fixedSize()
         }
     }
 
@@ -289,7 +281,7 @@ struct AppLibraryView: View {
                 if model.isEmptyDeviceLibrary {
                     Text(model.text("创建引擎后即可安装应用", "Create an engine to install apps")).font(.headline)
                     Button(model.text("新建引擎…", "New Engine…"), action: model.openFirstEngineSetup)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(WbPillButtonStyle(prominent: true))
                 } else if !model.deviceListLoading,
                           model.deviceListError != nil || model.connectionNeedsRetry {
                     Text(model.text("无法读取引擎列表", "Could Not Load Engines")).font(.headline)
@@ -344,6 +336,7 @@ struct AppLibraryView: View {
     @ViewBuilder private func appCard(_ entry: LibraryApp, single: Bool, height: CGFloat) -> some View {
         if let device = target(entry) {
             let opening = appWindows.isOpening(device: device.id, package: entry.id)
+            let engineStarting = model.isStartingDevice(device.id)
             let running = appWindows.hasWindow(device: device.id, package: entry.id)
             let otherWindows = entry.devices.filter {
                 $0.id != device.id && appWindows.hasWindow(device: $0.id, package: entry.id)
@@ -370,17 +363,47 @@ struct AppLibraryView: View {
                                     }
                                 }.fixedSize()
                             }
+                            let blocked = model.busy.contains(device.id) || opening
                             Button { model.openSeparateAppWindow(entry.app, device: device.id) } label: {
-                                Label(opening ? model.text("正在启动", "Starting") :
-                                        running ? model.text("返回窗口", "Return to Window") : (entry.devices.count > 1 ? model.text("启动 ", "Launch ") + model.engineDisplayName(device) : model.text("启动", "Launch")),
-                                      systemImage: running ? "macwindow" : "play.fill")
+                                Group {
+                                    if opening {
+                                        HStack(spacing: 6) {
+                                            ProgressView().controlSize(.mini).colorScheme(.dark)
+                                            Text(model.text("正在启动", "Starting"))
+                                        }
+                                    } else {
+                                        Label(running ? model.text("返回窗口", "Return to Window") : (entry.devices.count > 1 ? model.text("启动 ", "Launch ") + model.engineDisplayName(device) : model.text("启动", "Launch")),
+                                              systemImage: running ? "macwindow" : "play.fill")
+                                    }
+                                }
                                     .font(.system(size: single ? 15 : 13, weight: .semibold))
+                                    .foregroundStyle(.white)
                                     .padding(.horizontal, single ? 17 : 12).padding(.vertical, 6)
-                                    .background(single ? WbColor.accent : .black.opacity(0.28), in: RoundedRectangle(cornerRadius: 6))
-                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(single ? 0.2 : 0.8)))
+                                    .background(single ? WbColor.accent.opacity(blocked ? 0.86 : 1) : .black.opacity(blocked ? 0.36 : 0.28),
+                                                in: RoundedRectangle(cornerRadius: WbRadius.sm))
+                                    .overlay(RoundedRectangle(cornerRadius: WbRadius.sm).strokeBorder(.white.opacity(single ? 0.24 : 0.8)))
                             }
-                            .buttonStyle(.plain).disabled(model.busy.contains(device.id) || opening)
+                            .buttonStyle(.plain)
+                            .allowsHitTesting(!blocked)
                             .padding(.top, single ? 9 : 4)
+                            if opening || engineStarting {
+                                let statusText = model.progress(for: device.id)
+                                    ?? (opening ? model.text("正在准备应用窗口…", "Preparing app window…")
+                                                : model.text("正在启动引擎…", "Starting the engine…"))
+                                let fraction = model.bootProgressFraction(for: device.id)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(statusText)
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .lineLimit(1)
+                                    AvoSlimProgressBar(value: fraction,
+                                                       trackColor: .white.opacity(0.24),
+                                                       fillColor: .white)
+                                        .frame(maxWidth: single ? 240 : 196)
+                                }
+                                .padding(.top, 2)
+                            }
                         }
                         .foregroundStyle(.white)
                         .frame(maxWidth: size.size.width * 0.68, alignment: .leading)
@@ -388,8 +411,8 @@ struct AppLibraryView: View {
                     }
                 }
                 .frame(height: height)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .contentShape(RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: WbRadius.lg))
+                .contentShape(RoundedRectangle(cornerRadius: WbRadius.lg))
                 Menu { appActions(entry) } label: {
                     Image(systemName: "ellipsis").foregroundStyle(.white)
                         .frame(width: 26, height: 24).background(.black.opacity(0.45), in: Capsule())

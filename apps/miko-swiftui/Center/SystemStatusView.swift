@@ -88,7 +88,8 @@ struct SystemStatusView: View {
                         let used = total > available ? total - available : 0
                         HStack {
                             Label(t("Android 内存", "Android Memory"), systemImage: "memorychip")
-                            ProgressView(value: Double(used), total: Double(total))
+                            AvoSlimProgressBar(value: Double(used) / Double(total))
+                                .frame(minWidth: 80)
                             Text(String(format: "%.1f / %.1f GB", Double(used) / 1_048_576, Double(total) / 1_048_576)).monospacedDigit()
                         }
                     }
@@ -235,7 +236,10 @@ final class SystemStatusWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { nil }
     func windowWillClose(_ notification: Notification) {
         let keepAlive = self
+        let closing = window
+        let model = self.model
         model?.systemStatusWindow = nil
+        model?.syncActivationPolicy(closing: closing)
         DispatchQueue.main.async { _ = keepAlive }
     }
 }
@@ -245,8 +249,6 @@ extension CenterModel {
         systemStatusDevice = device
         if systemStatusWindow == nil { systemStatusWindow = SystemStatusWindowController(model: self) }
         systemStatusWindow?.window?.appearance = windowAppearance
-        systemStatusWindow?.window?.positionForOpening(relativeTo: NSApp.keyWindow ?? centerWindow)
-        systemStatusWindow?.showWindow(nil)
-        systemStatusWindow?.window?.makeKeyAndOrderFront(nil)
+        presentWorkspaceWindow(systemStatusWindow?.window)
     }
 }
