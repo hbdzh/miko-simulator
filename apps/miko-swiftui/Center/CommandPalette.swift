@@ -183,7 +183,7 @@ enum PaletteCatalog {
             if device.isRunning {
                 add(.action, text("发送文件 ", "Send file ") + device.name, text("复制文件到设备下载目录", "Copy a file to the device's Download folder"), "", .sendFile(device.id))
                 add(.action, text("截图 ", "Screenshot ") + device.name, text("保存当前设备画面", "Save the current device screen"), "", .screenshot(device.id))
-                add(.action, text("录屏 ", "Record screen ") + device.name, text("开始或停止录屏", "Start or stop recording"), "", .record(device.id))
+                add(.action, text("录制引擎画面 ", "Record engine screen ") + device.name, text("开始或停止录屏", "Start or stop recording"), "", .record(device.id))
             }
         }
         add(.action, text("后台任务", "Background tasks"), text("查看进度或取消正在运行的任务", "See progress or cancel running tasks"), "", .tasks)

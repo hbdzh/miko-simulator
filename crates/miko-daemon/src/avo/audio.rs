@@ -69,12 +69,17 @@ impl AvoProvider {
                 (None, None) => None,
                 (None, Some(_)) => return Err(MikoError::usage("channels requires sample_rate")),
             };
-            let clip = tokio::task::spawn_blocking(move || wav::load(&path, raw)).await
-                .map_err(|e| MikoError::unexpected(e.to_string()))??;
-            let pcm = match clip.format {
-                wav::SampleFormat::S16 => clip.data.clone(),
-                wav::SampleFormat::U8 => clip.data.iter().flat_map(|v| ((i16::from(*v) - 128) << 8).to_le_bytes()).collect(),
-            };
+            let (rate, channels, duration, pcm) = tokio::task::spawn_blocking(move || {
+                let clip = wav::load(&path, raw)?;
+                let duration = clip.duration().as_secs_f64();
+                let pcm = match clip.format {
+                    wav::SampleFormat::S16 => clip.data,
+                    wav::SampleFormat::U8 => clip.data.into_iter()
+                        .flat_map(|v| ((i16::from(v) - 128) << 8).to_le_bytes())
+                        .collect(),
+                };
+                Ok::<_, MikoError>((clip.rate, clip.channels, duration, pcm))
+            }).await.map_err(|e| MikoError::unexpected(e.to_string()))??;
             ctx.cancel.check()?;
             if stop.is_cancelled() { return Ok(json!({"stopped":true})); }
             let adb = {
@@ -92,7 +97,7 @@ impl AvoProvider {
                 adb.push_cancellable(&local, &remote, &ctx.cancel).await?;
                 ctx.cancel.check()?;
                 if stop.is_cancelled() { return Ok(json!({"stopped":true})); }
-                let script = format!("CLASSPATH=/data/local/tmp/miko-audio-input.dex app_process / miko.guest.AudioInput {remote} {} {} {}", clip.rate, clip.channels, request.repeat);
+                let script = format!("CLASSPATH=/data/local/tmp/miko-audio-input.dex app_process / miko.guest.AudioInput {remote} {rate} {channels} {}", request.repeat);
                 let command = miko_backend::avo::root_command(&script);
                 let mut child = adb.spawn_with_stdio(&["shell", "-T", &command])?;
                 let stdin = child.stdin.take().ok_or_else(|| MikoError::sdk("audio helper stdin unavailable"))?;
@@ -115,7 +120,7 @@ impl AvoProvider {
                         let mut tail = String::new();
                         let _ = stdout.read_line(&mut tail).await;
                         if !status.success() || tail.starts_with("ERROR ") { return Err(MikoError::sdk(format!("audio injection failed: {}", tail.trim()))); }
-                        return Ok(json!({"stopped":false,"path":request.path,"duration_s":clip.duration().as_secs_f64()}));
+                        return Ok(json!({"stopped":false,"path":request.path,"duration_s":duration}));
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }

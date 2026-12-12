@@ -330,7 +330,6 @@ impl Daemon {
                 RpcError::new(METHOD_NOT_FOUND, format!("unknown method {method}")),
             );
         };
-        let (provider, spec) = (provider.clone(), spec.clone());
         let flow_start = (method == "flow.run").then(|| {
             (
                 params
@@ -345,8 +344,10 @@ impl Daemon {
             crate::validate::validate(&spec.params, &params)?;
             let selector = params.get("device").and_then(Value::as_str);
             let device = match selector {
-                Some(name) => self.avo.target(name).await?.map(|(boot, _)| boot),
-                None => None,
+                Some(name) if spec.locks_device || spec.long_running => {
+                    self.avo.target(name).await?.map(|(boot, _)| boot)
+                }
+                _ => None,
             };
             let guard = if spec.locks_device {
                 let name = selector.ok_or_else(|| MikoError::usage("a device is required"))?;
@@ -376,6 +377,7 @@ impl Daemon {
             });
             let ctx = CallCtx { daemon: daemon.clone(), progress, bytes, cancel, connection: Some(conn) };
             let jobs = self.jobs.clone();
+            let provider = provider.clone();
             daemon.emit("job.started", json!({"job": job, "kind": method, "device": device}));
             tokio::spawn(async move {
                 let _guard = guard;

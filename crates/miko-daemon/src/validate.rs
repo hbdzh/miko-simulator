@@ -34,12 +34,19 @@ pub fn validate(schema: &Value, params: &Value) -> MikoResult<()> {
     }
     if let Some(props) = props {
         for (key, value) in obj {
-            if let Some(prop) = props.get(key)
-                && !type_matches(prop, value)
+            if let Some(types) = props.get(key).and_then(declared_types)
+                && !types
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|ty| type_matches(ty, value))
             {
+                let expected = types
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" or ");
                 return Err(MikoError::usage(format!(
-                    "invalid params: `{key}` must be {}",
-                    describe(prop)
+                    "invalid params: `{key}` must be {expected}"
                 )));
             }
         }
@@ -49,19 +56,16 @@ pub fn validate(schema: &Value, params: &Value) -> MikoResult<()> {
 
 /// The property's declared JSON types; `None` when it uses `$ref`/`anyOf`/…
 /// (left to the handler's own deserialization).
-fn declared_types(prop: &Value) -> Option<Vec<&str>> {
+fn declared_types(prop: &Value) -> Option<&[Value]> {
     match prop.get("type")? {
-        Value::String(t) => Some(vec![t.as_str()]),
-        Value::Array(ts) => Some(ts.iter().filter_map(Value::as_str).collect()),
+        t @ Value::String(_) => Some(std::slice::from_ref(t)),
+        Value::Array(ts) => Some(ts),
         _ => None,
     }
 }
 
-fn type_matches(prop: &Value, v: &Value) -> bool {
-    let Some(types) = declared_types(prop) else {
-        return true;
-    };
-    types.iter().any(|t| match *t {
+fn type_matches(ty: &str, v: &Value) -> bool {
+    match ty {
         "string" => v.is_string(),
         "boolean" => v.is_boolean(),
         "integer" => v.is_i64() || v.is_u64(),
@@ -70,13 +74,7 @@ fn type_matches(prop: &Value, v: &Value) -> bool {
         "object" => v.is_object(),
         "null" => v.is_null(),
         _ => true,
-    })
-}
-
-fn describe(prop: &Value) -> String {
-    declared_types(prop)
-        .map(|t| t.join(" or "))
-        .unwrap_or_else(|| "valid".into())
+    }
 }
 
 #[cfg(test)]

@@ -57,7 +57,7 @@ private func wbTokenColor(_ rgb: UInt32, _ alpha: Double) -> Color {
 
 // MARK: - Colours
 
-/// 150 colour tokens, light and dark. Semantic use goes through
+/// 151 colour tokens, light and dark. Semantic use goes through
 /// `WbColor`/`WbStatus` (Center/DesignTokens.swift); this layer is the data.
 enum MikoColor {
     static let accentContainer = MikoColorPair(light: 0xf3e4dd, dark: 0x493330)
@@ -84,6 +84,7 @@ enum MikoColor {
     static let surfaceControlHover = MikoColorPair(light: 0xe7e7e5, dark: 0x38393c)
     static let surfaceControlPressed = MikoColorPair(light: 0xdddedc, dark: 0x414245)
     static let surfaceDeviceBezel = MikoColorPair(light: 0x1b1e24, dark: 0x1c1f25)
+    static let surfaceEngine = MikoColorPair(light: 0xf1f0ed, dark: 0x2a2b2d)
     static let surfaceOverlay = MikoColorPair(light: 0xffffff, dark: 0x22262e)
     static let surfaceRaised = MikoColorPair(light: 0xffffff, dark: 0x2b2c2e)
     static let surfaceSelected = MikoColorPair(light: 0xf0e4de, dark: 0x433330)

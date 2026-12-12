@@ -203,6 +203,7 @@ private struct TaskRowView: View {
 /// material instead of a hand-drawn card fill and border.
 struct ToastOverlay: View {
     let toast: Toast
+    let action: (title: String, perform: () -> Void)?
     let dismiss: () -> Void
 
     private var tint: Color { toast.tone == .negative ? WbColor.negative : WbColor.positive }
@@ -210,15 +211,20 @@ struct ToastOverlay: View {
     private var symbol: String { toast.tone == .negative ? WbIcon.warningFill : "checkmark" }
 
     var body: some View {
-        HStack(alignment: .top, spacing: WbSpace.sm) {
+        HStack(spacing: WbSpace.sm) {
             Image(systemName: symbol)
                 .font(.system(size: WbIconSize.iconSm, weight: .medium))
                 .foregroundStyle(tint)
                 .accessibilityHidden(true)
             Text(toast.text).wbFont(WbType.body).lineLimit(4).multilineTextAlignment(.leading)
+            if let action {
+                Button(action.title) {
+                    dismiss()
+                    action.perform()
+                }.buttonStyle(.link).fixedSize()
+            }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(toast.text)
+        .accessibilityElement(children: .contain)
         .padding(.horizontal, WbSpace.lg)
         .padding(.vertical, WbSpace.md)
         .modifier(PlayerGlassSurface(cornerRadius: WbRadius.lg))

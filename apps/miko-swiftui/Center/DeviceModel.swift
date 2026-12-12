@@ -27,14 +27,14 @@ enum AppLibrarySection: Int, CaseIterable { case home, all, favorites, recent }
 
 final class CenterModel: ObservableObject {
     @Published var appLibrarySection: AppLibrarySection? = .all
-    @Published var appCenterRequest = 0
     @Published var favoritePackages = Set(UserDefaults.standard.stringArray(forKey: "appLibraryFavorites") ?? [])
     @Published var recentPackages = UserDefaults.standard.stringArray(forKey: "appLibraryRecent") ?? []
     var lastOpenedAppDevices = UserDefaults.standard.dictionary(forKey: "appLibraryLastOpenedDevices") as? [String: String] ?? [:]
     @Published var engineSearchFocusRequest = 0
     @Published var appPreferredDevices = UserDefaults.standard.dictionary(forKey: "appLibraryDevices") as? [String: String] ?? [:]
     @Published var sharedAppEngineID = UserDefaults.standard.string(forKey: "appLibrarySharedEngine")
-    @Published var appTitlebarStyles = UserDefaults.standard.dictionary(forKey: "appTitlebarStyles") as? [String: String] ?? [:]
+    let titlebarDefaults: UserDefaults
+    @Published var appTitlebarStyles: [String: String]
     @Published var appInstallation: AppInstallationProgress?
     var installingAppPackages: Bool { appInstallation != nil }
     @Published var creatingAppInstance = false
@@ -141,6 +141,13 @@ final class CenterModel: ObservableObject {
     @Published private(set) var enginePage: EnginePage?
     @Published var settingsShowsImages = false
     private weak var imageReturnWindow: NSWindow?
+    private var imageFromCreation = false
+    private var hideSettingsOnReturn = false
+
+    var imageReturnTitle: String {
+        guard imageReturnWindow?.isVisible == true else { return text("返回存储设置", "Back to Storage") }
+        return imageFromCreation ? text("返回新建引擎", "Back to New Engine") : text("返回原窗口", "Back to Previous Window")
+    }
     private var afterEngineEdit: (() -> Void)?
     private var formOwner: NSWindow?
     weak var taskButtonAnchor: NSView?
@@ -199,6 +206,7 @@ final class CenterModel: ObservableObject {
 
     // Transient feedback and overlays.
     @Published var toast: Toast?
+    private(set) var toastAction: (title: String, perform: () -> Void)?
     private(set) var toastInEngineWindow = false
     private var toastDismissWork: DispatchWorkItem?
     @Published private(set) var paletteOpen = false
@@ -291,10 +299,13 @@ final class CenterModel: ObservableObject {
     let centerExecutable: String
     let isAppHost: Bool
     var onPlayersChanged: (() -> Void)?
+    var requestHostRestart: ((String) -> Void)?
     let syncHub = SyncHub()
     let syncPanel = SyncPanelCoordinator()
 
-    init(center: String, bridge: String, isAppHost: Bool = false) throws {
+    init(center: String, bridge: String, isAppHost: Bool = false, titlebarDefaults: UserDefaults = .standard) throws {
+        self.titlebarDefaults = titlebarDefaults
+        appTitlebarStyles = titlebarDefaults.dictionary(forKey: "appTitlebarStyles") as? [String: String] ?? [:]
         bridgeExecutable = bridge; centerExecutable = center; self.isAppHost = isAppHost
         requestUpdates = requests.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         try startBridge()
@@ -808,24 +819,25 @@ final class CenterModel: ObservableObject {
 
     // MARK: - Feedback and overlays
 
-    func showToast(_ text: String, tone: ToastTone = .positive) {
+    func showToast(_ text: String, tone: ToastTone = .positive, action: (title: String, perform: () -> Void)? = nil) {
         let toast = tone == .negative ? Toast.negative(text) : Toast.positive(text)
         let engine = engineManagementWindow?.window
         toastInEngineWindow = engine?.isVisible == true && NSApp.orderedWindows.first(where: {
             $0.isVisible && !$0.isMiniaturized && ($0 === engine || $0 === centerWindow)
         }) === engine
+        toastAction = action
         self.toast = toast
         toastDismissWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.toast?.id == toast.id else { return }
-            self.toast = nil
+            self.dismissToast()
         }
         toastDismissWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + toast.duration, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (action == nil ? toast.duration : 8), execute: work)
     }
     func showError(_ message: String) { showToast(message, tone: .negative) }
     func showError(_ error: Error) { showError(readable(error)) }
-    func dismissToast() { toastDismissWork?.cancel(); toastDismissWork = nil; toast = nil }
+    func dismissToast() { toastDismissWork?.cancel(); toastDismissWork = nil; toastAction = nil; toast = nil }
     /// Localizes a daemon/bridge error for the current language.
     func readable(_ error: Error) -> String {
         OperationMessages.error(error.localizedDescription, language: language)
@@ -974,7 +986,7 @@ final class CenterModel: ObservableObject {
     }
 
     func syncActivationPolicy(closing window: NSWindow? = nil) {
-        guard let app = NSApp else { return }
+        guard let app = NSApp, app.activationPolicy() != .prohibited else { return }
         let keepRegular = centerWorkspaceWindows.contains {
             $0 !== window && ($0.isVisible || $0.isMiniaturized)
         }
@@ -993,12 +1005,12 @@ final class CenterModel: ObservableObject {
     }
 
     func presentWorkspaceWindow(_ window: NSWindow?, relativeTo owner: NSWindow? = nil) {
-        guard let window else { return }
-        NSApp?.setActivationPolicy(.regular)
+        guard let window, let app = NSApp, app.activationPolicy() != .prohibited else { return }
+        app.setActivationPolicy(.regular)
         window.positionForOpening(relativeTo: visibleWindowOwner(preferring: owner))
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
-        NSApp?.activate(ignoringOtherApps: true)
+        app.activate(ignoringOtherApps: true)
     }
 
     func openPalette(relativeTo owner: NSWindow? = NSApp.keyWindow) {
@@ -1045,13 +1057,19 @@ final class CenterModel: ObservableObject {
         (NSApp.delegate as? CenterWindowPresenting)?.showCenterWindow()
     }
 
+    func presentImages(relativeTo owner: NSWindow?, fromCreation: Bool = false) {
+        imageReturnWindow = owner === settingsWindow?.window ? nil : owner
+        imageFromCreation = fromCreation
+        hideSettingsOnReturn = settingsWindow?.window?.isVisible != true
+        settingsCategory = 3
+        settingsShowsImages = true
+        openSettingsWindow(relativeTo: owner)
+    }
+
     func present(_ sheet: CenterSheet, relativeTo owner: NSWindow? = nil) {
         let owner = owner ?? NSApp.keyWindow ?? centerWindow
         if sheet == .imageManagement {
-            imageReturnWindow = owner === settingsWindow?.window ? nil : (owner ?? deviceSheetPanel?.window)
-            settingsCategory = 3
-            settingsShowsImages = true
-            openSettingsWindow(relativeTo: owner)
+            presentImages(relativeTo: owner)
             return
         }
         if sheet == .edit {
@@ -1091,8 +1109,12 @@ final class CenterModel: ObservableObject {
                 self.sheet = .setupSDK
             }
         } else {
-            if sheet == .newDevice { revealEngineManager() }
-            formOwner = sheet == .newDevice ? engineManagementWindow?.window : owner ?? centerWindow
+            if sheet == .newDevice && (owner == nil || owner !== syncPanel.window) {
+                revealEngineManager()
+                formOwner = engineManagementWindow?.window
+            } else {
+                formOwner = owner ?? centerWindow
+            }
             if let formOwner, formOwner.isMiniaturized { formOwner.deminiaturize(nil) }
             requestManagedPanel(.device(sheet))
         }
@@ -1111,6 +1133,7 @@ final class CenterModel: ObservableObject {
         settingsShowsImages = false
         imageInventoryDidChange()
         if let origin = imageReturnWindow, origin.isVisible, !origin.isMiniaturized {
+            if hideSettingsOnReturn { settingsWindow?.window?.orderOut(nil) }
             presentWorkspaceWindow(origin)
         }
         imageReturnWindow = nil
@@ -1339,9 +1362,9 @@ final class CenterModel: ObservableObject {
         guard language == 0 else { return message }
         let translations = [
             "请填写名称并选择镜像及配置。":"Enter a name and select an image and profile.",
-            "内存必须介于 512 和 65536 MB 之间。":"Memory must be between 512 and 65536 MB.",
+            "内存必须介于 1024 和 16384 MB 之间。":"Memory must be between 1024 and 16384 MB.",
             "CPU 核心数必须介于 1 和 16 之间。":"CPU cores must be between 1 and 16.",
-            "设备存储必须介于 2 和 256 GB 之间。":"Device storage must be between 2 and 256 GB.",
+            "数据盘容量必须介于 2 和 256 GiB 之间。":"Device storage must be between 2 and 256 GiB.",
             "请选择有效的 Root 模式。":"Select a valid root mode.",
             "Play 商店镜像不支持 Shell root，请选择其他 Root 模式。":"Play Store images do not support shell root. Choose another root mode."
         ]
@@ -1438,6 +1461,8 @@ final class CenterModel: ObservableObject {
         if deviceListError != nil { deviceListError = nil }
         if !deviceListLoaded { deviceListLoaded = true }
         for device in list where device.running || (device.stopped && !lifecycle.startingDevices.contains(device.id)) { bootProgress.removeValue(forKey: device.id) }
+        // An app host has no engine overview. Avoid selecting and loading a second, unrelated device.
+        if isAppHost { return }
         if !list.contains(where: { $0.id == selected }), selected != nil || !selectionCleared {
             if let next = filteredDevices.first?.id {
                 let section = appLibrarySection
@@ -1645,9 +1670,7 @@ final class CenterModel: ObservableObject {
             self.appsLoading = false
             switch result {
             case .success(let list):
-                self.apps = list.apps
                 self.rememberApps(list.apps, device: id)
-                self.appsError = nil
                 if list.apps.isEmpty {
                     self.appsNote = nil
                 } else if list.metadata_available == false {
@@ -1671,6 +1694,10 @@ final class CenterModel: ObservableObject {
     }
 
     func rememberApps(_ apps: [AndroidApp], device: String) {
+        if selected == device {
+            self.apps = apps
+            appsError = nil
+        }
         lastInstalledApps[device] = apps
         saveAppCatalog()
         AvoAppShortcuts.update(apps, device: device)
@@ -1701,7 +1728,6 @@ final class CenterModel: ObservableObject {
                 self.catalogLoaders.removeValue(forKey: device)
                 guard case .success(let list) = result else { return }
                 self.rememberApps(list.apps, device: device)
-                if self.selected == device { self.apps = list.apps }
             })
         }
         appRefreshWork[device] = work
@@ -1709,7 +1735,7 @@ final class CenterModel: ObservableObject {
     }
 
     private func saveAppCatalog() {
-        guard let dataDirectory, let data = try? JSONEncoder().encode(lastInstalledApps) else { return }
+        guard !isAppHost, let dataDirectory, let data = try? JSONEncoder().encode(lastInstalledApps) else { return }
         try? data.write(to: URL(fileURLWithPath: dataDirectory).appendingPathComponent("app-catalog.json"), options: .atomic)
     }
 
@@ -1731,9 +1757,15 @@ final class CenterModel: ObservableObject {
         UserDefaults.standard.set(appPreferredDevices, forKey: "appLibraryDevices")
     }
 
+    func reloadAppTitlebarStyles() {
+        let styles = titlebarDefaults.dictionary(forKey: "appTitlebarStyles") as? [String: String] ?? [:]
+        if styles != appTitlebarStyles { appTitlebarStyles = styles }
+    }
+
     func setAppTitlebarStyle(_ package: String, style: String?) {
+        reloadAppTitlebarStyles()
         appTitlebarStyles[package] = style
-        UserDefaults.standard.set(appTitlebarStyles, forKey: "appTitlebarStyles")
+        titlebarDefaults.set(appTitlebarStyles, forKey: "appTitlebarStyles")
     }
 
     func toggleFavorite(_ package: String) {
@@ -1811,6 +1843,7 @@ final class CenterModel: ObservableObject {
             switch result {
             case .success(let value):
                 if (value as? [String: Any])?["running"] as? Bool == true {
+                    if self.avoAppWindows.waitForAppWindows(devices: [id], resume: { [weak self = self] in self?.revertFullRoot(id) }) { return }
                     guard self.closePlayerForStop(id) else { return }
                     self.operation("device.stop", id: id, then: clearMode)
                 } else {
@@ -1860,6 +1893,12 @@ final class CenterModel: ObservableObject {
             })
         }
     }
+    func startAndOpenDevice(_ id: String) {
+        guard !busy.contains(id) else { return }
+        start(id)
+        focusOrOpenDeviceWindow(id)
+    }
+
     func focusOrOpenDeviceWindow(_ id: String) {
         if let player = players[id], player.window != nil {
             if playerDockIcons[id] == nil {
@@ -1946,9 +1985,6 @@ final class CenterModel: ObservableObject {
                     : (launch ?? self.playerLaunchState(for: details.device))
                 self.windowRegistry.setInitialLaunchState(launchState, for: id)
                 let player = GameWindowController()
-                player.chrome.showCenterAction = {
-                    (NSApp.delegate as? CenterWindowPresenting)?.showCenterWindow()
-                }
                 #if MIKO_TEST_PLAYER
                 let usesTestPlayer = ProcessInfo.processInfo.environment["MIKO_PLAYER_FIXTURE"] == "1"
                 #else
@@ -1958,7 +1994,7 @@ final class CenterModel: ObservableObject {
                     player.transport.avoSession = try AvoPlayerSession(model: self, transport: player.transport, name: id,
                                                                        width: width, height: height)
                     player.transport.windowQuality = quality
-                    player.transport.stopOtherRecording = { [weak self] in self?.avoAppWindows.stopRecording(device: id) ?? false }
+                    player.transport.otherRecording = { [weak self] in self?.avoAppWindows.recordingApps(device: id).first }
                     player.transport.onRecordingChange = { [weak self] state in
                         if state == .idle { self?.recording.remove(id) }
                         else { self?.recording.insert(id) }
@@ -2347,21 +2383,10 @@ final class CenterModel: ObservableObject {
     }
     var hasPlayers: Bool { !players.isEmpty }
 
-    func restoreCenterAfterClosing(_ window: NSWindow) {
-        guard !stopping, window.isVisible else { return }
-        DispatchQueue.main.async { [weak self, weak window] in
-            guard let self, !self.stopping, let center = self.centerWindow,
-                  !center.isVisible, !center.isMiniaturized,
-                  !NSApp.orderedWindows.contains(where: {
-                      $0 !== window && $0.isVisible && !$0.isMiniaturized && $0.isOnActiveSpace && $0.canBecomeMain
-                  }) else { return }
-            (NSApp.delegate as? CenterWindowPresenting)?.showCenterWindow()
-        }
-    }
-
     func arrangePlayerWindows() {
-        var displays: [ObjectIdentifier: (NSScreen, [(NSWindow, DeviceWindowLayoutSpec)])] = [:]
+        var displays: [ObjectIdentifier: (NSScreen, [((CGRect) -> Void, DeviceWindowLayoutSpec)])] = [:]
         var skipped = 0
+        var arranged = 0
         let mainWindows = players.sorted(by: { $0.key < $1.key }).compactMap { _, controller in
             controller.window.map { ($0, controller.gridLayoutSpec()) }
         }
@@ -2371,21 +2396,32 @@ final class CenterModel: ObservableObject {
                   let screen = window.screen ?? centerWindow?.screen ?? NSScreen.main else { skipped += 1; continue }
             let key = ObjectIdentifier(screen)
             if displays[key] == nil { displays[key] = (screen, []) }
-            displays[key]?.1.append((window, spec))
+            displays[key]?.1.append(({ frame in
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.setFrame(frame, display: true)
+            }, spec))
+        }
+        avoAppWindows.visitRemoteLayouts { screen, spec, apply in
+            guard let screen, let spec else { skipped += 1; return }
+            let key = ObjectIdentifier(screen)
+            if displays[key] == nil { displays[key] = (screen, []) }
+            displays[key]?.1.append((apply, spec))
         }
         for (_, (screen, entries)) in displays {
             guard let frames = DeviceWindowLayout.frames(specs: entries.map { $0.1 }, visible: screen.visibleFrame) else {
                 skipped += entries.count; continue
             }
             for (entry, frame) in zip(entries, frames) {
-                if entry.0.isMiniaturized { entry.0.deminiaturize(nil) }
-                entry.0.setFrame(frame, display: true)
+                entry.0(frame)
+                arranged += 1
             }
         }
         if skipped > 0 {
-            showError(text("有 \(skipped) 个窗口无法排列：请退出全屏或减少该屏幕上的窗口。", "Could not arrange \(skipped) windows. Exit full screen or reduce the number on that display."))
-        } else if !displays.isEmpty {
-            showToast(text("窗口已排列", "Windows arranged"))
+            showError(text("已排列 \(arranged) 个窗口，跳过 \(skipped) 个。请退出全屏或画中画，或减少窗口数量。", "Arranged \(arranged), skipped \(skipped). Exit full screen or picture in picture, or reduce the number of windows."))
+        } else if arranged > 0 {
+            showToast(text("已排列 \(arranged) 个窗口", "Arranged \(arranged) windows"))
+        } else {
+            showError(text("没有可排列的窗口。", "No windows to arrange."))
         }
     }
     var hasActiveRecording: Bool { players.values.contains { $0.transport.recording != .idle } }
@@ -2399,6 +2435,10 @@ final class CenterModel: ObservableObject {
         _ = avoAppWindows.closeForQuit()
     }
     func closePlayerForStop(_ id:String) -> Bool {
+        if avoAppWindows.hostedWindow?.needsAttentionBeforeStop == true || players[id].map({ $0.transport.scriptRecording != .idle }) == true {
+            showError(text("请先完成操作录制或保存修改。", "Finish recording or save changes first."))
+            return false
+        }
         if recording.contains(id) || players[id]?.transport.recording != .idle && players[id] != nil {
             showError(text("请先停止录屏并等待保存完成。", "Stop recording and wait for it to be saved first.")); return false
         }
@@ -2411,6 +2451,8 @@ final class CenterModel: ObservableObject {
         return avoAppWindows.close(device: id)
     }
     func stop(_ id:String) {
+        guard !busy.contains(id) || canCancelStart(id) else { return }
+        if avoAppWindows.waitForAppWindows(devices: [id], resume: { [weak self] in self?.stop(id) }) { return }
         if lifecycle.startingDevices.contains(id) {
             guard canCancelStart(id), closePlayerForStop(id) else { return }
             windowRegistry.consumeVisible(id)
@@ -2492,7 +2534,12 @@ final class CenterModel: ObservableObject {
                 }
                 self.batchOperations.retryRemote = { [weak self] job, device in
                     guard let self else { return }
-                    if self.batchOperations.remoteOperation == "stop", !self.prepareBatchStop([device]) { return }
+                    if self.batchOperations.remoteOperation == "stop" {
+                        guard self.prepareBatchStop([device]) else { return }
+                        if self.avoAppWindows.waitForAppWindows(devices: [device], resume: { [weak self] in
+                            self?.batchOperations.retryRemote?(job, device)
+                        }) { return }
+                    }
                     self.refreshRemoteBatch("batch.retry", ["id": job, "device": device])
                 }
                 if self.batchOperations.running {
@@ -2512,6 +2559,9 @@ final class CenterModel: ObservableObject {
             case .start(let interval): params["operation"] = "start"; params["interval_s"] = Int(interval)
             case .stop:
                 guard prepareBatchStop(devices) else { return }
+                if avoAppWindows.waitForAppWindows(devices: ids, resume: { [weak self] in
+                    self?.beginBatch(action, ids: ids)
+                }) { return }
                 params["operation"] = "stop"
             case .install(let path): params["operation"] = "install"; params["apk"] = path
             case .clone: params["operation"] = "clone"
@@ -2659,7 +2709,11 @@ final class CenterModel: ObservableObject {
         }
     }
     func restart(_ id:String) {
-        guard !busy.contains(id), closePlayerForStop(id) else { return }
+        guard !busy.contains(id) else { return }
+        // An independent toolbox cannot see the other players or outlive its own window.
+        if let requestHostRestart { requestHostRestart(id); return }
+        if avoAppWindows.waitForAppWindows(devices: [id], resume: { [weak self] in self?.restart(id) }) { return }
+        guard closePlayerForStop(id) else { return }
         startStoppedDevice(id, restarting: true)
     }
     private func reportSyncDisplayIfNeeded(id: String, frameWidth: Int, frameHeight: Int) {

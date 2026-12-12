@@ -327,7 +327,27 @@ struct EditDeviceView: View {
 
     private func save() {
         let trimmed = name.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let r = Int(ram), (1024...16384).contains(r), let c = Int(cores), (1...16).contains(c), let w = Int(width), (320...2560).contains(w), let h = Int(height), (320...2560).contains(h), let dpi = Int(density), (72...1000).contains(dpi) else { error = model.text("请检查名称、内存、CPU、分辨率和 DPI。", "Check the name, memory, CPU, resolution and DPI."); return }
+        guard !trimmed.isEmpty else {
+            error = model.text("请输入引擎名称。", "Enter an engine name.")
+            return
+        }
+        guard let r = Int(ram), (1024...16384).contains(r) else {
+            error = model.text("内存必须介于 1024 和 16384 MB 之间。", "Memory must be between 1024 and 16384 MB.")
+            return
+        }
+        guard let c = Int(cores), (1...16).contains(c) else {
+            error = model.text("CPU 核心数必须介于 1 和 16 之间。", "Enter 1 to 16 CPU cores.")
+            return
+        }
+        guard let resolution = DeviceResolution(width: width, height: height), resolution.supportedByAvo else {
+            error = model.text("宽度和高度须为 320–2560 之间的整数。", "Width and height must be whole numbers from 320 to 2560.")
+            return
+        }
+        guard let dpi = Int(density), (72...1000).contains(dpi) else {
+            error = model.text("DPI 必须介于 72 和 1000 之间。", "DPI must be between 72 and 1000.")
+            return
+        }
+        let w = resolution.width, h = resolution.height
         var values: [String:Any] = [:]
         if trimmed != details.device.name { values["name"] = trimmed }
         if let previous = details.sync_mac_environment, previous != syncMacEnvironment {

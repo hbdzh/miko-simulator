@@ -770,7 +770,10 @@ impl Instance {
     }
 
     pub fn adb(&self) -> MikoResult<Adb> {
-        Ok(self.adb.device(self.info()?.adb_serial))
+        let Some(forwarder) = &self.forwarder else {
+            return Err(MikoError::unexpected("Avo is still starting"));
+        };
+        Ok(self.adb.device(forwarder.address().to_string()))
     }
 
     pub async fn shake(&mut self) -> MikoResult<()> {
@@ -1031,6 +1034,34 @@ impl Instance {
                 error
             }
         })
+    }
+
+    pub async fn set_output_volume(&mut self, level: u8) -> MikoResult<u8> {
+        if level > 100 {
+            return Err(MikoError::usage("volume must be between 0 and 100"));
+        }
+        let adb = self.adb()?;
+        let (current, min, max) = output_volume_range(&adb).await?;
+        let target = percent_to_volume(level, min, max);
+        if current == target {
+            return Ok(volume_to_percent(current, min, max));
+        }
+        // Android 15 can deny shell volume writes while returning exit status 0.
+        let command = root_command(&format!(
+            "cmd media_session volume --stream 3 --set {target} --get"
+        ));
+        let (status, output) = adb.shell_status(&command).await?;
+        if status != 0 {
+            return Err(MikoError::sdk(format!(
+                "setting Android media volume failed: {}",
+                output.trim()
+            )));
+        }
+        let (actual, min, max) = parse_media_volume(&output)?;
+        if actual != target {
+            return Err(MikoError::sdk("Android did not apply the media volume"));
+        }
+        Ok(volume_to_percent(actual, min, max))
     }
 
     pub async fn wake(&self) -> MikoResult<()> {
@@ -1397,4 +1428,67 @@ async fn subscribe(mut control: Control) -> MikoResult<(watch::Receiver<Frames>,
 
 fn boot_io(error: std::io::Error) -> MikoError {
     MikoError::unexpected(format!("Avo runtime: {error}"))
+}
+
+pub async fn output_volume(adb: &Adb) -> MikoResult<u8> {
+    let (cur, min, max) = output_volume_range(adb).await?;
+    Ok(volume_to_percent(cur, min, max))
+}
+
+async fn output_volume_range(adb: &Adb) -> MikoResult<(u32, u32, u32)> {
+    let (status, output) = adb
+        .shell_status("cmd media_session volume --stream 3 --get")
+        .await?;
+    if status != 0 {
+        return Err(MikoError::sdk(format!(
+            "reading Android media volume failed: {}",
+            output.trim()
+        )));
+    }
+    parse_media_volume(&output)
+}
+
+fn parse_media_volume(output: &str) -> MikoResult<(u32, u32, u32)> {
+    for line in output.lines() {
+        let Some((_, after_cur)) = line.split_once("volume is ") else {
+            continue;
+        };
+        let Some((cur, rest)) = after_cur.split_once(" in range [") else {
+            continue;
+        };
+        let Some((bounds, _)) = rest.split_once(']') else {
+            continue;
+        };
+        let Some((min, max)) = bounds.split_once("..") else {
+            continue;
+        };
+        if let (Ok(cur), Ok(min), Ok(max)) = (
+            cur.trim().parse::<u32>(),
+            min.trim().parse::<u32>(),
+            max.trim().parse::<u32>(),
+        ) && max > min
+        {
+            return Ok((cur.clamp(min, max), min, max));
+        }
+    }
+    Err(MikoError::sdk("cannot read the Android media volume range"))
+}
+
+fn volume_to_percent(cur: u32, min: u32, max: u32) -> u8 {
+    if max <= min || cur <= min {
+        return 0;
+    }
+    let span = f64::from(max - min);
+    let ratio = f64::from(cur.saturating_sub(min)) / span;
+    (ratio * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+fn percent_to_volume(level: u8, min: u32, max: u32) -> u32 {
+    if max <= min || level == 0 {
+        return min;
+    }
+    let span = f64::from(max - min);
+    let scaled = min + ((f64::from(level) / 100.0) * span).round() as u32;
+    let nonzero_floor = if min == 0 && max > 0 { 1 } else { min };
+    scaled.clamp(nonzero_floor, max)
 }

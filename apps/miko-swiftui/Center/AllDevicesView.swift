@@ -60,19 +60,18 @@ struct AllDevicesView: View {
         self.batch = model.batchOperations
     }
     private var visibleDevices: [Device] {
-        model.devices.filter { engineQuery.isEmpty || model.engineDisplayName($0).localizedCaseInsensitiveContains(engineQuery) }
+        let term = engineQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.devices.filter {
+            term.isEmpty || model.engineDisplayName($0).localizedCaseInsensitiveContains(term) || $0.id.localizedCaseInsensitiveContains(term)
+        }
     }
 
     private var deviceSummary: String {
         let total = model.devices.count
-        let running = model.devices.filter(\.running).count
-        if !engineQuery.isEmpty {
-            let visible = visibleDevices.count
-            return t("匹配 \(visible) / 共 \(total) 台", "\(visible) of \(total) engines match")
-        }
-        return t("\(total) 台引擎 · \(running) 台运行中",
-                 total == 1 ? "1 engine · \(running) running" : "\(total) engines · \(running) running")
+        let visible = visibleDevices.count
+        return t("匹配 \(visible) / 共 \(total) 台", "\(visible) of \(total) engines match")
     }
+
     private let budgetTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     private func t(_ zh: String, _ en: String) -> String { model.text(zh, en) }
 
@@ -131,99 +130,101 @@ struct AllDevicesView: View {
     }
 
     private var overviewBar: some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        return HStack(spacing: 12) {
-            Text(deviceSummary)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(WbColor.textPrimary)
+        VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                if engineQuery.isEmpty {
+                    let total = model.devices.count
+                    let running = model.devices.filter(\.running).count
+                    HStack(spacing: 6) {
+                        Text("\(total)").font(.system(size: 20, weight: .semibold, design: .rounded))
+                        Text(t("台引擎", total == 1 ? "engine" : "engines"))
+                        Circle().fill(running > 0 ? WbColor.positive : WbColor.textTertiary)
+                            .frame(width: 6, height: 6).padding(.leading, 6)
+                        Text(t("\(running) 台运行中", "\(running) running"))
+                    }
+                    .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                    .fixedSize().accessibilityElement(children: .combine)
+                } else {
+                    Text(deviceSummary).font(.callout.weight(.medium)).fixedSize()
+                }
+                if budget != nil || budgetLoading || budgetWarning != nil {
+                    Divider().frame(height: 18).padding(.horizontal, 4)
+                    budgetOverviewChip.accessibilityIdentifier("device-memory-budget")
+                }
+                Spacer(minLength: 0)
+                viewModeSwitch
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        selecting.toggle()
+                        if !selecting {
+                            selectedDevices.removeAll()
+                            selectionAnchor = nil
+                        }
+                    }
+                } label: {
+                    Label(selecting ? t("完成选择", "Done") : t("多选", "Select"),
+                          systemImage: selecting ? "checkmark.circle.fill" : "checklist")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(selecting ? WbColor.accentOnAccent : WbColor.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(
+                            selecting ? AnyShapeStyle(WbColor.accent)
+                                : WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme),
+                            in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
+                                .strokeBorder(selecting ? Color.clear : WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme), lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: WbRadius.md))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.devices.isEmpty)
+                Menu {
+                    Section(t("资源", "Resources")) {
+                        Button(t("内存预算与后台画面…", "Memory Budget & Background Display…")) { showingResources = true }
+                    }
+                    Section(t("工具", "Tools")) {
+                        Button(t("自动化流程…", "Automation Workflows…")) { model.openFlowEditor(initialDevices: selectedDevices) }
+                        Button(t("小组件", "Widgets")) { showAndroidWidgets = true }
+                        Button(t("排列窗口", "Arrange windows")) { model.arrangePlayerWindows() }
+                            .disabled(!model.hasPlayers && !appWindows.hasWindows)
+                        Button(t("系统状态…", "System Status…")) { model.openSystemStatus() }
+                    }
+                } label: {
+                    Label(t("资源与工具", "Resources & Tools"), systemImage: "wrench.and.screwdriver")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(WbColor.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(
+                            WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme),
+                            in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
+                                .strokeBorder(WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme), lineWidth: 0.5)
+                        )
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.visible)
+                .tint(WbColor.textPrimary)
                 .fixedSize()
-            if budget != nil || budgetLoading || budgetWarning != nil {
-                Rectangle()
-                    .fill(blur.isEnabled ? Color.primary.opacity(0.14) : WbColor.borderSubtle)
-                    .frame(width: 1, height: 14)
-                budgetOverviewChip
-                    .accessibilityIdentifier("device-memory-budget")
             }
             if let budgetWarning {
-                Label(budgetWarning, systemImage: "exclamationmark.triangle")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(WbColor.warning)
-                    .lineLimit(1)
-                Button(t("调整预算", "Edit Budget")) { model.settingsCategory = 2; model.present(.settings) }
-                    .buttonStyle(WbPillButtonStyle())
-                    .controlSize(.small)
-            }
-            Spacer(minLength: 8)
-            viewModeSwitch
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    selecting.toggle()
-                    if !selecting {
-                        selectedDevices.removeAll()
-                        selectionAnchor = nil
-                    }
+                HStack(spacing: 10) {
+                    Label(budgetWarning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout).foregroundStyle(WbColor.warning)
+                    Spacer()
+                    Button(t("调整预算", "Edit Budget")) { model.settingsCategory = 2; model.present(.settings) }
+                        .buttonStyle(WbPillButtonStyle()).controlSize(.small)
                 }
-            } label: {
-                Label(selecting ? t("完成选择", "Done") : t("多选", "Select"),
-                      systemImage: selecting ? "checkmark.circle.fill" : "checklist")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(selecting ? WbColor.accentOnAccent : WbColor.textPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(
-                        selecting ? AnyShapeStyle(WbColor.accent)
-                            : WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme),
-                        in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
-                            .strokeBorder(selecting ? Color.clear : WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme), lineWidth: 0.5)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: WbRadius.md))
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(WbColor.warning.opacity(0.09), in: RoundedRectangle(cornerRadius: WbRadius.md))
             }
-            .buttonStyle(.plain)
-            .disabled(model.devices.isEmpty)
-            Menu {
-                Section(t("资源", "Resources")) {
-                    Button(t("内存预算与后台画面…", "Memory Budget & Background Display…")) { showingResources = true }
-                }
-                Section(t("工具", "Tools")) {
-                    Button(t("自动化流程…", "Automation Workflows…")) { model.openFlowEditor(initialDevices: selectedDevices) }
-                    Button(t("小组件", "Widgets")) { showAndroidWidgets = true }
-                    Button(t("排列窗口", "Arrange windows")) { model.arrangePlayerWindows() }
-                        .disabled(!model.hasPlayers && !appWindows.hasWindows)
-                    Button(t("系统状态…", "System Status…")) { model.openSystemStatus() }
-                }
-            } label: {
-                Label(t("资源与工具", "Resources & Tools"), systemImage: "wrench.and.screwdriver")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(WbColor.textPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(
-                        WbControlChrome.fill(blur: blur.isEnabled, colorScheme: colorScheme),
-                        in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
-                            .strokeBorder(WbControlChrome.border(blur: blur.isEnabled, colorScheme: colorScheme), lineWidth: 0.5)
-                    )
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.visible)
-            .tint(WbColor.textPrimary)
-            .fixedSize()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(
-            blur.isEnabled ? AnyShapeStyle(Color.primary.opacity(0.045)) : AnyShapeStyle(WbColor.raised.opacity(0.75)),
-            in: shape
-        )
-        .overlay(
-            shape.strokeBorder(blur.isEnabled ? Color.primary.opacity(0.12) : WbColor.borderDefault, lineWidth: 0.75)
-                .allowsHitTesting(false)
-        )
+        .padding(.vertical, 5)
     }
 
     @ViewBuilder
@@ -243,7 +244,7 @@ struct AllDevicesView: View {
                     } else {
                         AvoSlimProgressBar(value: budget.fraction,
                                            fillColor: budget.used_mb > budget.budget_mb ? WbColor.warning : WbColor.accent)
-                            .frame(width: 56)
+                            .frame(minWidth: 36, idealWidth: 78, maxWidth: 78)
                         Text("\(DeviceBudget.gigabytes(budget.used_mb)) / \(DeviceBudget.gigabytes(budget.budget_mb))")
                             .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(budget.used_mb > budget.budget_mb ? WbColor.warning : WbColor.textSecondary)
@@ -286,7 +287,7 @@ struct AllDevicesView: View {
             Image(systemName: symbol)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(active ? WbColor.accentOnAccent : WbColor.textSecondary)
-                .frame(width: 24, height: 22)
+                .frame(width: 28, height: 22)
                 .background(active ? AnyShapeStyle(WbColor.accent) : AnyShapeStyle(.clear),
                             in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 .contentShape(Rectangle())
@@ -310,7 +311,7 @@ struct AllDevicesView: View {
                         }
                         .padding(.vertical, 4)
                     } else {
-                        LazyVStack(spacing: 10) {
+                        LazyVStack(spacing: 12) {
                             ForEach(visibleDevices) { device in deviceRow(device) }
                         }
                         .padding(.vertical, 4)
@@ -568,113 +569,75 @@ struct AllDevicesView: View {
     }
 
     private func deviceRow(_ device: Device) -> some View {
-        let hovered = hoveredDeviceID == device.id
-        let selected = selectedDevices.contains(device.id)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 14) {
+        engineSurface(device, grid: false) {
+            HStack(spacing: 16) {
                 if selecting { selectionControl(device) }
-                deviceLink(device, thumbnailWidth: 40, thumbnailHeight: 40, showsChevron: hovered && !selecting)
-                VStack(alignment: .leading, spacing: 3) {
-                    status(device)
-                    if let telemetry = telemetryText(for: device) {
-                        Text(telemetry)
-                            .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(WbColor.textTertiary)
-                            .lineLimit(1)
-                    }
-                }
-                .frame(width: 158, alignment: .leading)
-                deviceActionCluster(device)
+                deviceLink(device, size: 44)
+                VStack(alignment: .leading, spacing: 5) {
+                    statusBadge(device)
+                    telemetryLabel(device)
+                }.frame(width: 164, alignment: .leading)
+                deviceActionCluster(device, grid: false)
             }
-            BatchResultLine(batch: model.batchOperations, id: device.id, language: model.language)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .modifier(WbCardMaterial(radius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.primary.opacity(hovered ? 0.03 : 0))
-                .allowsHitTesting(false)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(selected ? WbColor.accent : Color.clear, lineWidth: 1.5)
-                .allowsHitTesting(false)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onHover { isInside in hoveredDeviceID = isInside ? device.id : (hoveredDeviceID == device.id ? nil : hoveredDeviceID) }
-        .onTapGesture {
-            if selecting { activate(device) }
-        }
-        .contextMenu { engineContextMenu(for: device) }
     }
 
     private func deviceCard(_ device: Device) -> some View {
+        engineSurface(device, grid: true) {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 10) {
+                    if selecting { selectionControl(device) }
+                    deviceLink(device, size: 48)
+                    moreActions(device)
+                }
+                HStack(spacing: 8) {
+                    statusBadge(device)
+                    Spacer(minLength: 0)
+                    telemetryLabel(device)
+                }
+                WbDivider()
+                deviceActionCluster(device, grid: true)
+            }
+        }
+    }
+
+    @ViewBuilder private func telemetryLabel(_ device: Device) -> some View {
+        if let usage = telemetryText(for: device) {
+            Text(usage).font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(WbColor.textSecondary).lineLimit(1).help(usage)
+        }
+    }
+
+    private func engineSurface<Content: View>(_ device: Device, grid: Bool, @ViewBuilder content: () -> Content) -> some View {
         let hovered = hoveredDeviceID == device.id
         let selected = selectedDevices.contains(device.id)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 10) {
-                if selecting { selectionControl(device) }
-                deviceLink(device, thumbnailWidth: 46, thumbnailHeight: 46, showsChevron: hovered && !selecting)
-                statusBadge(device)
-            }
-            if let summary = cardSpecSummary(for: device) {
-                HStack(spacing: 8) {
-                    Text(summary)
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(WbColor.textSecondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    Color.primary.opacity(blur.isEnabled ? 0.05 : 0.035),
-                    in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous)
-                )
-            }
-            HStack(spacing: 8) {
-                deviceAction(device).fixedSize()
-                if device.running { deviceQuickStop(device) }
-                Spacer(minLength: 0)
-                deviceToolbox(device)
-                deviceSettings(device)
-                EngineActionsButton(model: model, device: device)
-                    .frame(width: 28, height: 28)
-                    .background(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.045),
-                                in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
-            }
+        let radius: CGFloat = grid ? 16 : 13
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 8) {
+            content()
             BatchResultLine(batch: model.batchOperations, id: device.id, language: model.language)
         }
-        .padding(14)
+        .padding(.horizontal, 16)
+        .padding(.vertical, grid ? 17 : 15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(WbCardMaterial(radius: WbRadius.xl))
-        .overlay(
-            RoundedRectangle(cornerRadius: WbRadius.xl, style: .continuous)
-                .fill(Color.primary.opacity(hovered ? 0.03 : 0))
-                .allowsHitTesting(false)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: WbRadius.xl, style: .continuous)
-                .stroke(selected ? WbColor.accent : Color.clear, lineWidth: 1.5)
-                .allowsHitTesting(false)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: WbRadius.xl, style: .continuous))
-        .onHover { isInside in hoveredDeviceID = isInside ? device.id : (hoveredDeviceID == device.id ? nil : hoveredDeviceID) }
-        .onTapGesture {
-            if selecting { activate(device) }
+        .modifier(EngineCardMaterial(radius: radius, selected: selected, hovered: hovered))
+        .contentShape(shape)
+        .onHover { inside in
+            if inside { hoveredDeviceID = device.id }
+            else if hoveredDeviceID == device.id { hoveredDeviceID = nil }
         }
+        .onTapGesture { if selecting { activate(device) } }
         .contextMenu { engineContextMenu(for: device) }
     }
 
-    private func deviceLink(_ device: Device, thumbnailWidth: CGFloat, thumbnailHeight: CGFloat, showsChevron: Bool = false) -> some View {
+    private func deviceLink(_ device: Device, size: CGFloat) -> some View {
         Button { activate(device) } label: {
             HStack(spacing: 12) {
-                DevicePreview(model: model, device: device, width: thumbnailWidth, height: thumbnailHeight)
+                DevicePreview(model: model, device: device, width: size, height: size)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(model.engineDisplayName(device))
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(WbColor.textPrimary)
                             .lineLimit(1)
                         if device.root.mode != "none" {
@@ -685,16 +648,18 @@ struct AllDevicesView: View {
                                 .padding(.vertical, 1.5)
                                 .background(WbColor.root.opacity(0.12), in: Capsule())
                         }
-                        if showsChevron {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(WbColor.textTertiary)
-                        }
                     }
                     Text(specLine(for: device))
                         .font(.system(size: 12))
                         .foregroundStyle(WbColor.textSecondary)
                         .lineLimit(1)
+                        .help(specLine(for: device))
+                    let recordings = appWindows.recordingApps(device: device.id)
+                    if !recordings.isEmpty || model.recording.contains(device.id) {
+                        let source = recordings.isEmpty ? t("引擎画面", "Engine") : recordings.joined(separator: ", ")
+                        Label(t("录屏中 · ", "Recording · ") + source, systemImage: "record.circle.fill")
+                            .font(.caption).foregroundStyle(WbColor.negative).lineLimit(1).help(source)
+                    }
                     if let app = model.appSearchMatches[device.id] {
                         Text(t("匹配应用：\(app)", "Matching app: \(app)"))
                             .font(.caption).foregroundStyle(WbColor.accentText).lineLimit(1)
@@ -733,12 +698,6 @@ struct AllDevicesView: View {
         return t("配置内存 ", "Configured ") + DeviceBudget.gigabytes(usage.expected_mb)
     }
 
-    private func cardSpecSummary(for device: Device) -> String? {
-        if let telemetry = telemetryText(for: device) { return telemetry }
-        let profile = device.profileLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return profile.isEmpty ? nil : profile
-    }
-
     private func statusColor(for device: Device) -> Color {
         if device.status.state == "crashed" { return WbColor.negative }
         if device.paused == true { return WbColor.warning }
@@ -747,45 +706,46 @@ struct AllDevicesView: View {
         return WbColor.accent
     }
 
-    private func status(_ device: Device) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(statusColor(for: device))
-                .frame(width: 7, height: 7)
-                .accessibilityHidden(true)
-            Text(device.statusText(language: model.language))
-                .lineLimit(1)
-        }
-        .font(.system(size: 13, weight: device.running ? .medium : .regular))
-        .foregroundStyle(device.running ? WbColor.textPrimary : WbColor.textSecondary)
-    }
-
     private func statusBadge(_ device: Device) -> some View {
         let tone = statusColor(for: device)
-        return HStack(spacing: 5) {
-            Circle().fill(tone).frame(width: 6, height: 6).accessibilityHidden(true)
-            Text(device.statusText(language: model.language)).lineLimit(1)
+        return HStack(spacing: 6) {
+            if device.status.state == "crashed" {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10))
+            } else if device.paused == true {
+                Image(systemName: "pause.fill").font(.system(size: 10))
+            } else {
+                Circle().fill(tone).frame(width: 6, height: 6)
+            }
+            Text(device.statusText(language: model.language))
         }
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(device.running ? tone : WbColor.textSecondary)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(
-            device.running ? AnyShapeStyle(tone.opacity(0.12)) : AnyShapeStyle(Color.primary.opacity(0.06)),
-            in: Capsule()
-        )
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(device.status.state == "stopped" ? WbColor.textSecondary : tone)
+        .padding(.horizontal, 9).frame(height: 22)
+        .background(tone.opacity(0.11), in: Capsule())
+        .fixedSize()
     }
 
-    private func deviceActionCluster(_ device: Device) -> some View {
-        HStack(spacing: 6) {
-            deviceAction(device).fixedSize(horizontal: true, vertical: false)
+    private func moreActions(_ device: Device) -> some View {
+        EngineActionsButton(model: model, device: device)
+            .frame(width: 30, height: 30)
+    }
+
+    private func deviceActionCluster(_ device: Device, grid: Bool) -> some View {
+        HStack(spacing: grid ? 8 : 12) {
+            EnginePrimaryAction(model: model, device: device)
+                .fixedSize()
+                .frame(minWidth: grid ? nil : (model.language == 1 ? 110 : 138), alignment: .leading)
+            if grid { Spacer(minLength: 0) }
+            HStack(spacing: 2) {
+                deviceToolbox(device)
+                deviceSettings(device)
+                if !grid { moreActions(device) }
+            }
+            .padding(2)
+            .background(Color.primary.opacity(colorScheme == .dark ? 0.035 : 0.028),
+                        in: RoundedRectangle(cornerRadius: WbRadius.md, style: .continuous))
             if device.running { deviceQuickStop(device) }
-            deviceToolbox(device)
-            deviceSettings(device)
-            EngineActionsButton(model: model, device: device)
-                .frame(width: 28, height: 28)
-                .background(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.045),
-                            in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
+            else if !grid { Color.clear.frame(width: 30, height: 30) }
         }
     }
 
@@ -794,8 +754,8 @@ struct AllDevicesView: View {
             Image(systemName: "stop.fill")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(WbColor.negative)
-                .frame(width: 28, height: 28)
-                .background(Color.primary.opacity(blur.isEnabled ? 0.07 : 0.05),
+                .frame(width: 30, height: 30)
+                .background(WbColor.negative.opacity(0.09),
                             in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: WbRadius.sm))
         }
@@ -810,11 +770,9 @@ struct AllDevicesView: View {
             model.openAdvanced(device.id, name: model.engineDisplayName(device), relativeTo: model.engineManagementWindow?.window)
         } label: {
             Image(systemName: WbIcon.advancedTools)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(WbColor.textSecondary)
-                .frame(width: 28, height: 28)
-                .background(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.045),
-                            in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
+                .frame(width: 30, height: 30)
                 .contentShape(RoundedRectangle(cornerRadius: WbRadius.sm))
         }
         .buttonStyle(.plain)
@@ -827,11 +785,9 @@ struct AllDevicesView: View {
             model.presentDeviceSettings(device.id, relativeTo: model.engineManagementWindow?.window)
         } label: {
             Image(systemName: WbIcon.settings)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(WbColor.textSecondary)
-                .frame(width: 28, height: 28)
-                .background(Color.primary.opacity(blur.isEnabled ? 0.06 : 0.045),
-                            in: RoundedRectangle(cornerRadius: WbRadius.sm, style: .continuous))
+                .frame(width: 30, height: 30)
                 .contentShape(RoundedRectangle(cornerRadius: WbRadius.sm))
         }
         .buttonStyle(.plain)
@@ -843,7 +799,9 @@ struct AllDevicesView: View {
     @ViewBuilder
     private func engineContextMenu(for device: Device) -> some View {
         if device.stopped {
-            Button(t("启动", "Start")) { model.start(device.id) }
+            Button(t("启动并打开", "Start & Open")) { model.startAndOpenDevice(device.id) }
+                .disabled(model.busy.contains(device.id))
+            Button(t("后台启动", "Start in Background")) { model.start(device.id) }
                 .disabled(model.busy.contains(device.id))
         } else if device.running {
             Button(t("打开窗口", "Open Window")) { model.focusOrOpenDeviceWindow(device.id) }
@@ -869,24 +827,6 @@ struct AllDevicesView: View {
         Button(t("删除引擎…", "Delete engine…"), role: .destructive) {
             model.requestDeletion(device.id, relativeTo: model.engineManagementWindow?.window)
         }.disabled(!device.stopped || model.busy.contains(device.id))
-    }
-
-    @ViewBuilder private func deviceAction(_ device: Device) -> some View {
-        switch model.isStartingDevice(device.id) ? .cancelStart : DeviceOverviewPrimaryAction(state: device.status.state) {
-        case .start:
-            Button(t("启动", "Start"), systemImage: "play") { model.start(device.id) }
-                .buttonStyle(WbPillButtonStyle(prominent: true))
-                .disabled(model.busy.contains(device.id))
-        case .stop:
-            Button(t("打开窗口", "Open Window"), systemImage: "macwindow") { model.focusOrOpenDeviceWindow(device.id) }
-                .buttonStyle(WbPillButtonStyle())
-        case .cancelStart:
-            Button(t("取消启动", "Cancel start")) { model.stop(device.id) }
-                .buttonStyle(WbPillButtonStyle())
-                .disabled(!model.canCancelStart(device.id))
-        case .progress:
-            ProgressView().controlSize(.small)
-        }
     }
 }
 

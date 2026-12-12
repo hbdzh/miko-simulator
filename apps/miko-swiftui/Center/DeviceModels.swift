@@ -53,9 +53,10 @@ struct Device: Identifiable, Decodable, Equatable {
         let known = [28:"9",29:"10",30:"11",31:"12",32:"12L",33:"13",34:"14",35:"15",36:"16",37:"17"]
         return known[image.api].map { "Android \($0) · API \(image.api)" } ?? Self.apiLabel(image.api)
     }
-    var androidVersionShort: String {
+    var androidVersionShort: String { Self.androidVersionShort(api: image.api) }
+    static func androidVersionShort(api: Int) -> String {
         let known = [28:"9",29:"10",30:"11",31:"12",32:"12L",33:"13",34:"14",35:"15",36:"16",37:"17"]
-        return known[image.api].map { "Android \($0)" } ?? Self.apiLabel(image.api)
+        return known[api].map { "Android \($0)" } ?? Self.apiLabel(api)
     }
     /// Image tag as users read it (same mapping as the Slint launcher).
     var imageLabel: String { Self.imageTagLabel(image.tag) }

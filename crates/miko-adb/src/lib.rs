@@ -304,6 +304,14 @@ impl Adb {
         Ok(out.stdout)
     }
 
+    pub async fn viewport_rotation(&self, display: u32) -> Option<u32> {
+        let output = self
+            .shell("dumpsys display | grep mViewports=")
+            .await
+            .ok()?;
+        viewport_orientation(&output, display)
+    }
+
     pub async fn getprop(&self, name: &str) -> MikoResult<String> {
         Ok(self
             .shell(&format!("getprop {name}"))

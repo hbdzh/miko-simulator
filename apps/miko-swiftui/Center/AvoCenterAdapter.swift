@@ -92,7 +92,7 @@ extension CenterModel {
              "device.stop", "device.edit", "device.reset", "device.delete", "device.connect_info", "app.list", "app.inspect", "app.launch", "app.uninstall",
              "image.remove", "image.offer", "image.offers", "image.install", "file.install", "file.push", "file.pull", "file.sync.start", "file.sync.stop", "file.sync.list", "file.sync.resolve", "logcat.dump", "logcat.clear", "logcat.follow",
              "media.screenshot", "media.record", "clipboard.get", "clipboard.set", "flow.validate", "flow.run", "flow.status", "flow.control",
-             "host.budget", "memory_budget.get", "memory_budget.set", "root.status", "root.set", "root.verify", "root.system_write", "root.auto_grant", "root.module.install", "root.cacert.install", "root.cacert.list", "root.cacert.verify", "root.cacert.remove", "device.props.get", "device.props.set", "phone.gsm", "phone.sms", "phone.call", "identity.get", "identity.set", "gps.get", "gps.set", "gps.reset", "camera.get", "camera.set", "microphone.get", "microphone.set", "audio.output.get", "audio.output.set", "system.activity", "widget.list", "widget.open", "widget.close", "dev.get", "dev.set",
+             "host.budget", "memory_budget.get", "memory_budget.set", "root.status", "root.set", "root.verify", "root.system_write", "root.auto_grant", "root.module.install", "root.cacert.install", "root.cacert.list", "root.cacert.verify", "root.cacert.remove", "device.props.get", "device.props.set", "phone.gsm", "phone.sms", "phone.call", "identity.get", "identity.set", "gps.get", "gps.set", "gps.reset", "camera.get", "camera.set", "microphone.get", "microphone.set", "audio.output.get", "audio.output.set", "audio.volume.get", "audio.volume.set", "system.activity", "widget.list", "widget.open", "widget.close", "dev.get", "dev.set",
              "battery.get", "battery.set", "battery.reset", "sensor.shake", "sensor.get", "sensor.set", "sensor.reset", "audio.inject", "audio.stop", "fingerprint.enable", "fingerprint.touch", "notification.action", "media.control", "auto_pause.get", "auto_pause.set",
              "gps.route", "gps.route_status", "gps.route_control", "gps.route_stop",
              "network.get", "network.set", "network.shaping.get", "network.shaping.set",
@@ -125,6 +125,7 @@ extension CenterModel {
     }
 
     func avoRuntime() -> String? {
+        guard !isAppHost else { return nil }
         let bundle = (Bundle.main.object(forInfoDictionaryKey: "MikoAppHostBundle") as? String).map { URL(fileURLWithPath: $0) }
             ?? Bundle.main.bundleURL
         let appDirectory = bundle.deletingLastPathComponent()
@@ -140,6 +141,7 @@ extension CenterModel {
     }
 
     func avoAdb() -> String? {
+        guard !isAppHost else { return nil }
         let env = ProcessInfo.processInfo.environment
         let hostBundle = (Bundle.main.object(forInfoDictionaryKey: "MikoAppHostBundle") as? String).map { URL(fileURLWithPath: $0) }
             ?? Bundle.main.bundleURL

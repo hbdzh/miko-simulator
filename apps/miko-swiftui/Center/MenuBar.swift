@@ -247,7 +247,7 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         let panel = MikoGlassPanelSurface.makeFloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 260))
         if let model {
             let hosting = NSHostingView(rootView: CenterStatusPanel(model: model, appWindows: model.avoAppWindows, syncHub: model.syncHub,
-                openCenter: { [weak self] in self?.closeStatusPopover(); DispatchQueue.main.async { self?.model?.appLibrarySection = .home; self?.model?.appCenterRequest += 1; self?.showCenter() } },
+                openCenter: { [weak self] in self?.closeStatusPopover(); DispatchQueue.main.async { self?.showCenter() } },
                 openDevices: { [weak self] in self?.closeStatusPopover(); DispatchQueue.main.async { self?.model?.showAllDevices() } },
                 openApp: { [weak self] app, id in self?.closeStatusPopover(); DispatchQueue.main.async { self?.model?.openSeparateAppWindow(app, device: id) } },
                 wake: { [weak self] id in
@@ -525,7 +525,7 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         menu.addItem(menuItem(t("同步器…", "Synchronizer…"), #selector(openSynchronizerAction), "y", modifiers: [.command, .shift]))
         menu.addItem(menuItem(t("查找…", "Find…"), #selector(focusDeviceSearch), "f"))
         menu.addItem(menuItem(t("刷新引擎", "Refresh Engines"), #selector(refreshDevicesAction), "r"))
-        menu.addItem(menuItem(t("打开截图目录", "Open Screenshots Folder"), #selector(openScreenshotFolderAction)))
+        menu.addItem(menuItem(t("在访达中查看截图", "Show Screenshots in Finder"), #selector(openScreenshotFolderAction)))
         menu.addItem(.separator())
         let appearanceTitle = t("外观", "Appearance")
         let appearance = NSMenu(title: appearanceTitle)
@@ -650,12 +650,10 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
     @objc private func openCenterAction() { showCenter() }
     @objc private func openPaletteAction() {
         guard !isCenterModalContext else { return }
-        if model?.visibleWindowOwner() == nil { showCenter() }
         model?.openPalette(relativeTo: model?.visibleWindowOwner())
     }
     @objc private func openTasksAction() {
         guard !isCenterModalContext else { return }
-        if model?.visibleWindowOwner() == nil { showCenter() }
         model?.openTasks(relativeTo: model?.visibleWindowOwner())
     }
     @objc private func openSynchronizerAction() {
@@ -767,6 +765,11 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard let model else { return false }
+        if item.action == #selector(openScreenshotFolderAction) {
+            item.title = model.lastScreenshot == nil ? t("打开默认截图目录", "Open Default Screenshots Folder")
+                : t("在访达中显示最近截图", "Show Last Screenshot in Finder")
+            return true
+        }
         if item.action == #selector(focusDeviceSearch) {
             guard !isCenterModalContext, let key = NSApp.keyWindow else { return false }
             if key === model.centerWindow { return !model.isEmptyDeviceLibrary }

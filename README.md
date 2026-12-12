@@ -72,8 +72,8 @@
 
 | 发行版本 | 文件名示例 | 适用场景 |
 | --- | --- | --- |
-| **标准轻量版** | `miko-simulator-0.16.0-arm64.dmg` | 体积轻巧，首次创建引擎时按需联网下载或本地导入 Cuttlefish arm64 镜像 |
-| **内置镜像离线版** | `miko-simulator-0.16.0-android15-arm64.dmg` | 随包内置经校验的官方 AOSP Android 15 arm64 镜像（build `13455678`），可免下载离线安装 |
+| **标准轻量版** | `miko-simulator-0.17.0-arm64.dmg` | 体积轻巧，首次创建引擎时按需联网下载或本地导入 Cuttlefish arm64 镜像 |
+| **内置镜像离线版** | `miko-simulator-0.17.0-android15-arm64.dmg` | 随包内置经校验的官方 AOSP Android 15 arm64 镜像（build `13455678`），可免下载离线安装 |
 
 1. 打开下载的 `.dmg`，将 **miko simulator.app** 拖入「应用程序」目录。
 2. 当前公开发行版使用 ad-hoc 签名；首次打开如遇 macOS 安全提示，请前往「系统设置 → 隐私与安全性」点击「仍要打开」。

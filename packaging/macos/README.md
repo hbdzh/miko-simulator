@@ -26,6 +26,6 @@ cargo xtask release --rehearsal
 
 `sign.sh` 先签图形库和辅助程序，再签整个应用。`avo-vmm` 由 miko 签入 Hypervisor entitlement。Developer ID 签名、公证和装订仍需单独验证。
 
-### 0.16.0 的 Avo 输入
+### 0.17.0 的 Avo 输入
 
 使用 Avo 提交 `60fbf33e98bb8402ab76e163642eb66ef711e9de`（`v1.1.1`）并在其根目录应用 [输出静音补丁](../avo/output-mute.patch)。将 `MIKO_AVO_SOURCE` 指向该源码树。图形库、`rootcanal` 与 ADB 的归档和校验值见 [CI 输入步骤](../../.github/actions/prepare-avo-runtime/action.yml)。本次内置运行时发行已获维护者确认。

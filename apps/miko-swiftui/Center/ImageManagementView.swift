@@ -267,11 +267,13 @@ struct ImageManagementView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             HStack {
-                Text(model.text("外部 SDK 中的镜像由其所属工具管理。", "Images in external SDKs are managed by their owning tools."))
+                Text(download.downloading
+                     ? model.text("返回后下载会继续，可在任务列表查看进度。", "Download continues in the background. See Tasks for progress.")
+                     : model.text("外部 SDK 中的镜像由其所属工具管理。", "Images in external SDKs are managed by their owning tools."))
                     .font(.system(size: 11)).foregroundStyle(WbColor.textSecondary)
                 Spacer()
                 Button(model.text("刷新", "Refresh")) { removalError = ""; load() }.disabled(loading || removing)
-                Button(download.downloading || download.checkingOffer ? model.text("后台继续", "Continue in Background") : model.text("完成", "Done")) {
+                Button(model.imageReturnTitle) {
                     model.finishImageManagement()
                 }.keyboardShortcut(.cancelAction).disabled(removing)
             }

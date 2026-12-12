@@ -33,10 +33,14 @@ enum DeviceOnboardingRoute {
     }
 }
 
-/// A resolution accepted by the device editor and the emulator backend.
+/// Parsed dimensions. The engine editor also applies the Avo display limits.
 struct DeviceResolution: Equatable {
     let width: Int
     let height: Int
+
+    var supportedByAvo: Bool {
+        (320...2560).contains(width) && (320...2560).contains(height)
+    }
 
     init?(width: String, height: String) {
         guard let width = Int(width.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -93,9 +97,9 @@ struct DeviceCreation {
     func parameters() throws -> [String:Any] {
         let name = name.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !name.isEmpty, !image.isEmpty, !profile.isEmpty else { throw Validation.invalid("请填写名称并选择镜像及配置。") }
-        guard let ram = Int(ram), (512...65536).contains(ram) else { throw Validation.invalid("内存必须介于 512 和 65536 MB 之间。") }
+        guard let ram = Int(ram), (1024...16384).contains(ram) else { throw Validation.invalid("内存必须介于 1024 和 16384 MB 之间。") }
         guard let cpus = Int(cpus), (1...16).contains(cpus) else { throw Validation.invalid("CPU 核心数必须介于 1 和 16 之间。") }
-        guard let storage = Int(storage), (2...256).contains(storage) else { throw Validation.invalid("设备存储必须介于 2 和 256 GB 之间。") }
+        guard let storage = Int(storage), (2...256).contains(storage) else { throw Validation.invalid("数据盘容量必须介于 2 和 256 GiB 之间。") }
         guard ["none", "adb", "magisk"].contains(root) else { throw Validation.invalid("请选择有效的 Root 模式。") }
         if root == "adb" && image.split(separator:":").dropFirst().first?.contains("playstore") == true {
             throw Validation.invalid("Play 商店镜像不支持 Shell root，请选择其他 Root 模式。")

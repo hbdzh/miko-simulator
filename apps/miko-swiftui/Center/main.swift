@@ -24,6 +24,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var appearanceSubscription: AnyCancellable?
     private var pendingApps: [(device: String, package: String)] = []
     private var pendingPackages: [URL] = []
+    private var pendingConsoleActions: [(action: String, device: String, app: AndroidApp)] = []
     private var installingPackages = false
     /// Native menu bar + Dock menu.
     private var menuController: CenterMenuController?
@@ -72,7 +73,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let shortcut {
                 CenterSingleInstance.requestApp(home: homeKey, device: shortcut.device, package: shortcut.package)
             } else {
-                CenterSingleInstance.requestActivation(home: homeKey)
+                if ProcessInfo.processInfo.environment["MIKO_BACKGROUND_LAUNCH"] != "1" { CenterSingleInstance.requestActivation(home: homeKey) }
             }
             fputs("miko center: already running for \(homeKey); activating it\n", stderr)
             Thread.sleep(forTimeInterval: 0.4)
@@ -115,41 +116,29 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             consoleActionObserver = DistributedNotificationCenter.default().addObserver(
                 forName: AvoAppHostNotification.consoleAction, object: homeKey, queue: .main
             ) { [weak self] note in
-                guard let self, let model = self.model,
-                      let action = note.userInfo?["action"] as? String,
-                      let device = note.userInfo?["device"] as? String,
-                      let package = note.userInfo?["package"] as? String else { return }
-                let name = note.userInfo?["name"] as? String ?? package
-                let iconPath = (note.userInfo?["icon"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                let app = model.lastInstalledApps[device]?.first(where: { $0.package == package })
-                    ?? AndroidApp(package: package, name: name, icon: iconPath)
-                switch action {
-                case "center":
-                    self.showCenterWindow()
-                case "sync":
-                    self.showCenterWindow()
-                    model.openSyncPanel(preselect: [device], app: app)
-                case "tools":
-                    self.showCenterWindow()
-                    let devName = model.devices.first(where: { $0.id == device })?.name ?? device
-                    model.openAdvanced(device, name: devName, relativeTo: self.window)
-                case "install":
-                    self.showCenterWindow()
-                    model.chooseFile(device: device, apk: true)
-                case "send":
-                    self.showCenterWindow()
-                    model.chooseFile(device: device, apk: false)
-                default:
-                    break
-                }
+                guard let self, let info = note.userInfo,
+                      let action = info["action"] as? String,
+                      let device = info["device"] as? String,
+                      let package = info["package"] as? String else { return }
+                if action == "center" { self.showCenterWindow(); return }
+                let name = info["name"] as? String ?? package
+                let icon = (info["icon"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                self.pendingConsoleActions.append((action, device, AndroidApp(package: package, name: name, icon: icon)))
+                self.openPendingConsoleActions()
             }
             model.$deviceListLoaded.combineLatest(model.$dataDirectory).sink { [weak self] _, _ in
-                DispatchQueue.main.async { self?.openPendingApps(); self?.installPendingPackages() }
+                DispatchQueue.main.async {
+                    self?.openPendingApps()
+                    self?.installPendingPackages()
+                    self?.openPendingConsoleActions()
+                }
             }.store(in: &appOpenSubscriptions)
             window.center()
             if let shortcut {
                 NSApp.setActivationPolicy(.accessory)
                 queueApp(device: shortcut.device, package: shortcut.package)
+            } else if ProcessInfo.processInfo.environment["MIKO_BACKGROUND_LAUNCH"] == "1" {
+                NSApp.setActivationPolicy(.accessory)
             } else {
                 window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
             }
@@ -194,6 +183,36 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !packages.isEmpty else { return }
         pendingPackages.append(contentsOf: packages)
         installPendingPackages()
+    }
+
+    private func openPendingConsoleActions() {
+        guard let model, model.deviceListLoaded, model.dataDirectory != nil else { return }
+        let actions = pendingConsoleActions
+        pendingConsoleActions.removeAll()
+        for (action, device, app) in actions {
+            guard let engine = model.devices.first(where: { $0.id == device }) else {
+                model.showError(model.text("找不到此应用对应的引擎。", "The engine for this app could not be found."))
+                continue
+            }
+            switch action {
+            case "sync":
+                let installed = model.lastInstalledApps[device]?.first { $0.package == app.package }
+                model.openSyncPanel(preselect: [device], app: installed ?? app)
+            case "restart":
+                let alert = NSAlert()
+                let name = model.engineDisplayName(engine)
+                alert.messageText = model.text("重启「\(name)」？", "Restart \(name)?")
+                alert.informativeText = model.text("此引擎的所有应用窗口都将关闭。正在录制或有未保存修改时会取消重启。",
+                                                   "All app windows on this engine will close. Recordings or unsaved changes cancel the restart.")
+                alert.addButton(withTitle: model.text("取消", "Cancel"))
+                alert.addButton(withTitle: model.text("重启引擎", "Restart Engine"))
+                NSApp.activate(ignoringOtherApps: true)
+                if alert.runModal() == .alertSecondButtonReturn { model.restart(device) }
+            case "tools": model.openAdvanced(device, name: model.engineDisplayName(engine))
+            case "install", "send": model.chooseFile(device: device, apk: action == "install")
+            default: break
+            }
+        }
     }
 
     private func installPendingPackages() {
@@ -308,6 +327,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.showError(reason)
             return .terminateCancel
         }
+        if model.avoAppWindows.waitForAppWindows(resume: { NSApp.terminate(nil) }) { return .terminateCancel }
         model.closePlayers()
         // Do not block silently: show the task list with the concrete reason
         // (recording, open windows, running jobs, in-flight operations) so the

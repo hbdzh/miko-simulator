@@ -179,7 +179,7 @@ private final class CompactDeviceToolCell: NSTableCellView {
         textField?.font = .systemFont(ofSize: heading ? 11 : 13, weight: heading || selected ? .medium : .regular)
         if let symbol = item.symbol {
             let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-                .applying(.init(paletteColors: [selected ? NSColor(WbColor.accentText) : .secondaryLabelColor]))
+                .applying(.init(paletteColors: [selected ? NSColor(WbColor.accentText) : NSColor(WbColor.textSecondary)]))
             let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
                 .withSymbolConfiguration(configuration)
             image?.isTemplate = false
@@ -190,7 +190,7 @@ private final class CompactDeviceToolCell: NSTableCellView {
     }
     private func applyColors() {
         textField?.textColor = heading ? .secondaryLabelColor : (current ? NSColor(WbColor.accentText) : .labelColor)
-        imageView?.contentTintColor = current ? NSColor(WbColor.accentText) : .secondaryLabelColor
+        imageView?.contentTintColor = current ? NSColor(WbColor.accentText) : NSColor(WbColor.textSecondary)
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()

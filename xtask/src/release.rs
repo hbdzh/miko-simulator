@@ -188,7 +188,7 @@ pub fn run(args: &[String]) -> Result<()> {
             bail!("Miko's packaged client requires Apple Silicon macOS");
         }
         let version = workspace_version()?;
-        if version != "0.16.0" {
+        if version != "0.17.0" {
             bail!("bundled runtime distribution has not been approved for {version}");
         }
         return Ok(());

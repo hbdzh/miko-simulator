@@ -191,7 +191,7 @@ impl Instance {
             .launch_on_scanout(scanout, id, component, None, &adb)
             .await;
         if result.is_err() {
-            let _ = self.close_app_window(scanout, id).await;
+            let _ = self.release_app_display(scanout, id, false).await;
         }
         result
     }
@@ -213,8 +213,13 @@ impl Instance {
             display.android = Some(android);
             display.unique_id = Some(unique_id.clone());
         }
-        adb.shell(&format!("wm density {} -d {android}", self.density))
-            .await?;
+        adb.shell(&format!(
+            "wm density {} -d {android} || exit $?; \
+             settings put secure show_ime_with_hard_keyboard 0; \
+             cmd window set-display-ime-policy {android} hide >/dev/null 2>&1 || true",
+            self.density
+        ))
+        .await?;
         associate_touchscreen(adb, scanout, &unique_id).await?;
         let command = if let Some(data) = data {
             format!(
@@ -254,20 +259,44 @@ impl Instance {
         scanout: u8,
         id: Uuid,
     ) -> MikoResult<AppWindow> {
+        if let Some((adb, android)) = self.app_rotation_source(scanout, id).await? {
+            let rotation = adb.viewport_rotation(android).await;
+            self.update_app_rotation(scanout, id, android, rotation);
+        }
+        self.app_window_info(scanout, id)
+    }
+
+    /// Capture the target so the daemon can poll Android outside the input lock.
+    pub async fn app_rotation_source(
+        &self,
+        scanout: u8,
+        id: Uuid,
+    ) -> MikoResult<Option<(Adb, u32)>> {
         let display = self.app_window(scanout, id)?;
         if !display.package.starts_with("widget:")
             && let Some(android) = display.android
             && !self.paused().await
-            && let Ok(output) = self
-                .adb()?
-                .shell("dumpsys display | grep mViewports=")
-                .await
-            && let Some(rotation) = miko_adb::viewport_orientation(&output, android)
+        {
+            return Ok(Some((self.adb()?, android)));
+        }
+        Ok(None)
+    }
+
+    pub fn update_app_rotation(
+        &mut self,
+        scanout: u8,
+        id: Uuid,
+        android: u32,
+        rotation: Option<u32>,
+    ) {
+        // A resize keeps the window UUID but replaces its Android display.
+        if let Some(rotation) = rotation
             && let Some(display) = self.app_windows.get_mut(&scanout)
+            && display.id == id
+            && display.android == Some(android)
         {
             display.rotation = rotation;
         }
-        self.app_window_info(scanout, id)
     }
 
     pub fn app_window_info(&self, scanout: u8, id: Uuid) -> MikoResult<AppWindow> {
@@ -349,7 +378,7 @@ impl Instance {
                     .is_some_and(|(owner, class)| owner == package && !class.is_empty())
             })
             .ok_or_else(|| MikoError::not_found(format!("{package} has no launcher activity")))?;
-        self.close_app_window(scanout, id).await?;
+        self.release_app_display(scanout, id, false).await?;
         self.app_windows.insert(
             scanout,
             Display {
@@ -364,8 +393,13 @@ impl Instance {
                 height,
             },
         );
-        self.launch_on_scanout(scanout, id, component, None, &adb)
-            .await?;
+        if let Err(error) = self
+            .launch_on_scanout(scanout, id, component, None, &adb)
+            .await
+        {
+            let _ = self.release_app_display(scanout, id, false).await;
+            return Err(error);
+        }
         if let Some((frames, _)) = &self.frames {
             let mut frames = frames.clone();
             timeout(
@@ -441,35 +475,45 @@ impl Instance {
     }
 
     pub async fn release_app_window_touches(&mut self, connection: u64) -> bool {
-        let keys: Vec<_> = self
-            .app_windows
-            .values_mut()
-            .flat_map(|display| {
-                let android = display.android;
-                let keys: Vec<_> = display
-                    .keys
-                    .iter()
-                    .filter_map(|(&key, &owner)| (owner == connection).then_some(key))
-                    .collect();
-                for key in &keys {
-                    display.keys.remove(key);
+        self.release_app_inputs(None, Some(connection)).await
+    }
+
+    pub async fn release_all_app_window_touches(&mut self) {
+        self.release_app_inputs(None, None).await;
+    }
+
+    pub async fn release_app_window_input(&mut self, scanout: u8, id: Uuid, owner: u64) {
+        self.release_app_inputs(Some((scanout, id)), Some(owner))
+            .await;
+    }
+
+    // One client (including the synchronizer) can own inputs on several displays.
+    // Only disconnect or session-wide cleanup should release all of them.
+    async fn release_app_inputs(&mut self, target: Option<(u8, Uuid)>, owner: Option<u64>) -> bool {
+        let mut keys = Vec::new();
+        let mut touched = Vec::new();
+        for (&scanout, display) in &mut self.app_windows {
+            if target.is_some_and(|window| window != (scanout, display.id)) {
+                continue;
+            }
+            display.keys.retain(|&key, held| {
+                if owner.is_some_and(|id| id != *held) {
+                    return true;
                 }
-                keys.into_iter()
-                    .filter_map(move |key| android.map(|display| (display, key)))
-            })
-            .collect();
-        let touched: Vec<_> = self
-            .app_windows
-            .iter_mut()
-            .filter_map(|(&scanout, display)| {
-                (display.touch_owner == Some(connection)).then(|| {
-                    display.touch_owner = None;
-                    scanout
-                })
-            })
-            .collect();
-        let had_touches = !touched.is_empty() || !keys.is_empty();
-        if let Ok(guest) = self.guest() {
+                if let Some(android) = display.android {
+                    keys.push((android, key));
+                }
+                false
+            });
+            if display.touch_owner.is_some() && (owner.is_none() || display.touch_owner == owner) {
+                display.touch_owner = None;
+                touched.push(scanout);
+            }
+        }
+        let had_input = !touched.is_empty() || !keys.is_empty();
+        if !keys.is_empty()
+            && let Ok(guest) = self.guest()
+        {
             for (display, key) in keys {
                 let _ = guest.display_key(display, key, false, 0).await;
             }
@@ -477,26 +521,7 @@ impl Instance {
         for scanout in touched {
             let _ = self.touch_scanout(scanout, &[]).await;
         }
-        had_touches
-    }
-
-    pub async fn release_all_app_window_touches(&mut self) {
-        let owners: std::collections::BTreeSet<_> = self
-            .app_windows
-            .values()
-            .flat_map(|display| display.keys.values().copied())
-            .collect();
-        for owner in owners {
-            self.release_app_window_touches(owner).await;
-        }
-        let touched: Vec<_> = self
-            .app_windows
-            .iter_mut()
-            .filter_map(|(&scanout, display)| display.touch_owner.take().map(|_| scanout))
-            .collect();
-        for scanout in touched {
-            let _ = self.touch_scanout(scanout, &[]).await;
-        }
+        had_input
     }
 
     pub async fn key_app_window(&mut self, scanout: u8, id: Uuid, code: u16) -> MikoResult<()> {
@@ -551,19 +576,33 @@ impl Instance {
     }
 
     pub async fn close_app_window(&mut self, scanout: u8, id: Uuid) -> MikoResult<()> {
-        let unique_id = self.app_window(scanout, id)?.unique_id.clone();
-        let owners: std::collections::BTreeSet<_> = self
-            .app_window(scanout, id)?
-            .keys
-            .values()
-            .copied()
-            .collect();
-        for owner in owners {
-            self.release_app_window_touches(owner).await;
-        }
-        let _ = self.touch_scanout(scanout, &[]).await;
-        self.send(format!("display {scanout} off")).await?;
+        self.release_app_display(scanout, id, true).await
+    }
+
+    async fn release_app_display(
+        &mut self,
+        scanout: u8,
+        id: Uuid,
+        stop_app: bool,
+    ) -> MikoResult<()> {
+        let display = self.app_window(scanout, id)?;
+        let package = display.package.clone();
+        let unique_id = display.unique_id.clone();
+        let should_stop = stop_app
+            && !package.starts_with("widget:")
+            && self
+                .app_windows
+                .iter()
+                .filter(|&(&slot, _)| slot != scanout)
+                .all(|(_, other)| other.package != package);
+        self.release_app_inputs(Some((scanout, id)), None).await;
         let adb = self.adb()?;
+        if should_stop {
+            let _ = adb
+                .shell(&format!("am force-stop {}", shell_quote(&package)))
+                .await;
+        }
+        self.send(format!("display {scanout} off")).await?;
         // Avo waits for both SurfaceFlinger and DisplayManager before reusing a slot.
         timeout(Duration::from_secs(5), async {
             loop {

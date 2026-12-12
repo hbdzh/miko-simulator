@@ -21,14 +21,18 @@ final class SyncPanelCoordinator: ObservableObject {
         controller.show()
     }
 
-    func close() {
-        controller?.close()
-        controller = nil
+    func showError(_ message: String) { controller?.panelState.error = message }
+
+    func close() { controller?.close() }
+
+    fileprivate func didClose(_ windowController: SyncPanelWindowController) {
+        if controller === windowController { controller = nil }
     }
 }
 
 final class SyncPanelState: ObservableObject {
     enum AppAvailability: Equatable { case checking, installed, missing, failed(String) }
+    @Published var error: String?
     @Published var selectedIDs: Set<String> = []
     @Published var leaderID: String?
     @Published var options: SyncOptionsModel = SyncOptionsModel()
@@ -103,7 +107,7 @@ final class SyncPanelState: ObservableObject {
 /// Uses the same frosted-glass window chrome as `PlayerScriptsWindowController`.
 final class SyncPanelWindowController: NSWindowController, NSWindowDelegate {
     private let model: CenterModel
-    private let panelState = SyncPanelState()
+    fileprivate let panelState = SyncPanelState()
     private var languageCancellable: AnyCancellable?
     private var appearanceCancellable: AnyCancellable?
 
@@ -112,7 +116,7 @@ final class SyncPanelWindowController: NSWindowController, NSWindowDelegate {
         panelState.seed(from: model.devices, session: model.syncHub.session, preselect: preselect)
         panelState.setContext(app, model: model)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 620),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: model.devices.count <= 2 ? 436 : 540),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -143,17 +147,25 @@ final class SyncPanelWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     func applyPreselection(_ preselect: [String], app: AndroidApp?) {
-        panelState.seed(from: model.devices, session: model.syncHub.session, preselect: preselect)
-        if app != nil || model.syncHub.session == nil { panelState.setContext(app, model: model) }
+        if model.syncHub.session == nil && !preselect.isEmpty {
+            let valid = preselect.filter { id in model.devices.contains { $0.id == id && $0.running } }
+            panelState.selectedIDs.formUnion(valid)
+            if panelState.leaderID == nil { panelState.leaderID = valid.first }
+        }
+        if let app, app.package != panelState.contextApp?.package {
+            panelState.setContext(app, model: model)
+        } else { panelState.refreshApps(model: model) }
     }
 
     func show() {
+        panelState.error = nil
         panelState.seed(from: model.devices, session: model.syncHub.session, preselect: [])
         model.refreshSyncStatus()
         model.presentWorkspaceWindow(window)
     }
 
     func windowWillClose(_ notification: Notification) {
+        model.syncPanel.didClose(self)
         model.syncActivationPolicy(closing: window)
     }
 }
@@ -225,29 +237,39 @@ struct SyncPanelView: View {
             WorkspaceTitlebar {
                 WbWindowHeader(title: t("同步器", "Synchronizer", language)) { syncStatus }
             }
-            header
-                .padding(.horizontal, 22).padding(.vertical, 16)
-            if runningDevices.isEmpty {
-                deviceSection.frame(maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(t("运行中的引擎", "Running Engines", language))
-                                .font(.subheadline.weight(.semibold))
-                            deviceSection
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(t("运行中的引擎", "Running Engines", language)).font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button(t("管理引擎", "Manage Engines", language)) { model.showAllDevices() }
+                                .buttonStyle(.plain).foregroundStyle(WbColor.accentText).font(.callout)
                         }
-                        if runningDevices.count >= 2 || isSyncing {
-                            DisclosureGroup(isExpanded: $optionsExpanded) {
-                                optionsSection.padding(.top, 8)
-                            } label: {
-                                Text(t("同步选项", "Sync Options", language)).font(.subheadline.weight(.semibold))
-                            }
-                        }
+                        deviceSection
                     }
-                    .padding(.horizontal, 22).padding(.vertical, 16)
+                    if !isSyncing && runningDevices.count < 2 { availableEngines }
+                    if runningDevices.count >= 2 || isSyncing {
+                        DisclosureGroup(isExpanded: $optionsExpanded) {
+                            optionsSection.padding(.top, 8)
+                        } label: {
+                            Label(t("同步选项", "Sync Options", language), systemImage: "slider.horizontal.3")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .padding(12).modifier(EngineCardMaterial())
+                    }
                 }
-                .frame(maxHeight: .infinity)
+                .padding(.horizontal, 20).padding(.vertical, 14)
+            }
+            .frame(maxHeight: .infinity)
+            if let error = state.error {
+                HStack {
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(WbColor.negative)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(t("关闭提示", "Dismiss", language)) { state.error = nil }
+                }.font(.callout).padding(.horizontal, 20).padding(.bottom, 10)
             }
             Divider()
             actionRow.padding(.horizontal, 20).padding(.vertical, 12)
@@ -261,6 +283,7 @@ struct SyncPanelView: View {
             state.refreshApps(model: model)
         }
         .onChange(of: hub.session) { session in
+            state.error = nil
             state.seed(from: model.devices, session: session, preselect: [])
         }
         .onChange(of: activeSession?.id) { _ in avoForwarded = 0 }
@@ -275,15 +298,35 @@ struct SyncPanelView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(t("主控引擎的操作将实时同步到已选跟随引擎",
-                   "Actions on the leader mirror to selected follower engines in real time",
-                   language))
-                .font(.system(size: 12))
-                .foregroundStyle(WbColor.textSecondary)
-            if let app = state.contextApp {
-                Text(t("当前应用：\(app.name)", "Current app: \(app.name)", language))
-                    .font(.system(size: 12, weight: .medium)).foregroundStyle(WbColor.textSecondary)
+        let leader = state.leaderID
+        let target = state.contextApp
+        let onLeader = leader.flatMap { id in
+            target.map { appWindows.hasWindow(device: id, package: $0.package) }
+        } ?? false
+        let otherApps = leader.map { appWindows.openAppNames(device: $0, excluding: target?.package) } ?? []
+        return HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "rectangle.on.rectangle")
+                .font(.system(size: 17, weight: .medium)).foregroundStyle(WbColor.accentText)
+                .frame(width: 36, height: 36).background(WbColor.accentContainer, in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(t("同步整个引擎的输入", "Sync input across engines", language)).font(.headline)
+                Text(t("跟随端会在后台准备主控已打开的独立应用。", "Followers prepare the leader’s open apps in the background.", language))
+                    .font(.callout).foregroundStyle(WbColor.textSecondary).fixedSize(horizontal: false, vertical: true)
+                if let target {
+                    HStack(spacing: 6) {
+                        Text(onLeader ? t("主控应用", "Leader app", language) : t("检查应用", "Check app", language))
+                            .foregroundStyle(WbColor.textSecondary)
+                        Text(target.name).fontWeight(.medium).lineLimit(1).help(target.name)
+                        Button(t("取消检查", "Clear check", language)) { state.setContext(nil, model: model) }
+                            .buttonStyle(.plain).foregroundStyle(WbColor.accentText).fixedSize()
+                    }.font(.callout).padding(.top, 2)
+                }
+                if !otherApps.isEmpty {
+                    let label = onLeader ? t("其他主控应用", "Other leader apps", language) : t("主控应用", "Leader apps", language)
+                    Text(label + " · " + otherApps.joined(separator: " · "))
+                        .font(.callout).lineLimit(2).help(otherApps.joined(separator: "\n"))
+                }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -315,9 +358,9 @@ struct SyncPanelView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(WbColor.textSecondary)
             }
-            .frame(maxWidth: .infinity, minHeight: 150)
+            .frame(maxWidth: .infinity, minHeight: 96).modifier(EngineCardMaterial())
         } else {
-            LazyVStack(spacing: 0) {
+            LazyVStack(spacing: 8) {
                 ForEach(runningDevices) { device in
                     deviceRow(device)
                 }
@@ -458,11 +501,58 @@ struct SyncPanelView: View {
         return t("主控：\(name) · 跟随 \(members.count - 1) 台", "Leader: \(name) · Followers: \(members.count - 1)", language)
     }
 
+    private var availableEngines: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            let candidates = model.devices.filter { $0.stopped }
+            if !candidates.isEmpty {
+                Text(t("可加入的引擎", "Available engines", language)).font(.subheadline.weight(.semibold))
+                ForEach(candidates) { engine in
+                    HStack {
+                        Text(model.engineDisplayName(engine)).lineLimit(1)
+                        Spacer()
+                        Button(t("启动并加入", "Start and Select", language)) {
+                            state.error = nil
+                            if state.selectedIDs.isEmpty, runningDevices.count == 1, let first = runningDevices.first {
+                                state.selectedIDs.insert(first.id)
+                                state.leaderID = first.id
+                            }
+                            model.start(engine.id, batchCompletion: { result in
+                                switch result {
+                                case .success:
+                                    state.selectedIDs.insert(engine.id)
+                                    if state.leaderID == nil { state.leaderID = engine.id }
+                                case .failure(let error): state.error = model.readable(error)
+                                }
+                            })
+                        }
+                        .buttonStyle(WbPillButtonStyle(prominent: true))
+                        .disabled(model.busy.contains(engine.id) || model.isStartingDevice(engine.id))
+                    }.padding(.horizontal, 14).padding(.vertical, 10).modifier(EngineCardMaterial())
+                }
+            } else if model.devices.count < 2 {
+                HStack(spacing: 12) {
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                        .font(.title3).foregroundStyle(WbColor.textSecondary).frame(width: 22)
+                    Text(t("同步至少需要两台引擎", "Sync needs at least two engines", language))
+                        .font(.callout).foregroundStyle(WbColor.textSecondary)
+                    Spacer(minLength: 0)
+                    Button(t("新建引擎", "New Engine", language), systemImage: "plus") {
+                        model.present(.newDevice, relativeTo: model.syncPanel.window)
+                    }.buttonStyle(WbPillButtonStyle(prominent: true)).fixedSize()
+                }.padding(14).modifier(EngineCardMaterial())
+            }
+        }
+    }
+
     private var actionRow: some View {
         HStack(spacing: 10) {
             if isSyncing {
-                sessionStatistics
-            } else if runningDevices.count == 1 {
+                VStack(alignment: .leading, spacing: 2) {
+                    sessionStatistics
+                    Text(t("关闭窗口后继续同步", "Sync continues after closing", language))
+                        .font(.caption).foregroundStyle(WbColor.textSecondary)
+                }
+            } else if runningDevices.count == 1 && model.devices.count >= 2 {
                 Text(t("再启动一个引擎即可同步。", "Start a second engine to sync.", language))
                     .font(.caption).foregroundStyle(WbColor.textSecondary)
             } else if runningDevices.count >= 2 {
@@ -471,26 +561,11 @@ struct SyncPanelView: View {
                     .lineLimit(2).help(validationError ?? selectionSummary)
             }
             Spacer(minLength: 8)
-            Button(t("关闭", "Close", language)) { model.syncPanel.close() }
+            Button(t("关闭窗口", "Close Window", language)) { model.syncPanel.close() }
+                .buttonStyle(WbPillButtonStyle())
                 .keyboardShortcut(.cancelAction)
-            if !isSyncing && runningDevices.count < 2 {
-                let candidates = model.devices.filter { $0.stopped && !model.busy.contains($0.id) }
-                if !candidates.isEmpty {
-                    Menu(t("启动并加入", "Start and Select", language)) {
-                        ForEach(candidates) { engine in
-                            Button(model.engineDisplayName(engine)) {
-                                model.start(engine.id, batchCompletion: { result in
-                                    switch result {
-                                    case .success: state.selectedIDs.insert(engine.id)
-                                    case .failure(let error): model.showError(error)
-                                    }
-                                })
-                            }
-                        }
-                    }
-                }
-                Button(t("管理引擎", "Manage Engines", language)) { model.showAllDevices() }
-            } else {
+                .help(isSyncing ? t("关闭窗口后同步仍会继续", "Sync continues after closing", language) : t("关闭窗口", "Close Window", language))
+            if isSyncing || runningDevices.count >= 2 {
                 Button(role: isSyncing ? .destructive : nil, action: primaryAction) {
                     Label(isSyncing ? t("停止同步", "Stop sync", language) : t("开始同步", "Start sync", language),
                           systemImage: isSyncing ? "stop.fill" : "rectangle.on.rectangle")
@@ -575,13 +650,8 @@ struct SyncPanelView: View {
 
     private func promoteLeader(_ id: String, currentlyMember: Bool) {
         if isSyncing {
-            if !currentlyMember {
-                model.addSyncFollower(id) { ok in
-                    if ok { model.setSyncLeader(id) }
-                }
-            } else {
-                model.setSyncLeader(id)
-            }
+            guard currentlyMember else { return }
+            model.setSyncLeader(id)
             return
         }
         state.selectedIDs.insert(id)
@@ -589,6 +659,7 @@ struct SyncPanelView: View {
     }
 
     private func primaryAction() {
+        state.error = nil
         if isSyncing {
             model.stopSync()
             return
@@ -619,15 +690,24 @@ private struct SyncDeviceRow: View {
     let onSetLeader: () -> Void
 
     @State private var hovered = false
+    @FocusState private var memberFocused: Bool
     private var canToggle: Bool { !(isSyncing && isLeader) }
 
     var body: some View {
         HStack(spacing: WbSpace.sm) {
-            Button(action: onToggleMember) {
+            Button { if canToggle { onToggleMember() } } label: {
                 HStack(spacing: WbSpace.sm) {
                     Image(systemName: isMember ? "checkmark.square.fill" : "square")
                         .font(.system(size: 15))
                         .foregroundStyle(isMember ? WbColor.accent : WbColor.textTertiary)
+                        .overlay {
+                            if canToggle && memberFocused {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .stroke(WbColor.accent, lineWidth: 1.5)
+                                    .padding(-3)
+                                    .allowsHitTesting(false)
+                            }
+                        }
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
@@ -658,7 +738,7 @@ private struct SyncDeviceRow: View {
                             if let resolutionText {
                                 Text(resolutionText)
                             }
-                            Text("\(Device.apiLabel(device.image.api))")
+                            Text(device.androidVersion)
                         }
                         .font(.system(size: 11))
                         .foregroundStyle(WbColor.textSecondary)
@@ -677,7 +757,10 @@ private struct SyncDeviceRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!canToggle)
+            .allowsHitTesting(canToggle)
+            .focusable(canToggle, interactions: .activate)
+            .focused($memberFocused)
+            .focusEffectDisabled()
             .accessibilityLabel(t("选择引擎：\(name)", "Select engine: \(name)", language))
             .accessibilityValue(isMember ? t("已选择", "Selected", language) : t("未选择", "Not selected", language))
             .accessibilityAddTraits(isMember ? .isSelected : [])
@@ -690,22 +773,21 @@ private struct SyncDeviceRow: View {
                     .controlSize(.small)
             }
 
-            if !isLeader {
+            if !isLeader && (!isSyncing || isMember) {
                 Button(t("设为主控", "Set as leader", language), action: onSetLeader)
                     .buttonStyle(WbPillButtonStyle())
                     .controlSize(.small)
                     .accessibilityLabel(t("将 \(name) 设为主控", "Set \(name) as leader", language))
             }
         }
-        .padding(.horizontal, 4)
-        .background(hovered && canToggle ? WbColor.controlHover : .clear)
-        .wbDivider()
+        .padding(.horizontal, 14).padding(.vertical, 3)
+        .modifier(EngineCardMaterial(selected: isMember && !isSyncing, hovered: hovered && canToggle))
         .onHover { hovered = $0 }
         .contextMenu {
             if let onOpenWindow {
-                Button(t("显示从端窗口", "Show follower window", language), action: onOpenWindow)
+                Button(t("显示跟随窗口", "Show follower window", language), action: onOpenWindow)
             }
-            if !isLeader {
+            if !isLeader && (!isSyncing || isMember) {
                 Button(t("设为主控", "Set as leader", language), action: onSetLeader)
             }
             if canToggle {

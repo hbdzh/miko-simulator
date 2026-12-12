@@ -114,7 +114,37 @@ struct WbSegmentedControl<Value: Hashable>: View {
 
 // MARK: - Surfaces
 
-/// Shared opaque card used throughout the app.
+/// Shared engine surfaces adapt to window translucency.
+struct EngineCardMaterial: ViewModifier {
+    var radius: CGFloat = 12
+    var selected = false
+    var hovered = false
+    @ObservedObject private var blur = MikoWindowBlur.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var engineFill: Color {
+        if !blur.isEnabled { return MikoColor.surfaceEngine.color }
+        return colorScheme == .dark ? Color.white.opacity(0.06) : WbColor.textPrimary.opacity(0.065)
+    }
+
+    private var engineBorder: Color {
+        if blur.isEnabled {
+            return colorScheme == .dark ? Color.white.opacity(0.08) : WbColor.textPrimary.opacity(0.085)
+        }
+        return colorScheme == .dark ? Color.white.opacity(0.05) : WbColor.textPrimary.opacity(0.045)
+    }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return content
+            .background(selected ? WbColor.accent.opacity(0.09)
+                        : Color.white.opacity(hovered ? (colorScheme == .dark ? 0.035 : 0.13) : 0), in: shape)
+            .background(engineFill, in: shape)
+            .overlay(shape.strokeBorder(selected ? WbColor.accent.opacity(0.8) : engineBorder,
+                                        lineWidth: selected ? 1.5 : 0.75).allowsHitTesting(false))
+    }
+}
+
 struct WbCardMaterial: ViewModifier {
     var radius: CGFloat = 16
 

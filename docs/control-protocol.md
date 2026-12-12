@@ -94,7 +94,7 @@ Android 16 的首次配置使用 `adb remount`，会关闭目标设备的系统�
 
 `microphone.get` 和 `microphone.set` 查询或设置运行设备的 Mac 实时麦克风开关。每台设备独立，默认关闭并在停止后复位。macOS 权限由前台应用申请；切换后 Android 应用需要重新开始录音。
 
-`audio.output.get` 和 `audio.output.set` 查询或设置设备输出静音，设置随设备保存，下次启动继续生效。VMM 在播放队列启动前应用静音，运行中通过 `output-mute on|off` 切换宿主输出，不关闭麦克风；录屏音轨来自 VMM 内部采样，静音宿主输出不改变录屏音轨。未支持该命令的旧 VMM 需要更新。
+`audio.output.get` 和 `audio.output.set` 查询或设置设备输出静音，设置随设备保存，下次启动继续生效。VMM 在播放队列启动前应用静音，运行中通过 `output-mute on|off` 切换宿主输出，不关闭麦克风；录屏音轨来自 VMM 内部采样，静音宿主输出不改变录屏音轨。未支持该命令的旧 VMM 需要更新。`audio.volume.get` 和 `audio.volume.set` 读取或设置设备 Android 媒体音量百分比（0–100）；设为 `0` 时同时开启宿主输出静音，设为大于 `0` 时解除静音并写入媒体流音量。
 
 `system.activity` 返回指定运行设备的 Android 应用进程 CPU 累计时间、常驻内存和系统内存。设备处于空闲暂停时返回 `paused: true` 和空进程列表，不会为采样唤醒设备。
 
@@ -210,6 +210,23 @@ Stop microphone file playback
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes | Device name or id. |
+
+#### `audio.volume.get`
+
+Read the device output media volume percentage (0-100)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | Device name or id. |
+
+#### `audio.volume.set`
+
+Set the device output media volume percentage (0-100)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes |  |
+| `volume` | integer | yes | Output media volume percentage (0-100); 0 mutes device output. |
 
 ### `auto_pause.*`
 
@@ -1609,6 +1626,7 @@ Open an Android widget in its own display
 ## 变更记录
 
 - 0.3：设备中心依赖下列预设、诊断、同步与批量命令。连接 0.2 后台时提示先完成任务、停止引擎并退出旧后台。
+- 2026-12-10：新增 `audio.volume.get` 和 `audio.volume.set`，支持按百分比（0–100）读取和调整运行中或已保存设备的输出音量；`0` 同步静音宿主输出，大于 `0` 时自动解除静音并恢复媒体流音量。
 
 - 2026-12-02：新增 `profile.list` 和 `device.create_from_profile`，支持按显示名及预设创建设备，显式传入的硬件参数优先。`device.clone` 仅给出 `display_name` 时自动生成目标设备 ID；原有显式 ID 调用继续可用。
 - 2026-12-02：`diagnostics.export` 生成本地 ZIP；目标为绝对路径，覆盖已有文件需指定 `overwrite`。默认仅收集宿主与设备日志；显式启用 Android 日志时跳过停机和暂停设备。结果包含保存路径及 Android 日志是否部分缺失。

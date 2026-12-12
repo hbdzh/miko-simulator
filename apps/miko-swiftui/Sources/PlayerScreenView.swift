@@ -80,7 +80,9 @@ final class ScreenView: NSView, NSTextInputClient {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         guard let url = draggedURL(sender), sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.count == 1 else { return false }
         transport?.setDropHover(nil)
-        transport?.sendFile(url)
+        guard let transport else { return false }
+        PlayerDrop.handleDrop(url, in: window, language: transport.language,
+                              install: { transport.sendFile(url) }, push: { transport.pushFile(url) })
         return true
     }
     private func draggedURL(_ sender: NSDraggingInfo) -> URL? {

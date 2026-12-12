@@ -8,6 +8,11 @@ extension CenterModel {
         syncPanel.present(model: self, preselect: devices, app: app)
     }
 
+    func reportSyncError(_ message: String) {
+        if syncPanel.isVisible { syncPanel.showError(message) }
+        else { showError(message) }
+    }
+
     func refreshSyncStatus() {
         call("sync.status", [:]) { [weak self] result in
             if case .success(let value) = result, let self {
@@ -40,7 +45,7 @@ extension CenterModel {
                     self.openGame(leader)
                 }
             case .failure(let error):
-                self.showError(self.readable(error))
+                self.reportSyncError(self.readable(error))
             }
         }
     }
@@ -52,7 +57,7 @@ extension CenterModel {
             case .success:
                 self.syncHub.applySession(nil)
             case .failure(let error):
-                self.showError(self.readable(error))
+                self.reportSyncError(self.readable(error))
             }
         }
     }
@@ -60,9 +65,9 @@ extension CenterModel {
     func setSyncLeader(_ device: String) {
         if let currentLeader = syncHub.session?.leader,
            currentLeader != device,
-           let leaderTransport = players[currentLeader]?.transport,
-           leaderTransport.scriptRecording != .idle || leaderTransport.scriptPlayback != .idle {
-            showError(text("主控端正在录制或回放脚本，请先停止后再切换主控。", "Stop recording or playback on the leader before switching control."))
+           avoAppWindows.hasActiveScript(device: currentLeader) ||
+           players[currentLeader].map({ $0.transport.scriptRecording != .idle || $0.transport.scriptPlayback != .idle }) == true {
+            reportSyncError(text("主控端正在录制或回放脚本，请先停止后再切换主控。", "Stop recording or playback on the leader before switching control."))
             return
         }
         call("sync.set_leader", ["device": device]) { [weak self] result in
@@ -72,7 +77,7 @@ extension CenterModel {
                 CenterSyncSession.apply(value, to: self.syncHub)
                 self.reportCurrentSyncLeaderDisplay()
             case .failure(let error):
-                self.showError(self.readable(error))
+                self.reportSyncError(self.readable(error))
             }
         }
     }
@@ -94,7 +99,7 @@ extension CenterModel {
             case .success(let value):
                 CenterSyncSession.apply(value, to: self.syncHub)
             case .failure(let error):
-                self.showError(self.readable(error))
+                self.reportSyncError(self.readable(error))
             }
         }
     }
@@ -107,7 +112,7 @@ extension CenterModel {
                 CenterSyncSession.apply(value, to: self.syncHub)
                 completion?(true)
             case .failure(let error):
-                self.showError(self.readable(error))
+                self.reportSyncError(self.readable(error))
                 completion?(false)
             }
         }
@@ -118,7 +123,7 @@ extension CenterModel {
             guard let self else { return }
             switch result {
             case .success(let value): CenterSyncSession.apply(value, to: self.syncHub)
-            case .failure(let error): self.showError(self.readable(error))
+            case .failure(let error): self.reportSyncError(self.readable(error))
             }
         }
     }

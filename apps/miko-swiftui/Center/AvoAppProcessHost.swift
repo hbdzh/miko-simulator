@@ -5,9 +5,14 @@ import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
+import QuartzCore
 import UniformTypeIdentifiers
 
 enum AvoAppHostNotification {
+    static let report = Notification.Name("ly.miko.Miko.app-host.report")
+    static let state = Notification.Name("ly.miko.Miko.app-host.state")
+    static let arrange = Notification.Name("ly.miko.Miko.app-host.arrange")
+    static let closeBlocked = Notification.Name("ly.miko.Miko.app-host.close-blocked")
     static let activate = Notification.Name("ly.miko.Miko.app-host.activate")
     static let badge = Notification.Name("ly.miko.Miko.app-host.badge")
     static let ready = Notification.Name("ly.miko.Miko.app-host.ready")
@@ -44,13 +49,16 @@ enum AvoAppHostBundle {
         let stamp = "\(size):\(Int64(mtime.rounded()))"
         let iconHash = icon.map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? ""
 
+        let helpersDir = root.appendingPathComponent(".helpers", isDirectory: true)
+        try? stageHelpers(into: helpersDir, hostBundle: hostBundle, stamp: stamp)
+
         let existingPlist = NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))
         let existingExec = bundle.appendingPathComponent("Contents/MacOS/Miko")
         if existingPlist?["MikoAppHostBinaryStamp"] as? String == stamp,
            existingPlist?["MikoAppHostBundle"] as? String == hostBundle.path,
            existingPlist?["MikoAppHostHome"] as? String == home,
            existingPlist?["MikoAppHostEnvHome"] as? String == envHome,
-           existingPlist?["MikoAppHostSchema"] as? Int == 2,
+           existingPlist?["MikoAppHostSchema"] as? Int == 5,
            existingPlist?["MikoAppHostDevice"] as? String == device,
            existingPlist?["MikoAppHostPackage"] as? String == app.package,
            existingPlist?["CFBundleDisplayName"] as? String == app.name,
@@ -72,12 +80,37 @@ enum AvoAppHostBundle {
                 "MikoAppHostPackage": app.package,
                 "MikoAppHostHome": home,
                 "MikoAppHostEnvHome": envHome,
-                "MikoAppHostSchema": 2,
+                "MikoAppHostSchema": 5,
                 "MikoAppHostBundle": hostBundle.path,
                 "MikoAppHostBinaryStamp": stamp,
                 "MikoAppHostIconHash": iconHash,
             ]
         )
+    }
+
+    private static func stageHelpers(into directory: URL, hostBundle: URL, stamp: String) throws {
+        let files = FileManager.default
+        let sourceHelpers = hostBundle.appendingPathComponent("Contents/Helpers", isDirectory: true)
+        let bridgeSrc = sourceHelpers.appendingPathComponent("miko-center-bridge")
+        let daemonSrc = sourceHelpers.appendingPathComponent("miko")
+        guard files.isExecutableFile(atPath: bridgeSrc.path),
+              files.isExecutableFile(atPath: daemonSrc.path) else { return }
+        let bridgeDest = directory.appendingPathComponent("miko-center-bridge")
+        let daemonDest = directory.appendingPathComponent("miko")
+        let stampFile = directory.appendingPathComponent(".stamp")
+        if (try? String(contentsOf: stampFile, encoding: .utf8)) == stamp,
+           files.isExecutableFile(atPath: bridgeDest.path),
+           files.isExecutableFile(atPath: daemonDest.path) {
+            return
+        }
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (src, dest) in [(bridgeSrc, bridgeDest), (daemonSrc, daemonDest)] {
+            let tmp = directory.appendingPathComponent(".\(dest.lastPathComponent).\(UUID().uuidString)")
+            try files.copyItem(at: src, to: tmp)
+            if files.fileExists(atPath: dest.path) { try files.removeItem(at: dest) }
+            try files.moveItem(at: tmp, to: dest)
+        }
+        try stamp.write(to: stampFile, atomically: true, encoding: .utf8)
     }
 
     static func buildAdHocBundle(
@@ -106,16 +139,23 @@ enum AvoAppHostBundle {
                 "CFBundleIconFile": "AppIcon.icns",
                 "NSHighResolutionCapable": true,
             ]
+            // Standalone toolbox actions request access in the app host process.
+            if let path = extraPlist["MikoAppHostBundle"] as? String, let host = Bundle(path: path) {
+                for key in ["NSCameraUsageDescription", "NSMicrophoneUsageDescription"] {
+                    plist[key] = host.object(forInfoDictionaryKey: key)
+                }
+            }
             for (k, v) in extraPlist { plist[k] = v }
             try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
                 .write(to: contents.appendingPathComponent("Info.plist"))
-            if let icon, let image = NSBitmapImageRep(data: icon)?.cgImage,
+            let iconData = icon.flatMap(Self.dockIconData(from:)) ?? icon
+            if let iconData, let image = NSBitmapImageRep(data: iconData)?.cgImage,
                let cgDest = CGImageDestinationCreateWithURL(resources.appendingPathComponent("AppIcon.icns") as CFURL,
                                                             UTType.icns.identifier as CFString, 1, nil) {
                 CGImageDestinationAddImage(cgDest, image, nil)
                 CGImageDestinationFinalize(cgDest)
             }
-            if let icon, let png = NSBitmapImageRep(data: icon)?.representation(using: .png, properties: [:]) {
+            if let iconData, let png = NSBitmapImageRep(data: iconData)?.representation(using: .png, properties: [:]) {
                 try png.write(to: resources.appendingPathComponent("AppIcon.png"))
             }
             let sign = Process()
@@ -131,6 +171,70 @@ enum AvoAppHostBundle {
             try? files.removeItem(at: staging)
             throw error
         }
+    }
+
+    private static func dockIconData(from data: Data) -> Data? {
+        guard let rep = NSBitmapImageRep(data: data), let source = rep.cgImage else { return nil }
+        let width = rep.pixelsWide
+        let height = rep.pixelsHigh
+        guard width > 0, height > 0, source.width > 0, source.height > 0 else { return nil }
+        let stepX = max(1, width / 128)
+        let stepY = max(1, height / 128)
+        var minX = width
+        var maxX = -1
+        var minY = height
+        var maxY = -1
+        for y in stride(from: 0, to: height, by: stepY) {
+            for x in stride(from: 0, to: width, by: stepX) {
+                if (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.1 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        let trimmed: CGImage
+        if maxX >= minX, maxY >= minY {
+            let sx = CGFloat(source.width) / CGFloat(width)
+            let sy = CGFloat(source.height) / CGFloat(height)
+            let cropRect = CGRect(
+                x: floor(CGFloat(minX) * sx),
+                y: floor(CGFloat(minY) * sy),
+                width: ceil(CGFloat(min(width, maxX + stepX) - minX) * sx),
+                height: ceil(CGFloat(min(height, maxY + stepY) - minY) * sy)
+            ).intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
+            trimmed = cropRect.isEmpty ? source : (source.cropping(to: cropRect) ?? source)
+        } else {
+            trimmed = source
+        }
+        let canvas = 512
+        let bodyRect = CGRect(x: 50, y: 50, width: 412, height: 412)
+        let layer = CALayer()
+        layer.bounds = CGRect(x: 0, y: 0, width: canvas, height: canvas)
+        layer.backgroundColor = NSColor.clear.cgColor
+        let shadowLayer = CALayer()
+        shadowLayer.frame = layer.bounds
+        shadowLayer.shadowColor = NSColor.black.cgColor
+        shadowLayer.shadowOpacity = 0.25
+        shadowLayer.shadowOffset = CGSize(width: 0, height: -5)
+        shadowLayer.shadowRadius = 8
+        let iconLayer = CALayer()
+        iconLayer.frame = bodyRect
+        iconLayer.contents = trimmed
+        iconLayer.contentsGravity = .resizeAspectFill
+        iconLayer.cornerRadius = 92.5
+        iconLayer.cornerCurve = .continuous
+        iconLayer.masksToBounds = true
+        shadowLayer.addSublayer(iconLayer)
+        layer.addSublayer(shadowLayer)
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: canvas, pixelsHigh: canvas,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ), let ctx = NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext else { return nil }
+        layer.render(in: ctx)
+        return bitmap.representation(using: .png, properties: [:])
     }
 }
 
@@ -184,34 +288,49 @@ enum AvoAppHostRunner {
         }
 
         let files = FileManager.default
-        let hostBundle: URL? = {
-            if let path = info["MikoAppHostBundle"] as? String, files.fileExists(atPath: path) {
-                return URL(fileURLWithPath: path)
+        let localHelpers = URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent("app-windows/.helpers", isDirectory: true)
+        let localBridge = localHelpers.appendingPathComponent("miko-center-bridge")
+        let localDaemon = localHelpers.appendingPathComponent("miko")
+
+        let hostBundle: URL
+        let centerBridge: URL
+        let daemon: URL
+        if files.isExecutableFile(atPath: localBridge.path), files.isExecutableFile(atPath: localDaemon.path) {
+            centerBridge = localBridge
+            daemon = localDaemon
+            hostBundle = (info["MikoAppHostBundle"] as? String).map { URL(fileURLWithPath: $0) } ?? Bundle.main.bundleURL
+        } else {
+            let resolvedHost: URL? = {
+                if let path = info["MikoAppHostBundle"] as? String, files.fileExists(atPath: path) {
+                    return URL(fileURLWithPath: path)
+                }
+                return NSWorkspace.shared.urlForApplication(withBundleIdentifier: "ly.miko.Miko")
+                    ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "local.miko.swiftui.center")
+            }()
+            guard let resolvedHost else {
+                let alert = NSAlert()
+                alert.messageText = t("找不到 miko 模拟器", "miko simulator Not Found", fallbackLanguage)
+                alert.informativeText = t("请确保 miko simulator.app 位于安装目录后重试。", "Ensure miko simulator.app is installed and try again.", fallbackLanguage)
+                alert.runModal()
+                lock.release()
+                exit(1)
             }
-            return NSWorkspace.shared.urlForApplication(withBundleIdentifier: "ly.miko.Miko")
-                ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "local.miko.swiftui.center")
-        }()
-
-        guard let hostBundle else {
-            let alert = NSAlert()
-            alert.messageText = t("找不到 miko 模拟器", "miko simulator Not Found", fallbackLanguage)
-            alert.informativeText = t("请确保 miko simulator.app 位于安装目录后重试。", "Ensure miko simulator.app is installed and try again.", fallbackLanguage)
-            alert.runModal()
-            lock.release()
-            exit(1)
-        }
-
-        let helpers = hostBundle.appendingPathComponent("Contents/Helpers", isDirectory: true)
-        let centerBridge = helpers.appendingPathComponent("miko-center-bridge")
-        let daemon = helpers.appendingPathComponent("miko")
-        guard files.isExecutableFile(atPath: centerBridge.path),
-              files.isExecutableFile(atPath: daemon.path) else {
-            let alert = NSAlert()
-            alert.messageText = t("无法启动应用窗口", "Unable to Launch App Window", fallbackLanguage)
-            alert.informativeText = t("miko 模拟器缺少必要的后台组件。", "miko simulator is missing required helper components.", fallbackLanguage)
-            alert.runModal()
-            lock.release()
-            exit(1)
+            let helpers = resolvedHost.appendingPathComponent("Contents/Helpers", isDirectory: true)
+            let bridgeURL = helpers.appendingPathComponent("miko-center-bridge")
+            let daemonURL = helpers.appendingPathComponent("miko")
+            guard files.isExecutableFile(atPath: bridgeURL.path),
+                  files.isExecutableFile(atPath: daemonURL.path) else {
+                let alert = NSAlert()
+                alert.messageText = t("无法启动应用窗口", "Unable to Launch App Window", fallbackLanguage)
+                alert.informativeText = t("miko 模拟器缺少必要的后台组件。", "miko simulator is missing required helper components.", fallbackLanguage)
+                alert.runModal()
+                lock.release()
+                exit(1)
+            }
+            hostBundle = resolvedHost
+            centerBridge = bridgeURL
+            daemon = daemonURL
         }
 
         let envHome = (info["MikoAppHostEnvHome"] as? String) ?? ""
@@ -248,7 +367,7 @@ enum AvoAppHostRunner {
     }
 }
 
-private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
+private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let device: String
     private let package: String
     private var appName: String
@@ -266,6 +385,12 @@ private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
     private var subscriptions = Set<AnyCancellable>()
     private var observers: [NSObjectProtocol] = []
     private var terminating = false
+    private var closing = false
+    private var reopenRequested = false
+    private var displayCloseCompleted = false
+    private var pendingTerminateReply: (() -> Void)?
+    private var pendingCloseTerminate: (() -> Void)?
+    private var closeTimeoutTimer: Timer?
 
     init(device: String, package: String, appName: String, home: String, envHome: String, hostBundle: URL,
          bridgePath: String, digest: String, lock: AvoAppHostLock, openMappingOnLaunch: Bool) {
@@ -283,8 +408,11 @@ private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let model = try CenterModel(center: bridgePath, bridge: "", isAppHost: true)
+            // Each standalone app has a separate bundle ID, but title bar preferences belong to the center.
+            let defaults = Bundle(url: hostBundle)?.bundleIdentifier.flatMap { UserDefaults(suiteName: $0) }
+            let model = try CenterModel(center: bridgePath, bridge: "", isAppHost: true, titlebarDefaults: defaults ?? .standard)
             self.model = model
+            model.requestHostRestart = { [weak self] target in self?.forwardConsoleAction("restart", target: target) }
             installMenuBar(language: model.language)
             model.$language.removeDuplicates().sink { [weak self] lang in
                 self?.installMenuBar(language: lang)
@@ -310,6 +438,9 @@ private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
                 if let window = self.window {
                     window.focus()
                     if map { window.openMapping() }
+                } else if self.closing, !self.terminating {
+                    self.reopenRequested = true
+                    if map { self.openMappingOnLaunch = true }
                 } else if map {
                     self.openMappingOnLaunch = true
                 }
@@ -318,15 +449,30 @@ private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
                 let count = note.userInfo?["count"] as? Int ?? 0
                 NSApp.dockTile.badgeLabel = count > 0 ? String(count) : nil
             })
+            observers.append(center.addObserver(forName: AvoAppHostNotification.report, object: home, queue: .main) { [weak self] _ in
+                self?.reportWindow()
+            })
+            observers.append(center.addObserver(forName: AvoAppHostNotification.arrange, object: digest, queue: .main) { [weak self] note in
+                guard let win = self?.window, win.gridLayoutSpec != nil,
+                      let value = note.userInfo?["frame"] as? String else { return }
+                let frame = NSRectFromString(value)
+                guard !frame.isEmpty, NSScreen.screens.contains(where: { $0.visibleFrame.intersects(frame) }) else { return }
+                if win.window.isMiniaturized { win.window.deminiaturize(nil) }
+                win.window.setFrame(frame, display: true)
+            })
             observers.append(center.addObserver(forName: AvoAppHostNotification.close, object: home, queue: .main) { [weak self] note in
                 guard let self else { return }
                 let targetDevice = note.userInfo?["device"] as? String
                 guard targetDevice == nil || targetDevice == self.device else { return }
-                if let window = self.window {
-                    window.window.performClose(nil)
-                } else {
-                    NSApp.terminate(nil)
+                if let targets = note.userInfo?["devices"] as? [String], !targets.contains(self.device) { return }
+                if let win = self.window, !win.needsAttentionBeforeStop {
+                    win.window.performClose(nil)
+                    if self.window == nil { return }
                 }
+                self.window?.focus()
+                center.postNotificationName(AvoAppHostNotification.closeBlocked, object: self.home,
+                    userInfo: ["device": self.device, "package": self.package], deliverImmediately: true)
+                self.model?.showError(self.model?.text("请先完成录制或保存修改，再重试。", "Finish recording or save changes, then retry.") ?? "")
             })
         } catch {
             let lang = Locale.preferredLanguages.first?.hasPrefix("zh") == true ? 1 : 0
@@ -368,25 +514,74 @@ private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
             guard let self, let model = self.model else { return }
             do {
                 let display = try model.decode(result.get(), as: AvoAppDisplay.self)
-                let win = try AvoAppWindow(
-                    app: initialApp,
-                    display: display,
-                    device: self.device,
-                    model: model,
-                    standaloneHost: true,
-                    onConsoleAction: { [weak self] action in self?.forwardConsoleAction(action) }
-                )
+                let win: AvoAppWindow
+                do {
+                    win = try AvoAppWindow(
+                        app: initialApp,
+                        display: display,
+                        device: self.device,
+                        model: model,
+                        standaloneHost: true,
+                        onConsoleAction: { [weak self] action in self?.forwardConsoleAction(action) }
+                    )
+                } catch {
+                    model.call("avo.app_window_close", display.target) { _ in }
+                    throw error
+                }
                 self.window = win
+                model.avoAppWindows.hostedWindow = win
+                self.closing = false
+                self.reopenRequested = false
+                self.displayCloseCompleted = false
+                win.onDisplayClosed = { [weak self] in
+                    guard let self else { return }
+                    self.displayCloseCompleted = true
+                    self.closeTimeoutTimer?.invalidate()
+                    self.closeTimeoutTimer = nil
+                    if self.reopenRequested, !self.terminating {
+                        self.reopenRequested = false
+                        self.closing = false
+                        self.pendingCloseTerminate = nil
+                        self.openDisplayOnRunningDevice()
+                        return
+                    }
+                    if let finish = self.pendingCloseTerminate {
+                        self.pendingCloseTerminate = nil
+                        finish()
+                    }
+                    if let reply = self.pendingTerminateReply {
+                        self.pendingTerminateReply = nil
+                        reply()
+                    }
+                }
                 win.onClose = { [weak self] in
                     guard let self else { return }
+                    self.model?.avoAppWindows.hostedWindow = nil
                     self.window = nil
+                    self.closing = true
                     DistributedNotificationCenter.default().postNotificationName(
                         AvoAppHostNotification.closed, object: self.home,
                         userInfo: ["device": self.device, "package": self.package], deliverImmediately: true)
                     if !self.terminating {
-                        DispatchQueue.main.async { NSApp.terminate(nil) }
+                        let terminateApp = { [weak self] in
+                            self?.closeTimeoutTimer?.invalidate()
+                            self?.closeTimeoutTimer = nil
+                            self?.pendingCloseTerminate = nil
+                            RunLoop.main.perform { NSApp.terminate(nil) }
+                        }
+                        if self.displayCloseCompleted {
+                            terminateApp()
+                        } else {
+                            self.pendingCloseTerminate = terminateApp
+                            self.closeTimeoutTimer?.invalidate()
+                            self.closeTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { _ in
+                                terminateApp()
+                            }
+                        }
                     }
                 }
+                win.onStateChange = { [weak self] in self?.reportWindow() }
+                self.reportWindow()
                 win.focus()
                 if self.openMappingOnLaunch {
                     self.openMappingOnLaunch = false
@@ -402,27 +597,42 @@ private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func forwardConsoleAction(_ action: String) {
+    private func reportWindow() {
+        guard let win = window else { return }
+        var info: [String: Any] = ["device": device, "package": package, "name": appName,
+            "pid": Int(ProcessInfo.processInfo.processIdentifier), "recording": win.recordingVideo, "scriptBusy": win.scriptBusy]
+        if let spec = win.gridLayoutSpec, let screen = win.window.screen ?? NSScreen.main {
+            info["screen"] = NSStringFromRect(screen.frame)
+            info["layout"] = [spec.aspect, spec.side, spec.decorations, spec.minimumHeight].map { Double($0) }
+        }
+        DistributedNotificationCenter.default().postNotificationName(AvoAppHostNotification.state,
+            object: home, userInfo: info, deliverImmediately: true)
+    }
+
+    private func forwardConsoleAction(_ action: String, target: String? = nil) {
         let iconPath = Bundle.main.url(forResource: "AppIcon", withExtension: "png")?.path ?? ""
-        DistributedNotificationCenter.default().postNotificationName(
-            AvoAppHostNotification.consoleAction, object: home,
-            userInfo: [
-                "action": action,
-                "device": device,
-                "package": package,
-                "name": appName,
-                "icon": iconPath,
-            ],
-            deliverImmediately: true
-        )
-        let runningHost = NSRunningApplication.runningApplications(withBundleIdentifier: "ly.miko.Miko").first
-            ?? NSRunningApplication.runningApplications(withBundleIdentifier: "local.miko.swiftui.center").first
-        if let runningHost {
-            runningHost.activate(options: [])
+        let info = ["action": action, "device": target ?? device, "package": package, "name": appName, "icon": iconPath]
+        let home = self.home
+        func sendAction() {
+            DistributedNotificationCenter.default().postNotificationName(
+                AvoAppHostNotification.consoleAction, object: home, userInfo: info, deliverImmediately: true)
+        }
+        if let identifier = Bundle(url: hostBundle)?.bundleIdentifier,
+           NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains(where: { $0.isFinishedLaunching }) {
+            sendAction()
         } else {
             let config = NSWorkspace.OpenConfiguration()
-            if !envHome.isEmpty { config.environment = ["MIKO_HOME": envHome] }
-            NSWorkspace.shared.openApplication(at: hostBundle, configuration: config) { _, _ in }
+            var environment: [String: String] = [:]
+            if !envHome.isEmpty { environment["MIKO_HOME"] = envHome }
+            config.activates = false
+            environment["MIKO_BACKGROUND_LAUNCH"] = "1"
+            config.environment = environment
+            NSWorkspace.shared.openApplication(at: hostBundle, configuration: config) { [weak self] _, error in
+                DispatchQueue.main.async {
+                    if let error { self?.model?.showError(error) }
+                    else { sendAction() }
+                }
+            }
         }
     }
 
@@ -445,22 +655,43 @@ private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let window else { return .terminateNow }
-        terminating = true
-        if !window.windowShouldClose(window.window) {
-            terminating = false
-            return .terminateCancel
-        }
         var replied = false
-        let finishReply = {
+        let finishReply = { [weak self] in
             guard !replied else { return }
             replied = true
+            self?.closeTimeoutTimer?.invalidate()
+            self?.closeTimeoutTimer = nil
+            self?.pendingTerminateReply = nil
+            self?.pendingCloseTerminate = nil
             NSApp.reply(toApplicationShouldTerminate: true)
         }
-        window.onDisplayClosed = finishReply
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: finishReply)
-        window.window.close()
-        return .terminateLater
+        if let window {
+            terminating = true
+            if !window.windowShouldClose(window.window) {
+                terminating = false
+                return .terminateCancel
+            }
+            pendingTerminateReply = finishReply
+            closeTimeoutTimer?.invalidate()
+            closeTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { _ in
+                finishReply()
+            }
+            window.window.close()
+            if displayCloseCompleted {
+                finishReply()
+                return .terminateNow
+            }
+            return .terminateLater
+        }
+        if !displayCloseCompleted, pendingCloseTerminate != nil, model != nil {
+            pendingTerminateReply = finishReply
+            closeTimeoutTimer?.invalidate()
+            closeTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { _ in
+                finishReply()
+            }
+            return .terminateLater
+        }
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -480,9 +711,6 @@ private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu(title: appName)
         appMenu.addItem(withTitle: t("关于 \(appName)", "About \(appName)", language),
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "").target = NSApp
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: t("打开应用中心", "Open App Center", language),
-                        action: #selector(menuOpenCenter), keyEquivalent: "0").target = self
         appMenu.addItem(.separator())
         let hideItem = appMenu.addItem(withTitle: t("隐藏 \(appName)", "Hide \(appName)", language),
                                        action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -541,7 +769,21 @@ private final class AvoAppHostDelegate: NSObject, NSApplicationDelegate {
         NSApp.windowsMenu = windowMenu
     }
 
-    @objc private func menuOpenCenter() { forwardConsoleAction("center") }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        let language = model?.language ?? 1
+        switch menuItem.action {
+        case #selector(menuToggleControls):
+            let visible = window?.menuControlsVisible
+            menuItem.title = visible == false ? t("显示控制条", "Show Controls", language) : t("隐藏控制条", "Hide Controls", language)
+            return visible != nil
+        case #selector(menuToggleSidebar):
+            let visible = window?.menuSidebarVisible
+            menuItem.title = visible == true ? t("隐藏侧边栏", "Hide Sidebar", language) : t("显示侧边栏", "Show Sidebar", language)
+            return visible != nil
+        default: return true
+        }
+    }
+
     @objc private func menuToggleControls() { window?.toggleControlsFromMenu() }
     @objc private func menuToggleSidebar() { window?.toggleSidebarFromMenu() }
 }

@@ -32,7 +32,10 @@ struct CustomResolutionView: View {
     }
 
     private func text(_ zh: String, _ en: String) -> String { language == 0 ? en : zh }
-    private var resolution: DeviceResolution? { DeviceResolution(width: width, height: height) }
+    private var resolution: DeviceResolution? {
+        guard let value = DeviceResolution(width: width, height: height), value.supportedByAvo else { return nil }
+        return value
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -47,8 +50,8 @@ struct CustomResolutionView: View {
                 resolutionField(text("高度 (px)", "Height (px)"), value: $height)
             }
             Text(resolution == nil
-                 ? text("宽度和高度须为 240–4096 之间的整数。", "Width and height must be whole numbers from 240 to 4096.")
-                 : text("宽度和高度范围：240–4096 像素。", "Width and height: 240–4096 pixels."))
+                 ? text("宽度和高度须为 320–2560 之间的整数。", "Width and height must be whole numbers from 320 to 2560.")
+                 : text("宽度和高度范围：320–2560 像素。", "Width and height: 320–2560 pixels."))
                 .font(.system(size: 11))
                 .foregroundStyle(resolution == nil ? WbColor.negative : WbColor.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -78,8 +81,8 @@ struct CustomResolutionView: View {
     }
 }
 
-/// A compact checkbox matching the onboarding cards while keeping toggle accessibility.
 struct NewDeviceView: View {
+    static let sheetSize = NSSize(width: 512, height: 430)
     @ObservedObject var model: CenterModel
     var initialStep = 0
     var inline = false
@@ -101,6 +104,7 @@ struct NewDeviceView: View {
     @State private var profilesLoaded = false
     @State private var images: [AvailableImage] = []
     @State private var imagesLoaded = false
+    @State private var imageError: String?
     @State private var profile = ""
     @State private var customSelection = DeviceResolutionSelection()
     @State private var showingCustomResolution = false
@@ -173,9 +177,21 @@ struct NewDeviceView: View {
         [model.text("运行环境", "Environment"), model.text("引擎配置", "Engine setup")]
     }
     private var validationMessage: String? {
-        guard imagesLoaded && !profiles.isEmpty else { return nil }
+        guard imagesLoaded && !images.isEmpty && !profiles.isEmpty else { return nil }
         do { _ = try creation.parameters(); return nil }
         catch { return model.creationError(error) }
+    }
+
+    private func loadProfiles() {
+        profilesLoaded = false
+        model.call("profile.list") { result in
+            profilesLoaded = true
+            do {
+                profiles = try model.decode(result.get(), as: [HardwareProfile].self)
+                profile = profiles.first?.id ?? ""
+                applyProfile(profile)
+            } catch { self.error = model.readable(error) }
+        }
     }
 
     private func applyProfile(_ id: String) {
@@ -197,6 +213,7 @@ struct NewDeviceView: View {
 
     private func loadImages(preferredImageID: String? = nil, onComplete: @escaping (Bool) -> Void = { _ in }) {
         imagesLoaded = false
+        imageError = nil
         model.call("image.list", ["available": false]) { result in
             do {
                 let available = try model.decode(result.get(), as: [AvailableImage].self).filter { $0.installed_in != nil }
@@ -204,7 +221,7 @@ struct NewDeviceView: View {
                 image = DeviceOnboardingRoute.selectedImage(installed: available.map(\.id), current: image, preferred: preferredImageID)
                 imagesLoaded = true
                 onComplete(true)
-            } catch { self.error = error.localizedDescription; onComplete(false) }
+            } catch { imageError = model.readable(error); onComplete(false) }
             initialImagesChecked = true
             resolveInitialRoute()
         }
@@ -248,7 +265,7 @@ struct NewDeviceView: View {
                                     HStack {
                                         Text(model.text("引擎已创建，正在刷新列表。", "Engine created. Refreshing the list."))
                                             .wbFont(WbType.caption).foregroundStyle(WbColor.textSecondary)
-                                        Button(model.text("刷新", "Refresh")) { model.refresh() }.buttonStyle(.link)
+                                        Button(model.text("刷新", "Refresh")) { model.refresh() }.buttonStyle(.plain).foregroundStyle(WbColor.accentText)
                                     }
                                 }
                             }
@@ -277,7 +294,8 @@ struct NewDeviceView: View {
                 .animation(WbMotion.status.animation(reduceMotion: reduceMotion), value: step)
             }
         }
-        .frame(width: inline ? nil : 650, height: inline ? nil : 580)
+        .frame(width: inline ? nil : (startAtDeviceSetup ? Self.sheetSize.width : 584),
+               height: inline ? nil : (startAtDeviceSetup ? Self.sheetSize.height : 540))
         .frame(maxWidth: inline ? 1100 : nil, maxHeight: inline ? .infinity : nil)
         .background { if !inline { WbWindowSurface() } }
         .alert(model.text("切换硬件配置？", "Switch hardware profile?"),
@@ -322,20 +340,12 @@ struct NewDeviceView: View {
                 while model.devices.contains(where: { $0.name == model.text("引擎 \(number)", "Engine \(number)") }) { number += 1 }
                 name = model.text("引擎 \(number)", "Engine \(number)")
             }
-            model.call("profile.list") { result in
-                profilesLoaded = true
-                do {
-                    profiles = try model.decode(result.get(), as: [HardwareProfile].self)
-                    profile = profiles.first?.id ?? ""
-                    applyProfile(profile)
-                }
-                catch { self.error = error.localizedDescription }
-            }
+            loadProfiles()
             loadImages()
             loadEnvironment()
             if initialImageInstall { openImageInstaller() }
         }
-        .onChange(of: model.imageInventoryRevision) { _ in
+        .onChange(of: model.imageInventoryRevision) {
             loadImages()
         }
         .interactiveDismissDisabled(model.migratingStorage)
@@ -410,7 +420,7 @@ struct NewDeviceView: View {
                 }
                 .buttonStyle(WbPillButtonStyle())
                 Button(model.text("管理系统镜像…", "Manage System Images…"), action: openImageInstaller)
-                    .buttonStyle(.link)
+                    .buttonStyle(.plain).foregroundStyle(WbColor.accentText)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -430,72 +440,118 @@ struct NewDeviceView: View {
     }
 
     private func openImageInstaller() {
-        model.present(.imageManagement, relativeTo: model.deviceSheetPanel?.window ?? model.centerWindow)
+        model.presentImages(relativeTo: NSApp.keyWindow ?? model.deviceSheetPanel?.window ?? model.centerWindow, fromCreation: true)
     }
 
     @ViewBuilder private var imageChoices: some View {
         ForEach(images) { item in
             let sameName = images.filter { $0.api == item.api && $0.tag == item.tag && $0.abi == item.abi }
-            let name = Device.apiLabel(item.api) + " · " + Device.imageTagLabel(item.tag) + " · " + item.abi
+            let version = Device.androidVersionShort(api: item.api)
+            let name = images.count == 1 ? version : version + " · " + Device.imageTagLabel(item.tag) + " · " + item.abi
             let source = sameName.count > 1 ? " · " + (item.installed_in ?? item.id) : ""
-            let recommendation = item.id == images.first?.id ? model.text(" · 推荐", " · Recommended") : ""
-            Text(name + source + recommendation).tag(item.id)
+            Text(name + source).tag(item.id)
+        }
+    }
+
+    private var imageField: some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            if let imageError {
+                Text(imageError).font(.caption).foregroundStyle(WbColor.negative)
+            } else if !imagesLoaded {
+                ProgressView().controlSize(.small)
+            } else if images.isEmpty {
+                Text(model.text("需要先下载或导入 Android 系统镜像。", "Download or import an Android system image to continue."))
+                    .font(.callout).foregroundStyle(WbColor.textSecondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: 8) {
+                    if image == images.first?.id {
+                        Text(model.text("推荐", "Recommended"))
+                            .font(.caption.weight(.medium)).foregroundStyle(WbColor.accentText)
+                            .padding(.horizontal, 7).padding(.vertical, 2).background(WbColor.accentContainer, in: Capsule())
+                            .fixedSize()
+                    }
+                    Picker(model.text("系统镜像", "System image"), selection: $image) { imageChoices }
+                        .labelsHidden().wbDropdownStyle().disabled(saving)
+                        .accessibilityLabel(model.text("系统镜像", "System image"))
+                }
+                if let item = images.first(where: { $0.id == image }) {
+                    let info = images.count == 1 ? ["API \(item.api)", Device.imageTagLabel(item.tag), item.abi] : ["API \(item.api)"]
+                    Text(info.joined(separator: "  ·  "))
+                        .font(.caption).foregroundStyle(WbColor.textSecondary)
+                }
+            }
+        }
+    }
+
+    private var profileField: some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            if profiles.isEmpty {
+                if profilesLoaded {
+                    Button(model.text("重新读取配置", "Reload Profiles")) {
+                        error = ""
+                        loadProfiles()
+                    }.buttonStyle(.plain).foregroundStyle(WbColor.accentText)
+                }
+                Text(profilesLoaded ? model.text("没有可用的引擎配置。", "No engine profiles available.") : model.text("正在读取…", "Loading…"))
+                    .font(.system(size: 11)).foregroundStyle(WbColor.textSecondary)
+            } else {
+                Picker(model.text("引擎配置", "Engine profile"), selection: Binding(
+                    get: { customSelection.isCustom ? "__custom__" : profile },
+                    set: { value in
+                        if value == "__custom__" { showingCustomResolution = true }
+                        else { selectProfile(value) }
+                    })) {
+                    ForEach(profiles) { item in Text(item.name).tag(item.id) }
+                    Text(model.text("自定义分辨率…", "Custom resolution…")).tag("__custom__")
+                }.labelsHidden().wbDropdownStyle().disabled(saving)
+                    .accessibilityLabel(model.text("引擎配置", "Engine profile"))
+            }
+            if let preset = profiles.first(where: { $0.id == profile }) {
+                let resolution = (customSelection.active?.width ?? preset.width).flatMap { width in
+                    (customSelection.active?.height ?? preset.height).map { "\(width) × \($0)" }
+                }
+                let memory = Int(ram).flatMap { $0 > 0 && $0.isMultiple(of: 1024) ? "\($0 / 1024) GB" : nil } ?? "\(ram) MB"
+                Text([resolution, model.text("\(cpus) 核", "\(cpus) cores"), memory].compactMap { $0 }.joined(separator: "  ·  "))
+                    .font(.caption.monospacedDigit()).foregroundStyle(WbColor.textSecondary)
+            }
+            if customSelection.isCustom {
+                Button(model.text("修改自定义分辨率…", "Edit custom resolution…")) { showingCustomResolution = true }
+                    .buttonStyle(.plain).foregroundStyle(WbColor.accentText)
+            }
         }
     }
 
     private var advancedConfigurationStep: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text(model.text("新建引擎", "New Engine"))
-                .font(.windowHeading).foregroundStyle(WbColor.textPrimary)
-            Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 14) {
-                GridRow {
-                    Text(model.text("引擎名称", "Engine name"))
-                    TextField(model.text("例如：默认引擎", "e.g. Default Engine"), text: $name)
-                        .textFieldStyle(WbTextFieldStyle()).disabled(saving)
-                        .accessibilityLabel(model.text("引擎名称", "Engine name"))
-                }
-                GridRow(alignment: .firstTextBaseline) {
-                    Text(model.text("系统镜像", "System image"))
-                    VStack(alignment: .leading, spacing: 6) {
-                        if !imagesLoaded && error.isEmpty {
-                            ProgressView().controlSize(.small)
-                        } else if images.isEmpty {
-                            Button(model.text("安装镜像…", "Install image…"), action: openImageInstaller)
-                                .buttonStyle(WbPillButtonStyle()).disabled(saving)
-                        } else {
-                            Picker(model.text("系统镜像", "System image"), selection: $image) { imageChoices }
-                                .labelsHidden().wbDropdownStyle().disabled(saving)
-                                .accessibilityLabel(model.text("系统镜像", "System image"))
-                            Button(model.text("安装其他镜像…", "Install another image…"), action: openImageInstaller)
-                                .buttonStyle(.link).disabled(saving).accessibilityIdentifier("onboarding-install-other-image")
-                        }
-                    }
-                }
-                GridRow(alignment: .firstTextBaseline) {
-                    Text(model.text("引擎配置", "Engine profile"))
-                    VStack(alignment: .leading, spacing: 6) {
-                        if profiles.isEmpty {
-                            Text(profilesLoaded ? model.text("没有可用的引擎配置。", "No engine profiles available.") : model.text("正在读取…", "Loading…"))
-                                .font(.system(size: 11)).foregroundStyle(WbColor.textSecondary)
-                        } else {
-                            Picker(model.text("引擎配置", "Engine profile"), selection: Binding(
-                                get: { customSelection.isCustom ? "__custom__" : profile },
-                                set: { value in
-                                    if value == "__custom__" { showingCustomResolution = true }
-                                    else { selectProfile(value) }
-                                })) {
-                                ForEach(profiles) { item in Text(item.name).tag(item.id) }
-                                Text(model.text("自定义分辨率…", "Custom resolution…")).tag("__custom__")
-                            }.labelsHidden().wbDropdownStyle().disabled(saving)
-                                .accessibilityLabel(model.text("引擎配置", "Engine profile"))
-                        }
-                        if customSelection.isCustom {
-                            Button(model.text("修改自定义分辨率…", "Edit custom resolution…")) { showingCustomResolution = true }
-                                .buttonStyle(.link)
-                        }
-                    }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            Text(model.text("新建引擎", "New Engine")).font(.windowHeading)
+                .padding(.bottom, 20)
+            HStack(spacing: 18) {
+                Text(model.text("引擎名称", "Engine name")).fixedSize()
+                TextField(model.text("例如：默认引擎", "e.g. Default Engine"), text: $name)
+                    .textFieldStyle(WbTextFieldStyle()).controlSize(.large).disabled(saving)
+                    .accessibilityLabel(model.text("引擎名称", "Engine name"))
             }
+            .padding(.bottom, 18)
+            WbDivider()
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(model.text("系统镜像", "System image"))
+                    if imagesLoaded && !images.isEmpty && imageError == nil {
+                        Button(model.text("安装其他镜像…", "Install another image…"), action: openImageInstaller)
+                            .buttonStyle(.plain).foregroundStyle(WbColor.accentText).font(.caption)
+                            .disabled(saving).accessibilityIdentifier("onboarding-install-other-image")
+                    }
+                }.fixedSize()
+                Spacer(minLength: 0)
+                imageField
+            }.padding(.vertical, 13)
+            WbDivider()
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(model.text("引擎配置", "Engine profile")).fixedSize()
+                Spacer(minLength: 0)
+                profileField
+            }.padding(.vertical, 13)
+            WbDivider()
             DisclosureGroup(isExpanded: $showAdvanced) {
                 VStack(alignment: .leading, spacing: 12) {
                     WbRowDivider(inset: 0)
@@ -543,38 +599,28 @@ struct NewDeviceView: View {
                     }
                 }.padding(.top, 10)
             } label: {
-                Text(model.text("高级设置", "Advanced Settings")).font(.system(size: 12, weight: .semibold))
+                Text(model.text("高级设置", "Advanced Settings"))
             }
+            .padding(.vertical, 13)
             .id("onboarding-advanced-fields")
-            Divider()
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(model.text("全局存储位置", "Global Storage Location")).fontWeight(.medium)
-                    Spacer()
-                    Button(model.text("管理存储…", "Manage Storage…")) {
-                        model.settingsCategory = 3
-                        model.present(.settings)
-                    }.buttonStyle(.link)
+            WbDivider()
+            HStack(spacing: 10) {
+                Image(systemName: "folder").font(.title3).foregroundStyle(WbColor.textSecondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.text("全局存储位置", "Global Storage Location")).font(.callout)
+                    let path = model.dataDirectory.map(MikoStorageRoot.root(forData:)) ?? model.text("读取中…", "Loading…")
+                    Text(path).font(.caption).foregroundStyle(WbColor.textSecondary)
+                        .lineLimit(1).truncationMode(.middle).help(path).textSelection(.enabled)
                 }
-                Text(model.dataDirectory.map(MikoStorageRoot.root(forData:)) ?? model.text("读取中…", "Loading…"))
-                    .foregroundStyle(WbColor.textSecondary).textSelection(.enabled)
-                Text(model.text("此位置供所有引擎、系统镜像和缓存共用。", "All engines, system images and caches share this location."))
-                    .font(.caption).foregroundStyle(WbColor.textSecondary)
+                Spacer(minLength: 0)
+                Button(model.text("管理存储…", "Manage Storage…")) {
+                    model.settingsCategory = 3
+                    model.present(.settings)
+                }.buttonStyle(.plain).foregroundStyle(WbColor.accentText).font(.callout).fixedSize()
             }
-            if initialSDKChecked && !runtimeReady {
-                HStack {
-                    Label(model.text("Avo 或 ADB 未就绪。", "Avo or ADB is unavailable."), systemImage: "exclamationmark.triangle")
-                    Spacer()
-                    Button(model.text("配置运行环境…", "Configure environment…")) {
-                        environmentReturnStep = 3; directDeviceSetup = true
-                        step = 0; loadEnvironment()
-                    }.buttonStyle(.link).disabled(saving)
-                }
-                .padding(12).modifier(OnboardingCardMaterial())
-            }
-            if let validationMessage {
-                Text(validationMessage).wbFont(WbType.caption).foregroundStyle(WbColor.negative)
-            }
+            .help(model.text("所有引擎、系统镜像和缓存共用此位置。", "Shared by all engines, system images and caches."))
+            .padding(.top, 16)
         }
     }
 
@@ -586,6 +632,17 @@ struct NewDeviceView: View {
 
     private var wizardFooter: some View {
         HStack(spacing: 8) {
+            if step == 3, initialSDKChecked, !runtimeReady {
+                Label(model.text("Avo 或 ADB 未就绪。", "Avo or ADB is unavailable."), systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(WbColor.textSecondary)
+            } else if step == 3, let validationMessage {
+                Text(validationMessage).wbFont(WbType.caption).foregroundStyle(WbColor.negative)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !showAdvanced && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button(model.text("展开高级设置", "Show Advanced Settings")) { showAdvanced = true }
+                        .buttonStyle(.plain).foregroundStyle(WbColor.accentText)
+                }
+            }
             if !standaloneEnvironment && step == 0 && environmentReturnStep != nil {
                 Button(action: returnToEngineConfiguration) {
                     Label(model.text("返回引擎配置", "Return to engine setup"), systemImage: "arrow.left")
@@ -599,9 +656,22 @@ struct NewDeviceView: View {
                     closePanel()
                 }.disabled(saving).keyboardShortcut(.cancelAction)
             }
-            if step == 3 && (!inline || !images.isEmpty) {
-                onboardingAction(model.text("创建引擎", "Create Engine"), action: create,
-                                 disabled: saving || createdSuccessfully || !imagesLoaded || !creation.isValid || images.isEmpty || profiles.isEmpty || !runtimeReady)
+            if step == 3 {
+                if initialSDKChecked && !runtimeReady {
+                    onboardingAction(model.text("配置运行环境…", "Configure environment…"), action: {
+                        environmentReturnStep = 3
+                        directDeviceSetup = true
+                        step = 0
+                        loadEnvironment()
+                    }, disabled: saving)
+                } else if imageError != nil {
+                    onboardingAction(model.text("重新读取镜像", "Reload Images"), action: { loadImages() }, disabled: saving)
+                } else if imagesLoaded && images.isEmpty {
+                    onboardingAction(model.text("下载或导入镜像…", "Download or Import Image…"), action: openImageInstaller, disabled: saving)
+                } else {
+                    onboardingAction(saving ? model.text("正在创建…", "Creating…") : model.text("创建引擎", "Create Engine"), action: create,
+                                     disabled: saving || createdSuccessfully || !imagesLoaded || !creation.isValid || profiles.isEmpty || !runtimeReady)
+                }
             }
         }
         .buttonStyle(WbPillButtonStyle()).controlSize(.regular)
@@ -635,6 +705,7 @@ struct NewDeviceView: View {
                     model.selected = created.id; model.details = nil; model.apps = []
                     model.refresh()
                     if !inline { closePanel() }
+                    model.showToast(model.text("已创建引擎「\(created.name)」。", "Created engine “\(created.name)”."))
                 } catch { self.error = model.text("引擎已创建，但读取结果失败：", "Engine created, but its result could not be read: ") + error.localizedDescription; model.refresh() }
             case .failure(let failure):
                 submission.finish(succeeded: false)

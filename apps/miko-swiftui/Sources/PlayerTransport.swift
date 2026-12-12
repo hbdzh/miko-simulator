@@ -32,10 +32,10 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     @Published var recordingStateUnknown = false
     @Published var language = 1
     @Published var recordAudio = true
-    @Published var outputMuted = false
-    @Published var outputMuteBusy = false
-    var onRefreshOutputMute: (() -> Void)?
-    var onSetOutputMute: ((Bool) -> Void)?
+    @Published var outputVolume = 100
+    @Published var outputVolumeBusy = false
+    var onRefreshOutputVolume: (() -> Void)?
+    var onSetOutputVolume: ((Int) -> Void)?
     /// What the window shows when there is no live frame (booting/stopped/lost).
     @Published private(set) var linkState: PlayerLinkState = .connecting
     @Published private(set) var recordingStartedAt: Date?
@@ -211,6 +211,13 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
 
     // MARK: Multi-device input synchronizer (D45)
     @Published var syncRole: PlayerSyncRole = .off
+    var syncButtonTitle: String {
+        switch syncRole {
+        case .off: return t("同步器", "Synchronizer", language)
+        case .leader: return t("同步器 · 主控", "Sync · Leader", language)
+        case .follower: return t("同步器 · 跟随端", "Sync · Follower", language)
+        }
+    }
     @Published var syncFollowerLocked: Bool = false
     @Published var syncMemberCount: Int = 0
     @Published var syncLockedHintVisible: Bool = false
@@ -235,7 +242,7 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     var onForegroundChanged: (() -> Void)?
     private(set) var lastFrame: CGImage?
     var onStatus: ((String) -> Void)?
-    var stopOtherRecording: (() -> Bool)?
+    var otherRecording: (() -> String?)?
     var onRecordingChange: ((RecordingState) -> Void)?
     var onFrameSize: ((Int, Int) -> Void)?
     /// Optional measurement hooks. Normal app launches leave these nil.
@@ -470,8 +477,8 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         guard recording != .idle else { return }
         recordingStateUnknown = true
         recording = .idle
-        onStatus?(t("连接已结束，录屏状态未知；请在设备中心检查录屏。",
-                    "The connection ended and the recording state is unknown. Check it in the device center.",
+        onStatus?(t("连接已结束，请在引擎管理中确认录屏状态。",
+                    "Connection ended. Check the recording status in Engine Manager.",
                     language))
     }
 
@@ -637,7 +644,12 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
 
     func setDropHover(_ url: URL?) {
         guard let url else { dropHover = nil; return }
-        dropHover = PlayerDrop.label(for: PlayerDrop.classify(url), device: device ?? "", language: language)
+        if PlayerDrop.isPackage(url) {
+            dropHover = PlayerDrop.Label(title: t("释放以选择操作", "Drop to choose an action", language),
+                                         body: t("安装应用或仅发送文件", "Install the app or send the file only", language))
+        } else {
+            dropHover = PlayerDrop.label(for: PlayerDrop.classify(url), device: device ?? "", language: language)
+        }
     }
 
     // MARK: Commands
@@ -653,12 +665,15 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
 
     func toggleRecording() {
         guard !recordingStateUnknown else {
-            onStatus?(t("录屏状态未知，请先在设备中心确认。", "The recording state is unknown. Confirm it in the device center first.", language))
+            onStatus?(t("录屏状态未知，请在引擎管理中确认。", "Recording status unknown. Check it in Engine Manager.", language))
             return
         }
         switch recording {
         case .idle:
-            if stopOtherRecording?() == true { return }
+            if let app = otherRecording?() {
+                onStatus?(t("请先在「\(app)」窗口停止录屏。", "Stop recording in the \(app) window first.", language))
+                return
+            }
             let panel = NSSavePanel()
             panel.allowedContentTypes = [.mpeg4Movie]
             panel.nameFieldStringValue = t("miko 录屏.mp4", "miko recording.mp4", language)
@@ -687,7 +702,14 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
         panel.allowsMultipleSelection = false
         if apkOnly { panel.allowedContentTypes = PlayerDrop.packageTypes }
         guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
-        sendFile(url)
+        if apkOnly {
+            sendFile(url)
+        } else { pushFile(url) }
+    }
+
+    func pushFile(_ url: URL) {
+        send(["type": "push", "path": url.path])
+        onStatus?(t("正在发送文件…", "Sending the file…", language))
     }
 
     func sendFile(_ url: URL) {
@@ -1334,5 +1356,22 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
             return t("设备上找不到该应用，请确认包名。", "The app was not found on the device. Check the package name.", language)
         }
         return t("操作失败：", "The operation failed: ", language) + detail
+    }
+}
+
+extension PlayerDrop {
+    static func handleDrop(_ url: URL, in window: NSWindow?, language: Int, install: @escaping () -> Void, push: @escaping () -> Void) {
+        guard isPackage(url) else { push(); return }
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = t("如何处理安装包？", "What would you like to do with this package?", language)
+        alert.informativeText = url.lastPathComponent
+        alert.addButton(withTitle: t("安装应用", "Install App", language))
+        alert.addButton(withTitle: t("仅发送文件", "Send File Only", language))
+        alert.addButton(withTitle: t("取消", "Cancel", language)).keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { result in
+            if result == .alertFirstButtonReturn { install() }
+            if result == .alertSecondButtonReturn { push() }
+        }
     }
 }

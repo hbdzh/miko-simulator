@@ -342,7 +342,7 @@ struct SettingsView: View {
                         Button {
                             model.finishImageManagement()
                         } label: {
-                            Label(model.text("返回存储设置", "Back to Storage"), systemImage: "chevron.left")
+                            Label(model.imageReturnTitle, systemImage: "chevron.left")
                         }
                         .buttonStyle(WbPillButtonStyle())
                     }
@@ -547,21 +547,43 @@ struct SettingsView: View {
     }
 
     private var windowSettings: some View {
-        SettingsCard {
-            let title = model.text("默认窗口标题栏", "Default window title bar")
-            SettingsRow(
-                title: title,
-                detail: model.text("对之后打开的引擎窗口及跟随全局默认的应用生效。", "Applies to new engine windows and apps using the global default.")
-            ) {
-                Picker(title, selection: $nativeTitlebar) {
-                    Text(model.text("悬浮标题栏", "Floating title bar")).tag(false)
-                    Text(model.text("系统标题栏", "System title bar")).tag(true)
+        SettingsCard(model.text("默认窗口标题栏", "Default title bar")) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    titlebarChoice(native: false, title: model.text("悬浮标题栏", "Floating"))
+                    titlebarChoice(native: true, title: model.text("系统标题栏", "System"))
                 }
-                .labelsHidden()
-                .wbDropdownStyle()
-                .frame(width: 158)
-            }
+                Text(model.text("选择后自动保存，下次打开引擎窗口或跟随默认的应用时生效。单独设置过的应用可在“更多”中恢复跟随默认。",
+                                "Saved automatically for new engine windows and apps using the default. To reset an app’s override, open More in its window."))
+                    .font(.callout).foregroundStyle(WbColor.textSecondary).fixedSize(horizontal: false, vertical: true)
+            }.padding(16)
         }
+    }
+
+    private func titlebarChoice(native: Bool, title: String) -> some View {
+        let selected = nativeTitlebar == native
+        return Button { nativeTitlebar = native } label: {
+            VStack(spacing: 10) {
+                ZStack(alignment: .top) {
+                    Rectangle().fill(WbColor.accentContainer)
+                    Image(systemName: "photo").font(.title).foregroundStyle(WbColor.accentText).padding(.top, 39)
+                    HStack(spacing: 4) {
+                        ForEach(0..<3) { _ in Circle().frame(width: 6, height: 6) }
+                        Spacer()
+                        Image(systemName: "ellipsis")
+                    }
+                    .foregroundStyle(WbColor.textSecondary)
+                    .padding(.horizontal, 9).frame(height: 21)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: native ? 0 : 9))
+                    .padding(native ? 0 : 7)
+                }.frame(height: 86).clipShape(RoundedRectangle(cornerRadius: 7))
+                Label(title, systemImage: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? WbColor.accentText : WbColor.textSecondary)
+            }
+            .padding(9)
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? WbColor.accent : Color.primary.opacity(0.12), lineWidth: selected ? 2 : 1))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(title).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder private func policyStatus(_ error: String) -> some View {
@@ -576,7 +598,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var deviceSettings: some View {
-        SettingsCard {
+        SettingsCard(model.text("自动保存", "Saved automatically")) {
             if !model.devices.isEmpty {
                 let title = model.text("默认安装引擎", "Default installation engine")
                 SettingsRow(
@@ -742,13 +764,13 @@ struct SettingsView: View {
                 .frame(width: 180)
             }
         }
-        SettingsCard(model.text("全局运行策略", "Global engine policies")) {
+        SettingsCard(model.text("全局内存预算 · 手动保存", "Memory budget · Save manually")) {
             if !memoryBudgetLoaded || !budgetReadError.isEmpty {
                 policyStatus(budgetReadError)
                     .padding(16)
             } else {
                 SettingsRow(title: model.text("限制引擎总内存", "Limit total engine memory")) {
-                    Toggle(model.text("限制引擎总内存", "Limit total engine memory"), isOn: $memoryBudgetEnabled)
+                    Toggle(model.text("限制引擎总内存", "Limit total engine memory"), isOn: $memoryBudgetEnabled).disabled(saving)
                         .labelsHidden()
                         .toggleStyle(.switch)
                 }
@@ -762,23 +784,27 @@ struct SettingsView: View {
                             .textFieldStyle(WbTextFieldStyle())
                             .multilineTextAlignment(.trailing)
                             .frame(width: 60)
-                            .disabled(!memoryBudgetEnabled)
+                            .disabled(!memoryBudgetEnabled || saving)
                         Text("%")
                             .foregroundStyle(WbColor.textSecondary)
                     }
                 }
                 WbDivider().padding(.horizontal, 16)
                 HStack(spacing: 12) {
-                    if memoryBudgetValue != savedMemoryBudget {
-                        Text(model.text("内存策略有未保存的更改", "Unsaved memory policy changes"))
-                            .font(.caption)
-                            .foregroundStyle(WbColor.warning)
-                    } else if !budgetMessage.isEmpty {
-                        Text(budgetMessage)
-                            .font(.caption)
-                            .foregroundStyle(WbColor.textSecondary)
+                    let dirty = memoryBudgetValue != savedMemoryBudget
+                    if !budgetMessage.isEmpty || dirty {
+                        Text(budgetMessage.isEmpty ? model.text("尚未保存", "Unsaved changes") : budgetMessage)
+                            .font(.caption).foregroundStyle(dirty ? WbColor.warning : WbColor.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 0)
+                    if dirty, let saved = savedMemoryBudget {
+                        Button(model.text("撤销更改", "Revert")) {
+                            memoryBudgetEnabled = saved != 0
+                            memoryBudget = String(saved == 0 ? 80 : saved)
+                            budgetMessage = ""
+                        }.buttonStyle(WbPillButtonStyle()).disabled(saving)
+                    }
                     Button(model.text("保存内存策略", "Save memory policy")) {
                         guard let percent = memoryBudgetValue, !memoryBudgetEnabled || (10...100).contains(percent) else {
                             budgetMessage = model.text("内存预算必须为 10–100%。", "Memory budget must be 10–100%."); return
@@ -796,8 +822,9 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(WbPillButtonStyle(prominent: memoryBudgetValue != savedMemoryBudget))
-                    .disabled(!memoryBudgetLoaded || saving || memoryBudgetValue == savedMemoryBudget)
+                    .disabled(!memoryBudgetLoaded || saving || !dirty)
                 }
+                .onChange(of: memoryBudgetValue) { budgetMessage = "" }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }

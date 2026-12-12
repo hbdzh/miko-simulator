@@ -135,8 +135,7 @@ struct PlayerSidebarTool {
 
 struct PlayerToolsSidebar<MoreContent: View>: View {
     let groups: [[PlayerSidebarTool]]
-    let language: Int
-    @ViewBuilder var moreContent: () -> MoreContent
+    @ViewBuilder var moreContent: ([PlayerSidebarTool]) -> MoreContent
     @ObservedObject private var blur = MikoWindowBlur.shared
     @Environment(\.colorScheme) private var colorScheme
 
@@ -159,30 +158,7 @@ struct PlayerToolsSidebar<MoreContent: View>: View {
                     }
                 }
                 if layout.separateMore { separator }
-                Menu {
-                    ForEach(layout.overflow.indices, id: \.self) { index in
-                        let tool = layout.overflow[index]
-                        Button(action: tool.action) {
-                            Label(tool.active ? tool.label + t("（已开启）", " (On)", language) : tool.label,
-                                  systemImage: tool.active ? "checkmark" : tool.symbol)
-                        }
-                        .disabled(!tool.enabled)
-                    }
-                    if !layout.overflow.isEmpty { Divider() }
-                    moreContent()
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: PlayerChromeMetrics.toolGlyph, weight: .medium))
-                        .foregroundStyle(PlayerChromePalette.icon)
-                        .frame(width: PlayerChromeMetrics.toolButton, height: PlayerChromeMetrics.toolButton)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .tint(PlayerChromePalette.icon)
-                .fixedSize()
-                .frame(height: PlayerChromeMetrics.toolButton)
-                .help(t("更多", "More", language))
-                .accessibilityLabel(t("更多设备工具", "More device tools", language))
+                moreContent(layout.overflow)
             }
             .padding(.top, topPadding)
             .padding(.bottom, bottomPadding)
@@ -243,7 +219,7 @@ final class PlayerChromeState: ObservableObject {
     var togglePinAction: (() -> Void)?
     var togglePictureInPictureAction: (() -> Void)?
     var toggleFullscreenAction: (() -> Void)?
-    var showCenterAction: (() -> Void)?
+    let panelState = AvoAppChromeState()
     var toggleTitlebarAction: (() -> Void)?
 
     func beginMapping(transport: PlayerTransport) {
@@ -291,7 +267,7 @@ final class PlayerChromeState: ObservableObject {
     }
 
     func hideRevealSoon(after delay: Double = 0.35) {
-        guard reveal, revealHideWork == nil else { return }
+        guard reveal, revealHideWork == nil, !panelState.panelOpen else { return }
         let work = DispatchWorkItem { [weak self] in
             self?.reveal = false
             self?.revealHideWork = nil
@@ -411,6 +387,14 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.22), value: chrome.fullscreen ? mapping.editing : false)
         .tint(PlayerChromePalette.accent)
         .environment(\.locale, Locale(identifier: language == 0 ? "en" : "zh-Hans"))
+        .sheet(isPresented: $gamepadPanelShown) {
+            VStack(alignment: .trailing) {
+                GamepadPanel(transport: transport)
+                Button(t("完成", "Done", language)) { gamepadPanelShown = false }
+                    .keyboardShortcut(.cancelAction)
+                    .padding([.bottom, .trailing])
+            }
+        }
         .onAppear(perform: installHandlers)
         .onChange(of: transport.linkState) { state in
             if !state.isRunning {
@@ -541,7 +525,7 @@ struct ContentView: View {
                         .frame(width: 6, height: 6)
                     Text(transport.syncRole == .leader
                          ? t("同步中 · 主控", "Syncing · Leader", language)
-                         : t("同步中 · 跟随", "Syncing · Following", language))
+                         : t("同步中 · 跟随端", "Syncing · Following", language))
                         .font(.system(size: 11, weight: .medium))
                 }
                 .padding(.horizontal, 10)
@@ -639,7 +623,7 @@ struct ContentView: View {
 
     private var reconnectBlocker: String {
         if mapping.editing { return t("请先保存或取消键位编辑。", "Save or cancel the key-mapping edit first", language) }
-        if transport.recordingStateUnknown { return t("录屏状态未知，请先在设备中心确认。", "The recording state is unknown. Confirm it in the device center first.", language) }
+        if transport.recordingStateUnknown { return t("录屏状态未知，请在引擎管理中确认。", "Recording status unknown. Check it in Engine Manager.", language) }
         return t("请先停止录屏并等待保存完成。", "Stop recording and wait for it to finish saving first.", language)
     }
 
@@ -1022,7 +1006,7 @@ struct ContentView: View {
                 windowButtons
                 tool("返回", WbIcon.back, enabled: inputEnabled) { androidKey("back") }
                 PlayerToolbarActions(transport: transport, mapping: mapping, chrome: chrome)
-                floatingMenu(.full)
+                if !sidebar.visible || chrome.fullscreen { floatingMenu(.full) }
             }
             HStack(spacing: 1) {
                 windowButtons
@@ -1040,23 +1024,13 @@ struct ContentView: View {
     }
 
     private func floatingMenu(_ layout: FloatingControlsLayout) -> some View {
-        Menu {
-            PlayerMoreMenuContent(transport: transport, chrome: chrome, compact: layout == .menuOnly)
-        } label: {
-            Image(systemName: "ellipsis")
-                .frame(width: PlayerChromeMetrics.toolButton, height: PlayerChromeMetrics.toolButton)
-                .foregroundStyle(.secondary)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help(t("更多控制", "More controls", language))
-        .accessibilityLabel(t("更多控制", "More controls", language))
+        EnginePanelButton(transport: transport, chrome: chrome, compact: layout == .menuOnly,
+                          overflow: sidebar.visible && !chrome.fullscreen ? [] : nil)
     }
 
     private var sidebarColumn: some View {
-        PlayerToolsSidebar(groups: sidebarTools, language: language) {
-            PlayerMoreMenuContent(transport: transport, chrome: chrome, compact: false, includesSidebarTools: false)
+        PlayerToolsSidebar(groups: sidebarTools) { overflow in
+            EnginePanelButton(transport: transport, chrome: chrome, overflow: overflow)
         }
         .background {
             if !blur.isEnabled && (!chrome.nativeTitlebar || chrome.fullscreen) {
@@ -1064,14 +1038,7 @@ struct ContentView: View {
                     .allowsHitTesting(false)
             }
         }
-        .sheet(isPresented: $gamepadPanelShown) {
-            VStack(alignment: .trailing) {
-                GamepadPanel(transport: transport)
-                Button(t("完成", "Done", language)) { gamepadPanelShown = false }
-                    .keyboardShortcut(.cancelAction)
-                    .padding([.bottom, .trailing])
-            }
-        }
+
     }
 
     private var sidebarTools: [[PlayerSidebarTool]] {
@@ -1094,7 +1061,7 @@ struct ContentView: View {
             [
                 .videoRecording(transport.recording, language: language, enabled: running) { chrome.toggleRecordingAction?() },
                 PlayerSidebarTool(symbol: WbIcon.camera, label: t("截图", "Screenshot", language), enabled: running) { chrome.chooseScreenshotAction?() },
-                PlayerSidebarTool(symbol: WbIcon.installAPK, label: t("安装 APK", "Install APK", language), enabled: running) { chrome.chooseAPKAction?() },
+                PlayerSidebarTool(symbol: WbIcon.installAPK, label: t("安装应用", "Install Apps", language), enabled: running) { chrome.chooseAPKAction?() },
                 PlayerSidebarTool(symbol: WbIcon.folder, label: t("发送文件", "Send File", language), enabled: running) { chrome.chooseFileAction?() },
                 PlayerSidebarTool(symbol: gamepadConnected ? "gamecontroller.fill" : "gamecontroller", label: gamepadTitle,
                                   enabled: running && !gamepadConnecting, active: gamepadConnected || gamepadConnecting,
@@ -1107,10 +1074,7 @@ struct ContentView: View {
 
     private func installHandlers() {
         let gamepadShown = $gamepadPanelShown
-        chrome.showGamepadAction = { [weak chrome, weak sidebar] in
-            if sidebar?.visible == false { chrome?.toggleSidebarAction?() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { gamepadShown.wrappedValue = true }
-        }
+        chrome.showGamepadAction = { gamepadShown.wrappedValue = true }
         transport.onStatus = { message in
             noticeGeneration += 1
             let generation = noticeGeneration
@@ -1392,6 +1356,7 @@ struct KeyMappingSidePanel: View {
     @ObservedObject var chrome: PlayerChromeState
     @ObservedObject private var blur = MikoWindowBlur.shared
     @Environment(\.colorScheme) private var colorScheme
+    var standalone = false
     @State private var appliedTemplate: MappingTemplate?
     @AppStorage("miko.keymap.autoSwitch") private var globalAutoSwitch = false
 
@@ -1422,7 +1387,7 @@ struct KeyMappingSidePanel: View {
                 .frame(height: PlayerChromeMetrics.hairline)
             footer
         }
-        .frame(width: mappingConfigPanelWidth)
+        .frame(width: standalone ? nil : mappingConfigPanelWidth)
         .onAppear { transport.scriptList() }
         .background {
             if blur.isEnabled {
@@ -1623,7 +1588,7 @@ struct KeyMappingSidePanel: View {
                 VStack(spacing: 5) {
                     Image(systemName: "cursorarrow.click")
                         .font(.system(size: 20))
-                    Text(t("轻触左侧画面添加", "Click the screen to add", language))
+                    Text(t("点击游戏画面添加键位", "Click the game screen to add a key", language))
                     Text(t("支持点击、长按与方向映射", "Supports taps, holds and directional mapping", language))
                         .font(.system(size: 11))
                 }
@@ -1770,7 +1735,7 @@ struct KeyMappingSidePanel: View {
                                     .lineLimit(1).truncationMode(.tail).help(package)
                                 Button(t("解除", "Unlink", language)) {
                                     if !mapping.removeForegroundAssociation() { transport.onStatus?(mapping.associationError ?? t("无法保存应用关联", "Could not save app association", language)) }
-                                }.buttonStyle(.link)
+                                }.buttonStyle(.plain).foregroundStyle(WbColor.accentText)
                             }
                         } else {
                             HStack(spacing: 4) {
@@ -1779,7 +1744,7 @@ struct KeyMappingSidePanel: View {
                                 Button(t("绑定当前", "Link Current", language)) {
                                     if !mapping.associateForegroundWithCurrentProfile() { transport.onStatus?(mapping.associationError ?? t("无法保存应用关联", "Could not save app association", language)) }
                                 }
-                                .buttonStyle(.link)
+                                .buttonStyle(.plain).foregroundStyle(WbColor.accentText)
                                 .disabled(mapping.foregroundPackage == nil || mapping.foregroundIsLauncher != false || mapping.associationError != nil)
                                 .help(mapping.foregroundIsLauncher == true ? t("当前为系统桌面", "The home screen is in the foreground", language) : t("绑定当前前台应用", "Link the foreground app", language))
                             }
@@ -1924,15 +1889,7 @@ struct PlayerNativeTitlebarControls: View {
             }.help(t("返回", "Back", language))
             PlayerToolbarActions(transport: transport, mapping: mapping, chrome: chrome)
             if !sidebar.visible {
-                Menu {
-                    PlayerMoreMenuContent(transport: transport, chrome: chrome, compact: false)
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .frame(width: PlayerChromeMetrics.toolButton, height: PlayerChromeMetrics.toolButton).contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help(t("更多控制", "More controls", language))
-                .accessibilityLabel(t("更多控制", "More controls", language))
+                EnginePanelButton(transport: transport, chrome: chrome)
             }
             Button { chrome.toggleSidebarAction?() } label: {
                 Image(systemName: sidebar.visible ? WbIcon.hideDetails : WbIcon.showDetails)
@@ -1944,80 +1901,6 @@ struct PlayerNativeTitlebarControls: View {
         .buttonStyle(.plain)
         .font(.system(size: 13, weight: .medium))
         .foregroundStyle(.secondary)
-    }
-}
-
-private struct PlayerMoreMenuContent: View {
-    @ObservedObject var transport: PlayerTransport
-    @ObservedObject var chrome: PlayerChromeState
-    let compact: Bool
-    var includesSidebarTools = true
-    private var language: Int { transport.language }
-
-    var body: some View {
-        if compact {
-            Button(t("返回", "Back", language)) { transport.send(["type": "tool_key", "key": "back"]) }
-            Button(t("操作录制", "Operation Recordings", language)) { chrome.scripts.present(transport: transport, perform: chrome.scriptAction) }
-            Button(t("键位映射", "Key Mapping", language)) { chrome.toggleMapping(transport: transport) }
-            Button(t("同步器", "Synchronizer", language)) { transport.onOpenSyncPanel?() }
-            Divider()
-        }
-        Menu(t("画面", "Display", language)) {
-            Button(chrome.overlay ? t("隐藏调试浮层", "Hide Debug Overlay", language) : t("显示调试浮层", "Show Debug Overlay", language)) { chrome.overlay.toggle() }
-                .disabled(!transport.linkState.isRunning)
-            Button(t("画面原始像素大小", "Original Pixel Size", language)) { chrome.pixelPerfectAction?() }
-                .disabled(!transport.linkState.isRunning)
-            if let session = transport.avoSession {
-                Picker(t("画质", "Display quality", language), selection: Binding(
-                    get: { transport.windowQuality }, set: { session.setWindowQuality($0) }
-                )) {
-                    Text(t("流畅", "Smooth", language)).tag(UInt8(0))
-                    Text(t("清晰", "Sharp", language)).tag(UInt8(1))
-                    Text(t("节能", "Power saving", language)).tag(UInt8(2))
-                }.disabled(!transport.linkState.isRunning || transport.windowQualityPending)
-            }
-            ScreenTranslationMenu(model: chrome.translation, language: language)
-            AvoSharpnessMenu(language: language)
-            if includesSidebarTools {
-                Button(t("截图", "Screenshot", language)) { chrome.chooseScreenshotAction?() }
-                let recording = PlayerSidebarTool.videoRecording(transport.recording, language: language,
-                                                                 enabled: transport.linkState.isRunning) { chrome.toggleRecordingAction?() }
-                Button(recording.label, systemImage: recording.symbol, action: recording.action)
-                    .disabled(!recording.enabled)
-            }
-        }
-        Menu(t("游戏与输入", "Game & Input", language)) {
-            if includesSidebarTools {
-                Button(t("游戏手柄", "Game Controllers", language)) { chrome.showGamepadAction?() }
-            }
-            Button(t("管理录制…", "Manage Recordings…", language)) { chrome.scripts.present(transport: transport, perform: chrome.scriptAction) }
-            Button(t("开始操作录制", "Start Operation Recording", language)) { transport.scriptRecordStart() }
-                .disabled(transport.scriptRecording != .idle || transport.scriptPlaybackActive || transport.syncFollowerLocked)
-            Button(t("停止并保存操作录制", "Stop and Save Operation Recording", language)) { transport.scriptRecordStop(name: PlayerScriptFormat.suggestedRecordingName(language: language)) }
-                .disabled(transport.scriptRecording == .idle || transport.scriptRecordFinishing)
-        }
-        if includesSidebarTools {
-            Menu(t("文件", "Files", language)) {
-                Button(t("安装 APK", "Install APK", language)) { chrome.chooseAPKAction?() }
-                Button(t("发送文件", "Send File", language)) { chrome.chooseFileAction?() }
-            }
-        }
-        Menu(t("此引擎", "This Engine", language)) {
-            Button(transport.outputMuted ? t("取消引擎静音", "Unmute Engine", language) : t("静音此引擎", "Mute This Engine", language)) {
-                transport.onSetOutputMute?(!transport.outputMuted)
-            }.disabled(transport.outputMuteBusy).onAppear { transport.onRefreshOutputMute?() }
-            if let action = transport.onAdvanced { Button(t("引擎工具箱", "Engine Toolbox", language), action: action) }
-            if let action = transport.onOpenDeviceSettings { Button(t("引擎设置", "Engine Settings", language), action: action) }
-        }
-        Divider()
-        Menu(t("窗口", "Window", language)) {
-            Button(chrome.pictureInPicture ? t("退出画中画", "Exit Picture in Picture", language) : t("进入画中画", "Enter Picture in Picture", language)) { chrome.togglePictureInPictureAction?() }
-                .disabled(chrome.fullscreen || transport.mapping.editing)
-            Button(t("切换全屏", "Toggle Full Screen", language)) { chrome.toggleFullscreenAction?() }
-            Button(t("切换窗口置顶", "Toggle Keep on Top", language)) { chrome.togglePinAction?() }
-            Button(chrome.nativeTitlebar ? t("使用悬浮标题栏", "Use Floating Title Bar", language) : t("使用系统标题栏", "Use System Title Bar", language)) { chrome.toggleTitlebarAction?() }.disabled(chrome.fullscreen)
-        }
-        Button(t("打开应用中心", "Open App Center", language)) { chrome.showCenterAction?() }
     }
 }
 
@@ -2043,13 +1926,6 @@ struct PlayerToolbarActions: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Button { chrome.scripts.present(transport: transport, perform: chrome.scriptAction) } label: {
-                Image(systemName: "list.bullet.rectangle.portrait")
-                    .frame(width: PlayerChromeMetrics.toolButton, height: PlayerChromeMetrics.toolButton).contentShape(Rectangle())
-            }
-            .disabled(!transport.linkState.isRunning)
-            .help(t("操作录制", "Operation Recordings", language))
-            .accessibilityLabel(t("操作录制", "Operation Recordings", language))
             Button { chrome.toggleMapping(transport: transport) } label: {
                 Image(systemName: mapping.editing ? "keyboard.fill" : WbIcon.keyboard)
                     .frame(width: PlayerChromeMetrics.toolButton, height: PlayerChromeMetrics.toolButton).contentShape(Rectangle())
@@ -2099,8 +1975,10 @@ struct PlayerToolbarActions: View {
                     )
             }
             .disabled(!transport.linkState.isRunning)
-            .help(t("同步器", "Synchronizer", language))
-            .accessibilityLabel(t("同步器", "Synchronizer", language))
+            .help(transport.syncButtonTitle)
+            .accessibilityLabel(transport.syncButtonTitle)
+            EnginePanelButton(transport: transport, chrome: chrome, recording: true)
+                .disabled(!transport.linkState.isRunning)
         }
         .buttonStyle(.plain)
         .font(.system(size: 13, weight: .medium))

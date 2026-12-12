@@ -139,19 +139,53 @@ enum AvoAppShortcuts {
     }
 }
 
+private final class AvoAppContentView: NSView {
+    weak var inputView: NSView?
+    weak var sidebarView: NSView?
+    var showsSidebar = false { didSet { needsLayout = true } }
+
+    override func layout() {
+        super.layout()
+        let side = showsSidebar ? WbLayout.windowDeviceToolbarWidth : 0
+        inputView?.frame = NSRect(x: 0, y: 0, width: max(0, bounds.width - side), height: bounds.height)
+        sidebarView?.frame = NSRect(x: max(0, bounds.width - side), y: 0, width: side, height: bounds.height)
+    }
+}
+
 private final class AvoAppInputView: NSView, NSTextInputClient {
+    weak var videoView: NSView?
+    weak var controlsView: NSView?
     var onText: ((String) -> Void)?
+    var onASCIIKey: ((UInt16, String, NSEvent.ModifierFlags) -> Void)?
     var onDrop: ((URL) -> Void)?
     var pointerMoved: ((CGFloat) -> Void)?
+    var pendingKey: (keyCode: UInt16, key: String, modifiers: NSEvent.ModifierFlags)?
     private var marked = NSAttributedString(string: "")
     private var markedSelection = NSRange(location: 0, length: 0)
     private let composition = NSTextField(labelWithString: "")
     override var acceptsFirstResponder: Bool { true }
+    override func resignFirstResponder() -> Bool {
+        clearComposition()
+        return super.resignFirstResponder()
+    }
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         registerForDraggedTypes([.fileURL])
     }
     required init?(coder: NSCoder) { nil }
+    override func layout() {
+        super.layout()
+        videoView?.frame = bounds
+        if let controlsView {
+            let maxW = max(0, bounds.width - 4)
+            let size = controlsView.fittingSize
+            let width = min(size.width, maxW)
+            let height = size.height
+            controlsView.frame = NSRect(x: round((bounds.width - width) / 2),
+                                        y: max(0, bounds.height - 7 - height),
+                                        width: width, height: height)
+        }
+    }
     override func updateTrackingAreas() {
         trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited], owner: self))
@@ -169,13 +203,24 @@ private final class AvoAppInputView: NSView, NSTextInputClient {
     }
     func insertText(_ string: Any, replacementRange: NSRange) {
         let value = (string as? NSAttributedString)?.string ?? (string as? String ?? "")
-        marked = NSAttributedString(string: "")
-        composition.removeFromSuperview()
-        if !value.isEmpty { onText?(value) }
+        let pending = pendingKey
+        pendingKey = nil
+        let wasMarked = marked.length > 0
+        clearComposition()
+        if !wasMarked, let pending, value.unicodeScalars.count == 1, let scalar = value.unicodeScalars.first, scalar.isASCII, let onASCIIKey {
+            onASCIIKey(pending.keyCode, pending.key, pending.modifiers)
+        } else if !value.isEmpty {
+            onText?(value)
+        }
     }
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        pendingKey = nil
         marked = (string as? NSAttributedString) ?? NSAttributedString(string: string as? String ?? "")
         markedSelection = selectedRange
+        guard marked.length > 0 else {
+            composition.removeFromSuperview()
+            return
+        }
         composition.stringValue = marked.string
         composition.font = .systemFont(ofSize: 16)
         composition.textColor = .labelColor
@@ -185,7 +230,15 @@ private final class AvoAppInputView: NSView, NSTextInputClient {
         composition.frame.origin = NSPoint(x: 12, y: 12)
         if composition.superview == nil { addSubview(composition, positioned: .above, relativeTo: nil) }
     }
-    func unmarkText() { marked = NSAttributedString(string: ""); composition.removeFromSuperview() }
+    func unmarkText() {
+        pendingKey = nil
+        clearComposition()
+    }
+    func clearComposition() {
+        marked = NSAttributedString(string: "")
+        markedSelection = NSRange(location: 0, length: 0)
+        composition.removeFromSuperview()
+    }
     func selectedRange() -> NSRange { hasMarkedText() ? markedSelection : NSRange(location: NSNotFound, length: 0) }
     func markedRange() -> NSRange { hasMarkedText() ? NSRange(location: 0, length: marked.length) : NSRange(location: NSNotFound, length: 0) }
     func hasMarkedText() -> Bool { marked.length > 0 }
@@ -238,7 +291,10 @@ private final class AvoRemoteAppHost {
     let digest: String
     var app: AndroidApp
     var runningApplication: NSRunningApplication?
+    var scriptBusy = false
     var ready = false
+    var recording = false
+    var layout: (NSRect, DeviceWindowLayoutSpec)?
 
     init(key: AvoAppWindowKey, digest: String, app: AndroidApp, runningApplication: NSRunningApplication?) {
         self.key = key
@@ -249,6 +305,7 @@ private final class AvoRemoteAppHost {
 }
 
 final class AvoAppWindows: ObservableObject {
+    weak var hostedWindow: AvoAppWindow?
     private weak var model: CenterModel?
     @Published private var windows: [AvoAppWindowKey: AvoAppWindow] = [:]
     @Published private var remoteHosts: [AvoAppWindowKey: AvoRemoteAppHost] = [:]
@@ -266,6 +323,8 @@ final class AvoAppWindows: ObservableObject {
     private var catalogUpdates: AnyCancellable?
     private var hostObservers: [NSObjectProtocol] = []
     private var hostPollTimer: Timer?
+    private var pendingClose: (keys: Set<AvoAppWindowKey>, resume: () -> Void)?
+    private var closeTimeout: Timer?
 
     private var usesIndependentHosts: Bool {
         Bundle.main.bundleIdentifier != nil && model?.usesCenterFixture != true
@@ -295,6 +354,30 @@ final class AvoAppWindows: ObservableObject {
         let home = AvoAppHostNotification.resolveHomeKey()
         let distributed = DistributedNotificationCenter.default()
         hostObservers = [
+            distributed.addObserver(forName: AvoAppHostNotification.state, object: home, queue: .main) { [weak self] note in
+                guard let self, let info = note.userInfo, let device = info["device"] as? String,
+                      let package = info["package"] as? String, let pid = info["pid"] as? Int,
+                      let process = pid_t(exactly: pid), let running = NSRunningApplication(processIdentifier: process) else { return }
+                let key = AvoAppWindowKey(device: device, package: package)
+                let digest = AvoAppHostNotification.digest(home: home, device: device, package: package)
+                guard running.bundleIdentifier == "ly.miko.Miko.app." + digest else { return }
+                let app = AndroidApp(package: package, name: info["name"] as? String ?? package, icon: nil)
+                let host = self.remoteHosts[key] ?? AvoRemoteAppHost(key: key, digest: digest, app: app, runningApplication: running)
+                host.scriptBusy = info["scriptBusy"] as? Bool == true
+                host.recording = info["recording"] as? Bool == true
+                host.layout = nil
+                if let values = info["layout"] as? [Double], values.count == 4,
+                   values.allSatisfy({ $0.isFinite && $0 >= 0 }), values[0] > 0, let screen = info["screen"] as? String {
+                    host.layout = (NSRectFromString(screen), DeviceWindowLayoutSpec(aspect: values[0], side: values[1],
+                        decorations: values[2], minimumHeight: values[3]))
+                }
+                self.remoteHosts[key] = host
+            },
+            distributed.addObserver(forName: AvoAppHostNotification.closeBlocked, object: home, queue: .main) { [weak self] note in
+                guard let self, let device = note.userInfo?["device"] as? String, let package = note.userInfo?["package"] as? String,
+                      self.pendingClose?.keys.contains(.init(device: device, package: package)) == true else { return }
+                self.cancelRemoteClose()
+            },
             distributed.addObserver(forName: AvoAppHostNotification.ready, object: home, queue: .main) { [weak self] note in
                 guard let self,
                       let device = note.userInfo?["device"] as? String,
@@ -318,6 +401,12 @@ final class AvoAppWindows: ObservableObject {
                 self.opening.remove(key)
                 self.finishLaunchHUD(key: key)
                 if self.remoteHosts.removeValue(forKey: key) != nil {
+                    self.pendingClose?.keys.remove(key)
+                    if let pending = self.pendingClose, pending.keys.isEmpty {
+                        self.pendingClose = nil
+                        self.closeTimeout?.invalidate()
+                        DispatchQueue.main.async(execute: pending.resume)
+                    }
                     if let session = self.model?.syncHub.session,
                        session.leader == device || session.followers.contains(where: { $0.device == device }) {
                         self.followerStates[key] = .closed
@@ -325,6 +414,7 @@ final class AvoAppWindows: ObservableObject {
                 }
             },
         ]
+        distributed.postNotificationName(AvoAppHostNotification.report, object: home, userInfo: nil, deliverImmediately: true)
         hostPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self, !self.remoteHosts.isEmpty else { return }
             let stale = self.remoteHosts.filter { $0.value.runningApplication?.isTerminated == true }.map(\.key)
@@ -355,6 +445,7 @@ final class AvoAppWindows: ObservableObject {
             self?.syncLaunchHUD(immediate: true)
         }
         center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            self?.model?.reloadAppTitlebarStyles()
             self?.syncLaunchHUD(immediate: false)
         }
         catalogUpdates = model.$lastInstalledApps
@@ -376,9 +467,30 @@ final class AvoAppWindows: ObservableObject {
             }
     }
 
-    func stopRecording(device: String) -> Bool {
-        for (key, window) in windows where key.device == device && window.stopRecordingIfActive() { return true }
-        return false
+    func hasActiveScript(device: String) -> Bool {
+        remoteHosts.values.contains { $0.key.device == device && $0.scriptBusy }
+            || windows.contains { $0.key.device == device && $0.value.scriptBusy }
+    }
+
+    func recordingApps(device: String) -> [String] {
+        let remote = remoteHosts.values.filter { $0.key.device == device && $0.recording }.map { $0.app.name }
+        return remote + windows.filter { $0.key.device == device && $0.value.recordingVideo }.map { $0.value.app.name }
+    }
+
+    func visitRemoteLayouts(_ visit: (NSScreen?, DeviceWindowLayoutSpec?, @escaping (CGRect) -> Void) -> Void) {
+        for host in remoteHosts.values.sorted(by: { $0.digest < $1.digest }) {
+            let screen = NSScreen.screens.first { $0.frame == host.layout?.0 }
+            visit(screen, host.layout?.1) { frame in
+                DistributedNotificationCenter.default().postNotificationName(AvoAppHostNotification.arrange,
+                    object: host.digest, userInfo: ["frame": NSStringFromRect(frame)], deliverImmediately: true)
+            }
+        }
+    }
+
+    func openAppNames(device: String, excluding package: String?) -> [String] {
+        let local = windows.filter { $0.key.device == device && $0.key.package != package }.map { $0.value.app.name }
+        let remote = remoteHosts.filter { $0.key.device == device && $0.key.package != package }.map { $0.value.app.name }
+        return (local + remote).sorted()
     }
 
     func hasWindow(device: String) -> Bool {
@@ -395,7 +507,7 @@ final class AvoAppWindows: ObservableObject {
         windows.values.sorted { $0.window.windowNumber < $1.window.windowNumber }.map { ($0.window, $0.gridLayoutSpec) }
     }
     var hasWindows: Bool { !windows.isEmpty || !remoteHosts.isEmpty }
-    var hasBlockingWindows: Bool { !windows.isEmpty }
+    var hasBlockingWindows: Bool { hasWindows || !opening.isEmpty }
 
     func setBadge(device: String, package: String, count: Int) {
         let key = AvoAppWindowKey(device: device, package: package)
@@ -408,10 +520,12 @@ final class AvoAppWindows: ObservableObject {
     }
 
     func receivePlayback(_ data: [String: Any]) {
+        hostedWindow?.receivePlayback(data)
         for window in windows.values { window.receivePlayback(data) }
     }
 
     func receiveGamepadFeedback(device: String, boot: String, vibrating: Bool) {
+        hostedWindow?.receiveGamepadFeedback(device: device, boot: boot, vibrating: vibrating)
         for window in windows.values { window.receiveGamepadFeedback(device: device, boot: boot, vibrating: vibrating) }
     }
 
@@ -726,7 +840,7 @@ final class AvoAppWindows: ObservableObject {
                                 model.showError(error)
                                 return
                             }
-                            let host = AvoRemoteAppHost(key: key, digest: digest, app: app, runningApplication: runningApp)
+                            let host = self.remoteHosts[key] ?? AvoRemoteAppHost(key: key, digest: digest, app: app, runningApplication: runningApp)
                             self.remoteHosts[key] = host
                             self.followerStates.removeValue(forKey: key)
                             model.rememberOpenedApp(app, device: key.device)
@@ -770,26 +884,38 @@ final class AvoAppWindows: ObservableObject {
         windows.contains { $0.key.device == device && $0.value.needsAttentionBeforeStop }
     }
 
-    func close(device: String) -> Bool {
-        let home = AvoAppHostNotification.resolveHomeKey()
-        if remoteHosts.keys.contains(where: { $0.device == device }) {
-            DistributedNotificationCenter.default().postNotificationName(
-                AvoAppHostNotification.close, object: home, userInfo: ["device": device], deliverImmediately: true)
-            for key in Array(remoteHosts.keys) where key.device == device {
-                remoteHosts.removeValue(forKey: key)
-            }
+    // Leave hosts registered until their windows actually close. A refusal or timeout cancels the operation.
+    func waitForAppWindows(devices: Set<String>? = nil, resume: @escaping () -> Void) -> Bool {
+        let matches: (AvoAppWindowKey) -> Bool = { devices?.contains($0.device) ?? true }
+        if opening.contains(where: matches) {
+            model?.showError(model?.text("请等待应用窗口启动完成。", "Wait for app windows to finish opening.") ?? "")
+            return true
         }
+        let keys = Set(remoteHosts.keys.filter(matches))
+        guard !keys.isEmpty else { return false }
+        guard pendingClose == nil else { return true }
+        pendingClose = (keys, resume)
+        closeTimeout = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self] _ in self?.cancelRemoteClose() }
+        DistributedNotificationCenter.default().postNotificationName(AvoAppHostNotification.close,
+            object: AvoAppHostNotification.resolveHomeKey(), userInfo: ["devices": Array(Set(keys.map(\.device)))],
+            deliverImmediately: true)
+        return true
+    }
+
+    private func cancelRemoteClose() {
+        closeTimeout?.invalidate()
+        pendingClose = nil
+        guard let model else { return }
+        model.showError(model.text("操作已取消。请先处理独立窗口中的录制、编辑或对话框。", "Operation cancelled. Resolve recordings, edits or dialogs in app windows first."))
+    }
+
+    func close(device: String) -> Bool {
+        guard !remoteHosts.keys.contains(where: { $0.device == device }) else { return false }
         for (key, window) in Array(windows) where key.device == device { window.window.performClose(nil) }
         return !windows.keys.contains { $0.device == device }
     }
 
     func closeForQuit() -> Bool {
-        let home = AvoAppHostNotification.resolveHomeKey()
-        if !remoteHosts.isEmpty {
-            DistributedNotificationCenter.default().postNotificationName(
-                AvoAppHostNotification.close, object: home, userInfo: nil, deliverImmediately: true)
-            remoteHosts.removeAll()
-        }
         for window in Array(windows.values) { window.window.performClose(nil) }
         return windows.isEmpty
     }
@@ -932,21 +1058,20 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
     private var display: AvoAppDisplay
     private let device: String
     private let input = AvoAppInputView(frame: .zero)
-    private let content = NSView()
-    private var inputTrailing: NSLayoutConstraint?
+    private let content = AvoAppContentView()
     private var sidebarView: NSView?
     private var sidebarShown = false
     private var recordingStatusView: NSView?
     private var closeRecordingProgress: NSAlert?
     private var closingWithRecording = false
 
-    private var resizeWork: DispatchWorkItem?
-    private var resizing = false
     private var liveResizing = false
-    private var presentedFirstFrame = false
-    private var lastCommittedPixelSize: (width: Int, height: Int)
-    private var lastObservedContentSize = NSSize.zero
-    private var syncLocked: Bool { mappingTransport.syncRole != .off }
+    private var resizeStartSize: NSSize?
+    private var nativeControlsWidth: CGFloat {
+        if chrome.pictureInPicture { return ceil(PlayerChromeMetrics.toolButton) }
+        let buttons: CGFloat = chrome.sidebarVisible ? 4 : 5
+        return ceil(buttons * PlayerChromeMetrics.toolButton + WbLayout.windowDeviceToolbarWidth)
+    }
 
     var menuSidebarVisible: Bool? {
         guard !chrome.pictureInPicture, !window.styleMask.contains(.fullScreen) else { return nil }
@@ -958,9 +1083,13 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         chrome.sidebarVisible.toggle()
         updateSidebar(controls: nil)
     }
+    var menuControlsVisible: Bool? { chrome.pictureInPicture ? nil : !chrome.controlsHidden }
+
     func toggleControlsFromMenu() {
-        if let floatingControls { floatingControls.isHidden.toggle() }
-        else if let titlebarControls { titlebarControls.view.isHidden.toggle() }
+        guard menuControlsVisible != nil else { return }
+        chrome.controlsHidden.toggle()
+        floatingControls?.isHidden = chrome.controlsHidden
+        titlebarControls?.view.isHidden = chrome.controlsHidden
     }
 
     private var videoAspect: CGFloat = 1
@@ -969,12 +1098,13 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
     private let mappingScreen = ScreenView(frame: .zero)
     private var gamepadSession: AvoPlayerSession?
     private var audioTap: AvoAudioTap?
-    private var mappingPanel: NSPanel?
+    private var mappingPanel: NSWindow?
     private var gamepadPanel: NSPanel?
     private var gamepadPanelClose: AnyCancellable?
     private let scripts = PlayerScriptsCoordinator()
     private var languageUpdates: AnyCancellable?
     private var mappingUpdates: AnyCancellable?
+    private var scriptActivity: AnyCancellable?
     private var playbackUpdates: AnyCancellable?
     private var syncUpdates: AnyCancellable?
     private var catalogUpdates: AnyCancellable?
@@ -989,6 +1119,8 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
     private var nativeTitlebar = false
     private var pictureRestore: (frame: NSRect, level: NSWindow.Level, behavior: NSWindow.CollectionBehavior)?
     private var poll: Timer?
+    private var displayRefreshPending = false
+    private var audioRefreshPending = false
     private var eventMonitor: Any?
     private var touching = false
     private var pinchState: (centerX: Double, centerY: Double, separation: Double)?
@@ -996,6 +1128,10 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
     private var queuedInputs: [(params: [String: Any], drag: Bool)] = []
     var onClose: (() -> Void)?
     var onDisplayClosed: (() -> Void)?
+    var onStateChange: (() -> Void)?
+    var scriptBusy: Bool { mappingTransport.scriptRecording != .idle || mappingTransport.scriptPlaybackActive }
+    var recordingVideo: Bool { chrome.recording }
+    func windowDidChangeScreen(_ notification: Notification) { onStateChange?() }
     var mappingWhenFocused = false
 
     init(app: AndroidApp, display: AvoAppDisplay, device: String, model: CenterModel,
@@ -1008,11 +1144,19 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         self.model = model
         self.standaloneHost = standaloneHost
         self.onConsoleAction = onConsoleAction
-        self.lastCommittedPixelSize = (display.width, display.height)
+        let initialNative: Bool
+        switch model.appTitlebarStyles[app.package] {
+        case "system": initialNative = true
+        case "floating": initialNative = false
+        default: initialNative = model.titlebarDefaults.bool(forKey: "playerNativeTitlebar")
+        }
+        let initialSide = initialNative ? WbLayout.windowDeviceToolbarWidth : 0
+        let initialDecorations = initialNative ? WbLayout.windowDeviceToolbarWidth : 0
         let aspect = CGFloat(display.width) / CGFloat(display.height)
         videoAspect = aspect
-        let size = GameWindowDefaultSize.content(visible: NSScreen.main?.visibleFrame, aspect: aspect, side: 0, decorations: 28)
-        window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+        let contentSize = GameWindowDefaultSize.content(visible: NSScreen.main?.visibleFrame, aspect: aspect, side: initialSide, decorations: initialDecorations)
+        let windowSize = NSSize(width: contentSize.width, height: contentSize.height + initialDecorations)
+        window = NSWindow(contentRect: NSRect(origin: .zero, size: windowSize),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
@@ -1023,25 +1167,25 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         let title = multipleDevices ? "\(app.name) — \(deviceName)" : app.name
         window.title = title
         window.isReleasedWhenClosed = false
+        content.frame = NSRect(x: 0, y: 0, width: windowSize.width, height: max(0, windowSize.height - initialDecorations))
+        content.wantsLayer = true
+        content.layer?.cornerCurve = .continuous
+        content.layer?.masksToBounds = true
         let background = PlayerWindowBackgroundView()
         background.install(content: content, title: title)
         window.contentView = background
-        input.translatesAutoresizingMaskIntoConstraints = false
+        input.frame = content.bounds
+        content.inputView = input
         content.addSubview(input)
-        let trailing = input.trailingAnchor.constraint(equalTo: content.trailingAnchor)
-        inputTrailing = trailing
-        NSLayoutConstraint.activate([input.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                                     input.topAnchor.constraint(equalTo: content.topAnchor),
-                                     input.bottomAnchor.constraint(equalTo: content.bottomAnchor), trailing])
-        video.translatesAutoresizingMaskIntoConstraints = false
+        video.frame = input.bounds
+        video.autoresizingMask = [.width, .height]
+        input.videoView = video
         input.addSubview(video)
-        NSLayoutConstraint.activate([
-            video.leadingAnchor.constraint(equalTo: input.leadingAnchor), video.trailingAnchor.constraint(equalTo: input.trailingAnchor),
-            video.topAnchor.constraint(equalTo: input.topAnchor), video.bottomAnchor.constraint(equalTo: input.bottomAnchor)
-        ])
         languageUpdates = model.$language.sink { [weak self] language in
             self?.mappingTransport.language = language
             self?.translation.language = language
+            self?.mappingPanel?.title = t("键位映射", "Key Mapping", language)
+            self?.gamepadPanel?.title = t("游戏手柄", "Game Controllers", language)
         }
         mappingTransport.prepareStreaming(device: device, width: display.width, height: display.height, executable: "")
         mappingTransport.avoFrameSize(NSSize(width: display.width, height: display.height))
@@ -1051,20 +1195,24 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             mappingTransport.mapping.updateForeground(app.package) { }
         }
         mappingTransport.inputObserver = { [weak self] message in self?.sendMappingInput(message) }
-        mappingTransport.onReleasePlayerInput = { [weak self] in self?.mappingScreen.releaseHeldInputs() }
+        mappingTransport.onReleasePlayerInput = { [weak self] in self?.releaseWindowInput() }
         mappingTransport.onGamepadEvent = { [weak self] event in self?.mappingScreen.receiveGamepadEvent(event) }
         mappingTransport.onGamepadReset = { [weak self] in self?.mappingScreen.resetGamepadPhysicalState() }
         mappingTransport.onStatus = { [weak self] text in
             guard let self, !text.isEmpty else { return }
-            if self.closingWithRecording, self.mappingTransport.scriptRecording == .idle {
-                if let error = self.mappingTransport.scriptError { self.finishCloseRecording(error: error) }
-                else { self.continueClosingWithRecording() }
-            } else { self.model?.showError(text) }
+            if self.closingWithRecording, let error = self.mappingTransport.scriptError, !self.mappingTransport.scriptRecordFinishing {
+                self.finishCloseRecording(error: error)
+            } else if self.closingWithRecording, self.mappingTransport.scriptRecording == .idle {
+                self.continueClosingWithRecording()
+            } else {
+                self.model?.showToast(text, tone: self.mappingTransport.scriptError == text ? .negative : .positive)
+            }
         }
         mappingScreen.transport = mappingTransport
         let gamepad = try AvoPlayerSession(model: model, transport: mappingTransport, name: device, width: display.width, height: display.height)
         gamepad.isGamepadWindowActive = { [weak self] in
-            self?.window.isKeyWindow == true || self?.mappingPanel?.isKeyWindow == true || self?.gamepadPanel?.isKeyWindow == true
+            guard let self, !self.chrome.rotating else { return false }
+            return self.window.isKeyWindow || self.mappingPanel?.isKeyWindow == true || self.gamepadPanel?.isKeyWindow == true
         }
         gamepad.startGamepadForAppWindow(boot: display.boot_id, window: window, target: display.target)
         gamepadSession = gamepad
@@ -1092,6 +1240,9 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
                 panel.orderOut(nil)
             }
         }
+        scriptActivity = mappingTransport.$scriptRecording.combineLatest(mappingTransport.$scriptPlayback)
+            .map { $0 != .idle || $1 != .idle }.removeDuplicates()
+            .receive(on: RunLoop.main).sink { [weak self] _ in self?.onStateChange?() }
         playbackUpdates = mappingTransport.$scriptPlayback.sink { [weak self] state in
             self?.mappingScreen.setScriptPlaybackBlocked(state != .idle)
         }
@@ -1099,39 +1250,54 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             guard let self else { return }
             let follower = session?.followers.contains(where: { $0.device == self.device }) == true
             let role: PlayerSyncRole = follower ? .follower : session?.leader == self.device ? .leader : .off
-            self.mappingTransport.syncRole = role
             let locked = follower && (session?.options.lock_followers ?? true)
+            if self.mappingTransport.syncRole != role || (locked && !self.mappingTransport.syncFollowerLocked) {
+                self.releaseWindowInput()
+            }
+            self.mappingTransport.syncRole = role
             self.mappingTransport.syncFollowerLocked = locked
             self.mappingScreen.setSyncState(role: role, locked: locked)
             self.applyAspectPolicy()
         }
         input.onText = { [weak self] in self?.sendText($0) }
+        input.onASCIIKey = { [weak self] code, key, modifiers in
+            guard let self else { return }
+            if let android = self.androidKey(key) {
+                self.pressedKeys[code] = key
+                self.enqueue(["key": android, "key_name": key, "key_down": true, "key_meta": self.androidMeta(modifiers)])
+            } else {
+                self.sendText(key)
+            }
+        }
         input.onDrop = { [weak self] url in
             guard let self else { return }
-            if PlayerDrop.isPackage(url) { self.model?.installAppPackages([url], preferredDevice: self.device) }
-            else { self.model?.operation("file.push", id: self.device, params: ["local": url.path]) }
+            PlayerDrop.handleDrop(url, in: self.window, language: self.mappingTransport.language, install: {
+                self.model?.installAppPackages([url], preferredDevice: self.device, presentingWindow: self.window)
+            }, push: {
+                self.model?.sendToEngine(url, device: self.device)
+            })
         }
-        input.pointerMoved = { [weak self] distance in self?.floatingControls?.isHidden = distance > 52 }
+        input.pointerMoved = { [weak self] distance in
+            guard let self else { return }
+            self.floatingControls?.isHidden = !self.chrome.pictureInPicture && (self.chrome.controlsHidden || (distance > 52 && !self.chrome.panelOpen))
+        }
         window.acceptsMouseMovedEvents = true
-        switch model.appTitlebarStyles[app.package] {
-        case "system": nativeTitlebar = true
-        case "floating": nativeTitlebar = false
-        default: nativeTitlebar = UserDefaults.standard.bool(forKey: "playerNativeTitlebar")
-        }
-        chrome.sidebarVisible = nativeTitlebar
+        nativeTitlebar = initialNative
+        chrome.sidebarVisible = initialNative
+        window.center()
         applyTitlebarStyle()
         applyAspectPolicy()
-        lastObservedContentSize = input.bounds.size
         window.center()
         video.onDisplaySize = { [weak self] size in
             guard let self, size.height > 0 else { return }
             let aspect = size.width / size.height
             let changedOrientation = (aspect > 1) != (self.videoAspect > 1)
             self.videoAspect = aspect
+            self.onStateChange?()
             self.applyAspectPolicy()
             self.mappingTransport.avoFrameSize(size)
             self.mappingScreen.setAvoGeometry(size, rotation: Int(self.display.rotation ?? 0))
-            if changedOrientation, (self.syncLocked || self.chrome.rotating), let spec = self.gridLayoutSpec {
+            if changedOrientation, let spec = self.gridLayoutSpec {
                 let old = self.window.frame
                 let visible = (self.window.screen ?? NSScreen.main)?.visibleFrame ?? old
                 let width = min(old.height - spec.decorations, visible.width - spec.side, (visible.height - spec.decorations) * aspect)
@@ -1144,10 +1310,10 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         video.useFrame(named: display.frame.shm_name, rotation: display.rotation ?? 0)
         video.onFramePresented = { [weak self] width, height, rotation in
             guard let self else { return }
-            self.presentedFirstFrame = true
             self.mappingTransport.avoFramePresented(width: width, height: height, rotation: rotation)
         }
         poll = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
+        refreshAudioTap()
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel, .magnify]) {
             [weak self] event in
             guard let self, event.window === self.window else { return event }
@@ -1167,26 +1333,29 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
                 self.releaseTouch()
                 return nil
             }
-            if event.type != .keyDown && event.type != .keyUp && event.type != .flagsChanged,
-               !self.input.bounds.contains(self.input.convert(event.locationInWindow, from: nil)) {
-                if event.type == .leftMouseUp, !self.mappingScreen.isHidden {
-                    self.mappingScreen.mouseUp(with: event)
+            if event.type == .magnify, self.pinchState != nil, event.phase == .ended || event.phase == .cancelled {
+                self.releasePinch()
+                return nil
+            }
+            if event.type != .keyDown && event.type != .keyUp && event.type != .flagsChanged {
+                if self.liveResizing { return event }
+                let hit = self.window.contentView?.superview?.hitTest(event.locationInWindow)
+                let overControls = hit?.isDescendant(of: translationOverlay) == true ||
+                    self.recordingStatusView.map { hit?.isDescendant(of: $0) == true } == true ||
+                    self.floatingControls.map { hit?.isDescendant(of: $0) == true } == true
+                if hit?.isDescendant(of: self.input) != true || overControls {
+                    if event.type == .leftMouseUp, !self.mappingScreen.isHidden {
+                        self.mappingScreen.mouseUp(with: event)
+                    }
+                    return event
                 }
-                return event
+                if event.type == .mouseMoved { self.input.mouseMoved(with: event); return event }
             }
-            if event.type == .mouseMoved { self.input.mouseMoved(with: event); return event }
-            if event.type == .leftMouseDown || event.type == .leftMouseUp || event.type == .leftMouseDragged,
-               let controls = self.recordingStatusView,
-               controls.bounds.contains(controls.convert(event.locationInWindow, from: nil)) {
-                return event
-            }
-            if self.mappingTransport.syncFollowerLocked {
-                if let bar = self.floatingControls, !bar.isHidden, bar.frame.contains(self.input.convert(event.locationInWindow, from: nil)), event.type != .keyDown, event.type != .keyUp { return event }
+            if self.mappingTransport.syncFollowerLocked || self.mappingTransport.scriptPlaybackActive || self.chrome.rotating {
                 if event.type == .keyDown && event.modifierFlags.contains(.command) { return event }
                 return nil
             }
             if let model = self.model, !model.avoAppWindows.followersReady(device: self.device, package: self.app.package) {
-                if let bar = self.floatingControls, !bar.isHidden, bar.frame.contains(self.input.convert(event.locationInWindow, from: nil)), event.type != .keyDown, event.type != .keyUp { return event }
                 if event.type == .keyDown && event.modifierFlags.contains(.command) { return event }
                 if !self.waitingSyncNotice {
                     self.waitingSyncNotice = true
@@ -1195,9 +1364,10 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
                 return nil
             }
             self.waitingSyncNotice = false
-            if event.type == .keyDown, self.handleEditingShortcut(event) { return nil }
+            if event.type == .keyDown, event.modifierFlags.contains(.command) {
+                return self.handleEditingShortcut(event) ? nil : event
+            }
             if !self.mappingScreen.isHidden {
-                if let bar = self.floatingControls, !bar.isHidden, bar.frame.contains(self.input.convert(event.locationInWindow, from: nil)), event.type != .keyDown, event.type != .keyUp { return event }
                 switch event.type {
                 case .keyDown: self.mappingScreen.keyDown(with: event); return nil
                 case .keyUp: self.mappingScreen.keyUp(with: event); return nil
@@ -1227,69 +1397,33 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
     }
 
     private func applyAspectPolicy() {
-        let lockRatio = chrome.pictureInPicture || syncLocked
-        window.contentAspectRatio = (lockRatio && !nativeTitlebar && !sidebarShown)
-            ? NSSize(width: videoAspect, height: 1) : .zero
-        if syncLocked {
-            resizeWork?.cancel()
-            resizeWork = nil
-        }
+        window.contentAspectRatio = .zero
     }
 
-    private func scheduleResize(delay: TimeInterval) {
-        resizeWork?.cancel()
-        resizeWork = nil
-        guard presentedFirstFrame, !liveResizing, !chrome.pictureInPicture, !chrome.rotating,
-              !syncLocked, !mappingTransport.syncFollowerLocked, !window.isMiniaturized, !resizing else { return }
-        let work = DispatchWorkItem { [weak self] in
-            self?.resizeWork = nil
-            self?.commitResizeIfNeeded()
-        }
-        resizeWork = work
-        if delay <= 0 {
-            DispatchQueue.main.async(execute: work)
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-        }
-    }
-
-    private func commitResizeIfNeeded() {
-        guard presentedFirstFrame, !liveResizing, !chrome.pictureInPicture, !chrome.rotating,
-              !syncLocked, !mappingTransport.syncFollowerLocked, !window.isMiniaturized, !resizing,
-              let model else { return }
-        let bounds = input.bounds.size
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        let scale = max(1.0, window.backingScaleFactor)
-        let targetW = min(2560, max(320, (Int((bounds.width * scale).rounded()) / 8) * 8))
-        let targetH = min(2560, max(320, (Int((bounds.height * scale).rounded()) / 2) * 2))
-        guard abs(targetW - lastCommittedPixelSize.width) >= 16 || abs(targetH - lastCommittedPixelSize.height) >= 16 else { return }
-        resizing = true
-        lastCommittedPixelSize = (targetW, targetH)
-        releaseTouch()
-        mappingScreen.releaseHeldInputs()
-        model.call("avo.app_window_resize", display.target.merging(["width": targetW, "height": targetH]) { _, new in new }) { [weak self] result in
+    private func refreshAudioTap() {
+        guard audioTap == nil, !audioRefreshPending, let model else { return }
+        audioRefreshPending = true
+        model.call("avo.status", ["device": device]) { [weak self] result in
             guard let self else { return }
-            self.resizing = false
-            if case .success(let value) = result, let next = try? model.decode(value, as: AvoAppDisplay.self) {
-                self.lastCommittedPixelSize = (next.width, next.height)
-                self.applyDisplay(next)
-            }
+            self.audioRefreshPending = false
+            guard let value = try? result.get(), let status = try? model.decode(value, as: AvoPlayerConnection.self),
+                  status.boot_id == self.display.boot_id else { return }
+            self.audioTap = status.audio_tap
         }
     }
 
     private func refresh() {
-        model?.call("avo.status", ["device": device]) { [weak self] result in
-            guard let self, let model = self.model, let value = try? result.get(),
-                  let status = try? model.decode(value, as: AvoPlayerConnection.self), status.boot_id == self.display.boot_id else { return }
-            self.audioTap = status.audio_tap
-        }
-        model?.call("avo.app_window_info", display.target) { [weak self] result in
-            guard let self, let model = self.model else { return }
+        if model?.recordAudio == true { refreshAudioTap() }
+        guard !displayRefreshPending, !chrome.rotating, let model else { return }
+        displayRefreshPending = true
+        let source = display.frame.shm_name
+        model.call("avo.app_window_info", display.target) { [weak self] result in
+            guard let self else { return }
+            self.displayRefreshPending = false
+            guard !self.chrome.rotating, self.display.frame.shm_name == source else { return }
             switch result {
             case .success(let value):
-                if let next = try? model.decode(value, as: AvoAppDisplay.self) {
-                    if !self.chrome.rotating && !self.resizing { self.applyDisplay(next) }
-                }
+                if let next = try? model.decode(value, as: AvoAppDisplay.self) { self.applyDisplay(next) }
             case .failure(let error):
                 if (error as? CenterMessageError)?.code == "not_found" { self.window.close() }
             }
@@ -1297,26 +1431,23 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
     }
 
     var gridLayoutSpec: DeviceWindowLayoutSpec? {
-        guard !window.styleMask.contains(.fullScreen) else { return nil }
+        guard !window.styleMask.contains(.fullScreen), !chrome.pictureInPicture else { return nil }
         return DeviceWindowLayoutSpec(aspect: videoAspect, side: sidebarShown ? WbLayout.windowDeviceToolbarWidth : 0,
                                       decorations: nativeTitlebar ? WbLayout.windowDeviceToolbarWidth : 0, minimumHeight: minimumVideoHeight)
     }
 
     private func applyDisplay(_ next: AvoAppDisplay) {
-        if display.rotation != next.rotation {
-            releaseTouch()
-            mappingScreen.releaseHeldInputs()
+        if display.rotation != next.rotation || display.frame.shm_name != next.frame.shm_name {
+            releaseWindowInput()
         }
         display = next
-        lastCommittedPixelSize = (next.width, next.height)
         video.useFrame(named: next.frame.shm_name, rotation: next.rotation ?? 0)
     }
 
     private func rotateWindow() {
-        guard !chrome.rotating, let model else { return }
+        guard !chrome.rotating, !mappingTransport.syncFollowerLocked, !mappingTransport.scriptPlaybackActive, let model else { return }
+        releaseWindowInput()
         chrome.rotating = true
-        releaseTouch()
-        mappingScreen.releaseHeldInputs()
         model.call("avo.app_window_rotate", display.target) { [weak self] result in
             guard let self else { return }
             self.chrome.rotating = false
@@ -1333,17 +1464,23 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    private var videoRect: NSRect {
+        let bounds = video.bounds
+        let width = min(bounds.width, bounds.height * videoAspect)
+        let height = min(bounds.height, bounds.width / videoAspect)
+        return NSRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+    }
+
     private func forward(_ event: NSEvent) -> Bool {
         switch event.type {
         case .leftMouseDown, .leftMouseDragged:
-            if let bar = floatingControls, !bar.isHidden,
-               bar.frame.contains(input.convert(event.locationInWindow, from: nil)) { return false }
-            if event.type == .leftMouseDown { window.makeFirstResponder(input) }
+            if event.type == .leftMouseDown {
+                input.clearComposition()
+                window.makeFirstResponder(input)
+            }
             let location = video.convert(event.locationInWindow, from: nil)
-            let bounds = video.bounds
-            let width = min(bounds.width, bounds.height * videoAspect)
-            let height = min(bounds.height, bounds.width / videoAspect)
-            let screen = NSRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+            let screen = videoRect
+            guard !screen.isEmpty, pinchState == nil else { return false }
             if event.type == .leftMouseDown {
                 guard screen.contains(location) else { return false }
                 touching = true
@@ -1360,9 +1497,11 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             return true
         case .scrollWheel:
             let point = video.convert(event.locationInWindow, from: nil)
-            guard video.bounds.contains(point), !touching, pinchState == nil else { return false }
-            let x = normalized(point.x / video.bounds.width)
-            let y = normalized(1 - point.y / video.bounds.height)
+            let screen = videoRect
+            guard screen.contains(point), !touching, pinchState == nil, mappedPoints.isEmpty,
+                  !mappingTransport.mapping.editing else { return false }
+            let x = normalized((point.x - screen.minX) / screen.width)
+            let y = normalized((screen.maxY - point.y) / screen.height)
             let distance = Int(max(-6000, min(6000, event.scrollingDeltaY * 220)))
             guard distance != 0 else { return true }
             mappingTransport.noteInput()
@@ -1371,16 +1510,14 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             enqueue([:])
             return true
         case .magnify:
-            let bounds = video.bounds
-            guard bounds.width > 0, bounds.height > 0, !touching else { return false }
-            let width = min(bounds.width, bounds.height * videoAspect)
-            let height = min(bounds.height, bounds.width / videoAspect)
-            let screen = NSRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+            let screen = videoRect
+            guard !screen.isEmpty, !touching, mappedPoints.isEmpty, !mappingTransport.mapping.editing else { return true }
             switch event.phase {
             case .began:
                 let loc = video.convert(event.locationInWindow, from: nil)
-                let cx = screen.width > 0 ? Double(min(1, max(0, (loc.x - screen.minX) / screen.width))) : 0.5
-                let cy = screen.height > 0 ? Double(min(1, max(0, (screen.maxY - loc.y) / screen.height))) : 0.5
+                guard screen.contains(loc) else { return true }
+                let cx = Double((loc.x - screen.minX) / screen.width)
+                let cy = Double((screen.maxY - loc.y) / screen.height)
                 let separation = 0.14
                 guard let pair = PlayerTouch.pinchPair(centerX: cx, centerY: cy, separation: separation) else { return false }
                 pinchState = (cx, cy, separation)
@@ -1400,28 +1537,37 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
                 let p2 = naturalPoint(normalized(CGFloat(pair.1.x)), normalized(CGFloat(pair.1.y)))
                 enqueue(["points": [["id": 1, "x": p1[0], "y": p1[1]], ["id": PlayerTouch.secondFingerID, "x": p2[0], "y": p2[1]]]], drag: true)
                 return true
-            case .ended, .cancelled:
-                guard pinchState != nil else { return false }
-                pinchState = nil
-                enqueue(["points": []])
-                return true
             default:
                 return false
             }
         case .keyDown:
-            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "v" {
-                if let text = NSPasteboard.general.string(forType: .string) { enqueue(["paste": text]) }
-                return true
-            }
-            guard !event.modifierFlags.contains(.command) else { return false }
             let specials: [UInt16: String] = [53: "Escape", 48: "Tab", 36: "Enter", 76: "Enter", 51: "Backspace", 117: "Delete", 123: "ArrowLeft", 124: "ArrowRight", 125: "ArrowDown", 126: "ArrowUp"]
-            let key = specials[event.keyCode] ?? event.charactersIgnoringModifiers
-            let composing = input.hasMarkedText() || (specials[event.keyCode] == nil && (NSTextInputContext.current?.selectedKeyboardInputSource?.lowercased().contains("inputmethod") ?? false))
-            if let key, let code = androidKey(key), !composing {
+            if !input.hasMarkedText(), let key = specials[event.keyCode], let code = androidKey(key) {
                 guard !event.isARepeat else { return true }
                 pressedKeys[event.keyCode] = key
                 enqueue(["key": code, "key_name": key, "key_down": true, "key_meta": androidMeta(event.modifierFlags)])
-            } else { input.interpretKeyEvents([event]) }
+                return true
+            }
+            if !input.hasMarkedText(), event.modifierFlags.contains(.control),
+               let key = event.charactersIgnoringModifiers, let code = androidKey(key) {
+                guard !event.isARepeat else { return true }
+                pressedKeys[event.keyCode] = key
+                enqueue(["key": code, "key_name": key, "key_down": true, "key_meta": androidMeta(event.modifierFlags)])
+                return true
+            }
+            if !input.hasMarkedText(),
+               !event.modifierFlags.contains(.control),
+               let key = event.charactersIgnoringModifiers,
+               key.unicodeScalars.count == 1,
+               let scalar = key.unicodeScalars.first, scalar.isASCII {
+                guard !event.isARepeat else { return true }
+                input.pendingKey = (event.keyCode, key, event.modifierFlags)
+                input.interpretKeyEvents([event])
+                input.pendingKey = nil
+                return true
+            }
+            input.pendingKey = nil
+            input.interpretKeyEvents([event])
             return true
         case .keyUp:
             guard let key = pressedKeys.removeValue(forKey: event.keyCode), let code = androidKey(key) else { return false }
@@ -1510,27 +1656,21 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             scripts: { [weak self] in guard let self else { return }; self.scripts.present(transport: self.mappingTransport) },
             scriptRecord: { [weak self] in self?.mappingTransport.scriptRecordStart() },
             scriptStop: { [weak self] in guard let self else { return }; self.mappingTransport.scriptRecordStop(name: PlayerScriptFormat.suggestedRecordingName(language: self.mappingTransport.language)) },
-            center: { [weak self] in
-                if self?.standaloneHost == true { self?.onConsoleAction?("center") }
-                else { (NSApp.delegate as? CenterWindowPresenting)?.showCenterWindow() }
-            },
             tools: { [weak self] in
-                guard let self else { return }
-                if self.standaloneHost { self.onConsoleAction?("tools") }
-                else { self.model?.openAdvanced(self.device, name: self.window.title, relativeTo: self.window) }
+                guard let self, let model = self.model else { return }
+                let name = model.devices.first { $0.id == self.device }.map(model.engineDisplayName) ?? self.device
+                model.openAdvanced(self.device, name: name, relativeTo: self.window)
             },
             screenshot: { [weak self] in self?.saveScreenshot() }, translation: translation,
             debug: { [weak self] in self?.toggleDebugOverlay() },
             record: { [weak self] in self?.toggleRecording() },
             install: { [weak self] in
                 guard let self else { return }
-                if self.standaloneHost { self.onConsoleAction?("install") }
-                else { self.model?.chooseFile(device: self.device, apk: true) }
+                self.model?.chooseFile(device: self.device, apk: true, relativeTo: self.window)
             },
             send: { [weak self] in
                 guard let self else { return }
-                if self.standaloneHost { self.onConsoleAction?("send") }
-                else { self.model?.chooseFile(device: self.device, apk: false) }
+                self.model?.chooseFile(device: self.device, apk: false, relativeTo: self.window)
             },
             fullscreen: { [weak self] in
                 guard let self else { return }
@@ -1551,19 +1691,26 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             toggle: { [weak self] in
                 guard let self, !self.window.styleMask.contains(.fullScreen) else { return }
                 self.nativeTitlebar.toggle()
-                self.chrome.sidebarVisible = self.nativeTitlebar
                 self.model?.setAppTitlebarStyle(self.app.package, style: self.nativeTitlebar ? "system" : "floating")
                 self.applyTitlebarStyle()
             },
+            resetStyle: { [weak self] in
+                guard let self, let model = self.model else { return }
+                model.setAppTitlebarStyle(self.app.package, style: nil)
+                self.nativeTitlebar = model.titlebarDefaults.bool(forKey: "playerNativeTitlebar")
+                self.applyTitlebarStyle()
+            },
+            followsDefault: model?.appTitlebarStyles[app.package] == nil,
             chrome: chrome, transport: mappingTransport)
-        let status = NSHostingView(rootView: AvoAppRecordingStatus(controls: controls, chrome: chrome, transport: mappingTransport))
+        let status = NSHostingView(rootView: AvoAppRecordingStatus(controls: controls, chrome: chrome,
+            transport: mappingTransport, host: standaloneHost ? model : nil))
         status.sizingOptions = [.intrinsicContentSize]
         status.translatesAutoresizingMaskIntoConstraints = false
         input.addSubview(status, positioned: .above, relativeTo: nil)
         NSLayoutConstraint.activate([
             status.topAnchor.constraint(equalTo: input.topAnchor, constant: nativeTitlebar ? 8 : 42),
             status.trailingAnchor.constraint(equalTo: input.trailingAnchor, constant: -8),
-            status.leadingAnchor.constraint(greaterThanOrEqualTo: input.leadingAnchor, constant: 4)
+            status.leadingAnchor.constraint(greaterThanOrEqualTo: input.leadingAnchor, constant: 4),
         ])
         recordingStatusView = status
         updateSidebar(controls: controls)
@@ -1580,28 +1727,36 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             let accessory = NSTitlebarAccessoryViewController()
             accessory.layoutAttribute = .right
             let view = NSHostingView(rootView: controls)
-            view.frame = NSRect(x: 0, y: 0, width: chrome.pictureInPicture ? 29 : (chrome.sidebarVisible ? 156 : 185), height: 28)
+            view.sizingOptions = []
+            view.frame = NSRect(x: 0, y: 0, width: nativeControlsWidth, height: 28)
             accessory.view = view
             window.addTitlebarAccessoryViewController(accessory)
             titlebarControls = accessory
         } else {
             let view = NSHostingView(rootView: controls)
-            view.translatesAutoresizingMaskIntoConstraints = false
+            view.sizingOptions = [.intrinsicContentSize]
+            input.controlsView = view
             input.addSubview(view, positioned: .above, relativeTo: nil)
-            NSLayoutConstraint.activate([view.centerXAnchor.constraint(equalTo: input.centerXAnchor),
-                                         view.leadingAnchor.constraint(greaterThanOrEqualTo: input.leadingAnchor, constant: 2),
-                                         view.trailingAnchor.constraint(lessThanOrEqualTo: input.trailingAnchor, constant: -2),
-                                         view.topAnchor.constraint(equalTo: input.topAnchor, constant: 7)])
             floatingControls = view
         }
+        let hidden = chrome.controlsHidden && !chrome.pictureInPicture
+        floatingControls?.isHidden = hidden
+        titlebarControls?.view.isHidden = hidden
+        input.needsLayout = true
         for button: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             window.standardWindowButton(button)?.isHidden = !nativeTitlebar
         }
-        if !window.styleMask.contains(.fullScreen), !chrome.pictureInPicture, syncLocked {
+        content.layer?.cornerRadius = (!nativeTitlebar && !window.styleMask.contains(.fullScreen)) ? 12 : 0
+        if !window.styleMask.contains(.fullScreen), !chrome.pictureInPicture {
             var frame = window.frame
             let top = frame.maxY
             let side = sidebarShown ? WbLayout.windowDeviceToolbarWidth : 0
-            frame.size.height = round((frame.width - side) / videoAspect) + (nativeTitlebar ? WbLayout.windowDeviceToolbarWidth : 0)
+            let decoration = nativeTitlebar ? WbLayout.windowDeviceToolbarWidth : 0
+            let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? frame
+            let maxHeight = max(minimumVideoHeight, min(visible.height - decoration, (visible.width - side) / videoAspect))
+            let targetHeight = min(maxHeight, max(minimumVideoHeight, round((frame.width - side) / videoAspect)))
+            frame.size.width = round(targetHeight * videoAspect) + side
+            frame.size.height = targetHeight + decoration
             frame.origin.y = top - frame.height
             window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true)
         }
@@ -1619,6 +1774,7 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             guard let session = self?.gamepadSession else { done(nil); return }
             session.sampleHostMemory(done)
         })
+        view.sizingOptions = []
         view.frame = input.bounds
         view.autoresizingMask = [.width, .height]
         input.addSubview(view, positioned: .above, relativeTo: mappingScreen)
@@ -1631,22 +1787,21 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             sidebarView?.removeFromSuperview()
             let view = NSHostingView(rootView: AvoAppToolSidebar(controls: controls, transport: mappingTransport,
                 chrome: chrome, key: { [weak self] key in self?.enqueue(["key": key]) }))
-            view.translatesAutoresizingMaskIntoConstraints = false
+            view.sizingOptions = []
+            content.sidebarView = view
             content.addSubview(view)
-            NSLayoutConstraint.activate([view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                                         view.topAnchor.constraint(equalTo: content.topAnchor),
-                                         view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-                                         view.widthAnchor.constraint(equalToConstant: WbLayout.windowDeviceToolbarWidth)])
             sidebarView = view
         }
         let show = chrome.sidebarVisible && !chrome.pictureInPicture
-        titlebarControls?.view.frame.size.width = chrome.pictureInPicture ? 29 : (chrome.sidebarVisible ? 156 : 185)
+        titlebarControls?.view.frame.size.width = nativeControlsWidth
         let delta = (show ? WbLayout.windowDeviceToolbarWidth : 0) - (sidebarShown ? WbLayout.windowDeviceToolbarWidth : 0)
         sidebarShown = show
+        onStateChange?()
         sidebarView?.isHidden = !show
-        inputTrailing?.constant = show ? -WbLayout.windowDeviceToolbarWidth : 0
+        content.showsSidebar = show
+        content.layoutSubtreeIfNeeded()
         applyAspectPolicy()
-        if delta != 0, !window.styleMask.contains(.fullScreen) {
+        if controls == nil, delta != 0, !window.styleMask.contains(.fullScreen) {
             var frame = window.frame
             frame.size.width += delta
             window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true)
@@ -1655,56 +1810,46 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
 
     private var minimumVideoHeight: CGFloat {
         if nativeTitlebar {
-            return DeviceWindowLayout.minimumVideoHeight(aspect: videoAspect, nativeControlsWidth: chrome.pictureInPicture ? 29 : 185)
+            return DeviceWindowLayout.minimumVideoHeight(aspect: videoAspect, nativeControlsWidth: nativeControlsWidth)
         }
         return max(180, ceil(200 / videoAspect))
     }
 
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-        guard !sender.styleMask.contains(.fullScreen) else { return frameSize }
+        guard sender === window, !sender.styleMask.contains(.fullScreen) else { return frameSize }
         let decoration = nativeTitlebar ? WbLayout.windowDeviceToolbarWidth : 0
         let side = sidebarShown ? WbLayout.windowDeviceToolbarWidth : 0
-        if !syncLocked && !chrome.pictureInPicture {
-            let minWidth = side + (nativeTitlebar ? 240 : 200)
-            let minHeight = decoration + 180
-            return NSSize(width: max(minWidth, frameSize.width), height: max(minHeight, frameSize.height))
-        }
         let proposedHeight = max(minimumVideoHeight, frameSize.height - decoration)
         let widthHeight = max(minimumVideoHeight, (frameSize.width - side) / videoAspect)
-        let currentHeight = sender.frame.height - decoration
-        let height = abs(proposedHeight - currentHeight) >= abs(widthHeight - currentHeight) ? proposedHeight : widthHeight
-        return NSSize(width: round(height * videoAspect) + side, height: round(height) + decoration)
+        let currentHeight = (resizeStartSize?.height ?? sender.frame.height) - decoration
+        let height = round(abs(proposedHeight - currentHeight) >= abs(widthHeight - currentHeight) ? proposedHeight : widthHeight)
+        return NSSize(width: round(height * videoAspect) + side, height: height + decoration)
     }
 
     func windowWillStartLiveResize(_ notification: Notification) {
+        guard notification.object as? NSWindow === window else { return }
         liveResizing = true
-        resizeWork?.cancel()
-        resizeWork = nil
+        resizeStartSize = window.frame.size
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
+        guard notification.object as? NSWindow === window else { return }
         liveResizing = false
-        lastObservedContentSize = input.bounds.size
-        scheduleResize(delay: 0)
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        let current = input.bounds.size
-        guard presentedFirstFrame, !liveResizing else { return }
-        if abs(current.width - lastObservedContentSize.width) >= 8 || abs(current.height - lastObservedContentSize.height) >= 8 {
-            lastObservedContentSize = current
-            scheduleResize(delay: 0.25)
-        }
+        resizeStartSize = nil
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
         chrome.fullScreen = true
+        onStateChange?()
         (window.contentView as? PlayerWindowBackgroundView)?.showsTitlebar = false
+        content.layer?.cornerRadius = 0
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
         chrome.fullScreen = false
+        onStateChange?()
         (window.contentView as? PlayerWindowBackgroundView)?.showsTitlebar = nativeTitlebar
+        content.layer?.cornerRadius = nativeTitlebar ? 0 : 12
     }
 
     private func togglePictureInPicture() {
@@ -1726,8 +1871,10 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             window.collectionBehavior.insert([.canJoinAllSpaces, .fullScreenAuxiliary])
             applyTitlebarStyle()
             let aspect = videoAspect
-            let content = aspect >= 1 ? NSSize(width: 320, height: 320 / aspect) : NSSize(width: 320 * aspect, height: 320)
-            let size = window.frameRect(forContentRect: NSRect(origin: .zero, size: content)).size
+            let side = sidebarShown ? WbLayout.windowDeviceToolbarWidth : 0
+            let decoration = nativeTitlebar ? WbLayout.windowDeviceToolbarWidth : 0
+            let content = aspect >= 1 ? NSSize(width: 320, height: round(320 / aspect)) : NSSize(width: round(320 * aspect), height: 320)
+            let size = NSSize(width: content.width + side, height: content.height + decoration)
             let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? window.frame
             let frame = NSRect(x: visible.maxX - size.width - 20, y: visible.minY + 20, width: size.width, height: size.height)
             window.setFrame(frame, display: true, animate: true)
@@ -1739,11 +1886,8 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         if !mappingTransport.mapping.editing { mappingChrome.beginMapping(transport: mappingTransport) }
         guard mappingTransport.mapping.editing else { return }
         if mappingPanel == nil {
-            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 580),
-                                styleMask: [.titled, .utilityWindow, .fullSizeContentView], backing: .buffered, defer: false)
-            panel.title = model?.text("键位映射", "Key Mapping") ?? "Key Mapping"
-            panel.isReleasedWhenClosed = false
-            panel.installFrostedContent(NSHostingView(rootView: AvoMappingPanel(transport: mappingTransport, chrome: mappingChrome).wbWindowSurface()))
+            let panel = AvoMappingPanel(transport: mappingTransport, chrome: mappingChrome).makeWindow()
+            panel.delegate = self
             mappingPanel = panel
         }
         if let mappingPanel { presentGamePanel(mappingPanel) }
@@ -1765,15 +1909,20 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         if let gamepadPanel { presentGamePanel(gamepadPanel) }
     }
 
-    private func presentGamePanel(_ panel: NSPanel) {
+    private func presentGamePanel(_ panel: NSWindow) {
+        if panel.isMiniaturized { panel.deminiaturize(nil) }
         panel.positionForOpening(relativeTo: window)
         if panel.parent !== window { window.addChildWindow(panel, ordered: .above) }
         panel.makeKeyAndOrderFront(nil)
     }
 
     private func sendMappingInput(_ message: [String: Any]) {
-        guard !mappingTransport.syncFollowerLocked else { return }
         guard let type = message["type"] as? String else { return }
+        if type.hasPrefix("script_") {
+            gamepadSession?.receive(message)
+            return
+        }
+        guard !mappingTransport.syncFollowerLocked, !mappingTransport.scriptPlaybackActive else { return }
         switch type {
         case "touch", "mapped_touch":
             guard let x = message["x"] as? Double, let y = message["y"] as? Double,
@@ -1796,13 +1945,16 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         case "release":
             mappedPoints.removeAll()
             enqueue(["points": []])
-        default:
-            if type.hasPrefix("script_") { gamepadSession?.receive(message) }
+        default: break
         }
     }
 
     func receivePlayback(_ data: [String: Any]) { gamepadSession?.receivePlayback(data) }
     func receiveGamepadFeedback(device: String, boot: String, vibrating: Bool) {
+        if vibrating && device != self.device {
+            guard let sync = model?.syncHub.session, sync.leader == self.device,
+                  sync.followers.contains(where: { $0.device == device }) else { return }
+        }
         gamepadSession?.receiveGamepadFeedback(device: device, bootID: boot, vibrating: vibrating)
     }
 
@@ -1816,7 +1968,9 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
             model?.showError(CocoaError(.fileWriteUnknown)); return
         }
         CGImageDestinationAddImage(destination, image, nil)
-        if !CGImageDestinationFinalize(destination) { model?.showError(CocoaError(.fileWriteUnknown)) }
+        if CGImageDestinationFinalize(destination) {
+            model?.didSaveScreenshot(url)
+        } else { model?.showError(CocoaError(.fileWriteUnknown)) }
     }
 
     func stopRecordingIfActive() -> Bool {
@@ -1830,16 +1984,21 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
 
     private func toggleRecording() {
         if stopRecordingIfActive() { return }
-        guard model?.recording.contains(device) == false else { return }
+        guard let model else { return }
+        guard !model.recording.contains(device) else {
+            model.showError(model.text("此引擎已有录屏任务。", "This engine is already recording."))
+            return
+        }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
         panel.nameFieldStringValue = "\(window.title).mp4"
         guard panel.runOwnedModal(for: window) == .OK, let url = panel.url else { return }
         do {
-            let includeAudio = model?.recordAudio == true
+            let includeAudio = model.recordAudio
             try video.startRecording(url: url, audio: includeAudio ? audioTap : nil) { [weak self] result in
                 guard let self else { return }
                 self.chrome.recording = false
+                self.onStateChange?()
                 self.chrome.finishingVideo = false
                 self.model?.recording.remove(self.device)
                 if self.closingWithRecording {
@@ -1854,12 +2013,15 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
                 case .success(let saved):
                     if includeAudio && (!saved.audio || !saved.audioReceived) {
                         self.model?.showToast(self.model?.text("录屏已保存，但没有接收到设备声音。", "Recording saved without device audio.") ?? "Recording saved without audio.")
+                    } else {
+                        self.model?.showToast(t("录屏已保存。", "Recording saved.", self.mappingTransport.language))
                     }
                 }
             }
             chrome.recording = true
-            model?.recording.insert(device)
-        } catch { model?.showError(error) }
+            onStateChange?()
+            model.recording.insert(device)
+        } catch { model.showError(error) }
     }
 
     private func naturalPoint(_ x: Int, _ y: Int) -> [Int] {
@@ -1906,13 +2068,26 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         enqueue([:])
     }
 
+    private func releasePinch() {
+        guard pinchState != nil else { return }
+        pinchState = nil
+        enqueue(["points": []])
+    }
+
     func windowDidResignKey(_ notification: Notification) {
+        guard notification.object as? NSWindow === window else { return }
+        releaseWindowInput()
+    }
+
+    private func releaseWindowInput() {
+        input.clearComposition()
         releaseTouch()
-        if pinchState != nil {
-            pinchState = nil
+        releasePinch()
+        mappingScreen.releaseHeldInputs()
+        if !mappedPoints.isEmpty {
+            mappedPoints.removeAll()
             enqueue(["points": []])
         }
-        mappingScreen.releaseHeldInputs()
         for key in pressedKeys.values { if let code = androidKey(key) { enqueue(["key": code, "key_name": key, "key_down": false, "key_meta": 0]) } }
         pressedKeys.removeAll()
         keyMeta = 0
@@ -1943,13 +2118,39 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    // A toolbox can switch engines while remaining attached to this window.
+    private var pendingToolbox: DeviceToolsPanelController? {
+        window.childWindows?.compactMap { $0.windowController as? DeviceToolsPanelController }
+            .first { $0.window?.attachedSheet != nil || $0.selection.requestClose != nil }
+    }
+
     var needsAttentionBeforeStop: Bool {
-        closingWithRecording || window.attachedSheet != nil || chrome.recording ||
+        model?.appInstallation?.device == device || pendingToolbox != nil || mappingTransport.scriptPlaybackActive || closingWithRecording || window.attachedSheet != nil || chrome.recording ||
             mappingTransport.scriptRecording != .idle || mappingTransport.mapping.hasUnsavedChanges
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === mappingPanel {
+            if mappingTransport.mapping.editing { mappingChrome.toggleMapping(transport: mappingTransport) }
+            return false
+        }
         if closingWithRecording || sender.attachedSheet != nil { return false }
+        if standaloneHost, model?.appInstallation?.device == device {
+            model?.showError(t("请等待应用安装完成。", "Wait for installation to finish.", mappingTransport.language))
+            return false
+        }
+        if let toolbox = pendingToolbox {
+            toolbox.window?.makeKeyAndOrderFront(nil)
+            if toolbox.window?.attachedSheet == nil {
+                toolbox.selection.requestClose? { [weak toolbox, weak sender] in
+                    DispatchQueue.main.async {
+                        toolbox?.close()
+                        sender?.performClose(nil)
+                    }
+                }
+            }
+            return false
+        }
         if mappingTransport.scriptRecording != .idle || chrome.recording {
             let alert = NSAlert()
             let language = mappingTransport.language
@@ -1984,6 +2185,7 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        guard notification.object as? NSWindow === window else { return }
         if mappingWhenFocused {
             mappingWhenFocused = false
             openMapping()
@@ -1991,8 +2193,7 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        resizeWork?.cancel()
-        resizeWork = nil
+        guard notification.object as? NSWindow === window else { return }
         debugOverlay?.removeFromSuperview()
         debugOverlay = nil
         if translation.active { translation.toggle() }
@@ -2004,28 +2205,50 @@ final class AvoAppWindow: NSObject, NSWindowDelegate {
         poll?.invalidate()
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
         queuedInputs.removeAll()
-        model?.call("avo.app_window_close", display.target) { [weak self] _ in
-            self?.onDisplayClosed?()
+        let onDisplayClosed = self.onDisplayClosed
+        model?.call("avo.app_window_close", display.target) { _ in
+            onDisplayClosed?()
         }
         onClose?()
     }
 }
 
-private struct AvoMappingPanel: View {
+struct AvoMappingPanel: View {
     @ObservedObject var transport: PlayerTransport
     @ObservedObject var chrome: PlayerChromeState
 
+    func makeWindow() -> NSWindow {
+        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 600),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                             backing: .buffered, defer: false)
+        panel.title = t("键位映射", "Key Mapping", transport.language)
+        panel.isReleasedWhenClosed = false
+        panel.tabbingMode = .disallowed
+        panel.collectionBehavior.insert(.fullScreenNone)
+        panel.minSize = NSSize(width: 420, height: 560)
+        panel.configureWorkspaceHeader(identifier: "miko.key-mapping")
+        panel.installFrostedContent(NSHostingView(rootView: self))
+        return panel
+    }
+
     var body: some View {
-        KeyMappingSidePanel(transport: transport, mapping: transport.mapping, chrome: chrome)
-            .alert(t("放弃未保存的键位修改？", "Discard unsaved key mapping changes?", transport.language),
-                   isPresented: $chrome.confirmCancelMapping) {
-                Button(t("继续编辑", "Keep Editing", transport.language), role: .cancel) { }
-                Button(t("放弃修改", "Discard", transport.language), role: .destructive) { transport.mapping.cancel() }
+        VStack(spacing: 0) {
+            WorkspaceTitlebar {
+                WbWindowHeader(title: t("键位映射", "Key Mapping", transport.language)) { EmptyView() }
             }
+            KeyMappingSidePanel(transport: transport, mapping: transport.mapping, chrome: chrome, standalone: true)
+        }
+        .wbWindowSurface(ignoreSafeArea: false)
+        .ignoresSafeArea(.container, edges: .top)
+        .alert(t("放弃未保存的键位修改？", "Discard unsaved key mapping changes?", transport.language),
+               isPresented: $chrome.confirmCancelMapping) {
+            Button(t("继续编辑", "Keep Editing", transport.language), role: .cancel) { }
+            Button(t("放弃修改", "Discard", transport.language), role: .destructive) { transport.mapping.cancel() }
+        }
     }
 }
 
-private final class AvoAppChromeState: ObservableObject {
+final class AvoAppChromeState: ObservableObject {
     @Published var recording = false
     @Published var finishingVideo = false
     @Published var pinned = false
@@ -2034,6 +2257,9 @@ private final class AvoAppChromeState: ObservableObject {
     @Published var sidebarVisible = false
     @Published var debugOverlay = false
     @Published var compactControls = false
+    @Published var controlsHidden = false
+    var previousVolume = 100
+    var panelOpen = false
     @Published var rotating = false
 }
 
@@ -2048,7 +2274,6 @@ private struct AvoAppWindowControls: View {
     let scripts: () -> Void
     let scriptRecord: () -> Void
     let scriptStop: () -> Void
-    let center: () -> Void
     let tools: () -> Void
     let screenshot: () -> Void
     @ObservedObject var translation: ScreenTranslation
@@ -2061,6 +2286,9 @@ private struct AvoAppWindowControls: View {
     let picture: () -> Void
     let toggleSidebar: () -> Void
     let toggle: () -> Void
+    var resetStyle: (() -> Void)? = nil
+    var followsDefault = false
+    var engine: PlayerChromeState? = nil
     @ObservedObject var chrome: AvoAppChromeState
     @ObservedObject var transport: PlayerTransport
 
@@ -2086,109 +2314,365 @@ private struct AvoAppWindowControls: View {
             } else {
                 if !compact {
                     Button(action: back) { Image(systemName: WbIcon.back).frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }.help(t("返回", "Back", language)).accessibilityLabel(t("返回", "Back", language))
+                        .disabled(inputLocked)
                     Button(action: mapping) { Image(systemName: "keyboard").frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }.help(t("键位映射", "Key Mapping", language)).accessibilityLabel(t("键位映射", "Key Mapping", language))
-                    Button(action: sync) { Image(systemName: "rectangle.on.rectangle").frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }.help(t("同步器", "Synchronizer", language)).accessibilityLabel(t("同步器", "Synchronizer", language))
+                        .disabled(inputLocked)
+                    Button(action: sync) { Image(systemName: transport.syncRole == .off ? "rectangle.on.rectangle" : "rectangle.on.rectangle.fill").foregroundStyle(transport.syncRole == .off ? Color.secondary : WbColor.accentText).frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }.help(transport.syncButtonTitle).accessibilityLabel(transport.syncButtonTitle)
                 }
-                recordingMenu
-                if native {
-                    if !chrome.sidebarVisible { moreControl(compact: compact) }
-                    Button(action: toggleSidebar) {
-                        Image(systemName: chrome.sidebarVisible ? WbIcon.hideDetails : WbIcon.showDetails).frame(width: WbLayout.windowDeviceToolbarWidth, height: 28).contentShape(Rectangle())
-                    }
-                        .help(chrome.sidebarVisible ? t("隐藏侧边栏", "Hide Sidebar", language) : t("显示侧边栏", "Show Sidebar", language))
-                        .accessibilityLabel(chrome.sidebarVisible ? t("隐藏侧边栏", "Hide Sidebar", language) : t("显示侧边栏", "Show Sidebar", language))
+                AppPanelButton(controls: self, chrome: chrome, transport: transport, recording: true)
+                if !chrome.sidebarVisible {
+                    AppPanelButton(controls: self, chrome: chrome, transport: transport, compact: compact)
                 }
-                if !native {
-                    Button(action: toggleSidebar) {
-                        Image(systemName: chrome.sidebarVisible ? WbIcon.hideDetails : WbIcon.showDetails).frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle())
-                    }.accessibilityLabel(chrome.sidebarVisible ? t("隐藏侧边栏", "Hide Sidebar", language) : t("显示侧边栏", "Show Sidebar", language))
+                let sidebarTitle = chrome.sidebarVisible ? t("隐藏侧边栏", "Hide Sidebar", language) : t("显示侧边栏", "Show Sidebar", language)
+                Button(action: toggleSidebar) {
+                    Image(systemName: chrome.sidebarVisible ? WbIcon.hideDetails : WbIcon.showDetails)
+                        .frame(width: native ? WbLayout.windowDeviceToolbarWidth : PlayerChromeMetrics.toolButton, height: 28)
+                        .contentShape(Rectangle())
                 }
-                if !native { moreControl(compact: compact) }
+                .disabled(chrome.fullScreen)
+                .help(sidebarTitle).accessibilityLabel(sidebarTitle)
             }
         }
         .onAppear { chrome.compactControls = compact }
     }
 
-    private var recordingMenu: some View {
-        Menu {
-            videoRecordingMenuItem
-            if transport.scriptRecording == .idle {
-                Button(t("开始操作录制", "Start Operation Recording", language), action: scriptRecord)
-                    .disabled(transport.scriptPlaybackActive || transport.syncFollowerLocked)
-            } else {
-                Button(t("停止并保存操作录制", "Stop and Save Operation Recording", language), action: scriptStop)
-                    .disabled(transport.scriptRecordFinishing)
-            }
-            Button(t("管理操作录制…", "Manage Operation Recordings…", language), action: scripts)
-        } label: {
-            Image(systemName: videoRecording.symbol).frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle())
-                .foregroundStyle(videoRecording.activeTint ?? Color.primary)
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help(t("录制视频或操作", "Record video or operations", language))
-        .accessibilityLabel(t("录制视频或操作", "Record video or operations", language))
-    }
+    fileprivate var inputLocked: Bool { transport.syncFollowerLocked || transport.scriptPlaybackActive || (engine != nil && !transport.linkState.isRunning) }
 
     fileprivate var videoRecording: PlayerSidebarTool {
+        if engine != nil { return .videoRecording(transport.recording, language: language, enabled: transport.linkState.isRunning, action: record) }
         let state: PlayerTransport.RecordingState = chrome.finishingVideo ? .stopping : chrome.recording ? .recording : .idle
         return .videoRecording(state, language: language, action: record)
     }
+}
 
-    private var videoRecordingMenuItem: some View {
-        Button(videoRecording.label, systemImage: videoRecording.symbol, action: videoRecording.action)
-            .disabled(!videoRecording.enabled)
+struct EnginePanelButton: View {
+    @ObservedObject var transport: PlayerTransport
+    @ObservedObject var chrome: PlayerChromeState
+    var recording = false
+    var compact = false
+    var overflow: [PlayerSidebarTool]?
+
+    var body: some View {
+        let controls = AvoAppWindowControls(native: chrome.nativeTitlebar,
+            back: { transport.send(["type": "tool_key", "key": "back"]) },
+            rotate: { transport.send(["type": "rotate", "direction": -1]) },
+            mapping: { chrome.toggleMapping(transport: transport) },
+            sync: { transport.onOpenSyncPanel?() },
+            gamepad: { chrome.showGamepadAction?() },
+            scripts: { chrome.scripts.present(transport: transport, perform: chrome.scriptAction) },
+            scriptRecord: { transport.scriptRecordStart() },
+            scriptStop: { transport.scriptRecordStop(name: PlayerScriptFormat.suggestedRecordingName(language: transport.language)) },
+            tools: { transport.onAdvanced?() },
+            screenshot: { chrome.chooseScreenshotAction?() }, translation: chrome.translation,
+            debug: { chrome.overlay.toggle() }, record: { chrome.toggleRecordingAction?() },
+            install: { chrome.chooseAPKAction?() }, send: { chrome.chooseFileAction?() },
+            fullscreen: { chrome.toggleFullscreenAction?() }, pin: { chrome.togglePinAction?() },
+            picture: { chrome.togglePictureInPictureAction?() }, toggleSidebar: { chrome.toggleSidebarAction?() },
+            toggle: { chrome.toggleTitlebarAction?() }, engine: chrome,
+            chrome: chrome.panelState, transport: transport)
+        AppPanelButton(controls: controls, chrome: chrome.panelState, transport: transport,
+                       recording: recording, compact: compact, overflow: overflow)
+    }
+}
+
+private struct AppPanelButton: View {
+    let controls: AvoAppWindowControls
+    @ObservedObject var chrome: AvoAppChromeState
+    @ObservedObject var transport: PlayerTransport
+    var recording = false
+    var compact = false
+    var overflow: [PlayerSidebarTool]?
+    @State private var presented = false
+
+    var body: some View {
+        let language = transport.language
+        let title = recording ? t("录制视频或操作", "Record video or operations", language) : t("更多控制", "More controls", language)
+        let script = transport.scriptRecording != .idle
+        let video = controls.videoRecording
+        Button { presented.toggle() } label: {
+            Image(systemName: recording ? (script ? "record.circle.fill" : video.symbol) : "ellipsis")
+                .foregroundStyle(recording ? (script ? WbColor.negative : video.activeTint ?? .primary) : .primary)
+                .frame(width: PlayerChromeMetrics.toolButton, height: overflow == nil ? 28 : PlayerChromeMetrics.toolButton)
+                .background(.primary.opacity(presented ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(title).accessibilityLabel(title)
+        .popover(isPresented: $presented, arrowEdge: overflow == nil ? .top : .trailing) {
+            AppToolsPanel(controls: controls, chrome: chrome, transport: transport, translation: controls.translation,
+                          recording: recording, compact: compact, overflow: overflow)
+                .onAppear {
+                    chrome.panelOpen = true
+                    controls.engine?.cancelHide()
+                }
+                .onDisappear {
+                    chrome.panelOpen = false
+                    controls.engine?.hideRevealSoon()
+                }
+        }
+    }
+}
+
+private struct AppToolsPanel: View {
+    let controls: AvoAppWindowControls
+    @ObservedObject var chrome: AvoAppChromeState
+    @ObservedObject var transport: PlayerTransport
+    @ObservedObject var translation: ScreenTranslation
+    let recording: Bool
+    let compact: Bool
+    let overflow: [PlayerSidebarTool]?
+    @Environment(\.dismiss) private var dismiss
+    @State private var advanced = false
+    @State private var contentHeight: CGFloat?
+    @AppStorage("avoSharpness") private var sharpness = 0
+    private var language: Int { transport.language }
+
+    private var fullScreen: Bool { controls.engine?.fullscreen ?? chrome.fullScreen }
+    private var pinned: Bool { controls.engine?.pinned ?? chrome.pinned }
+    private var includeRecording: Bool { chrome.controlsHidden || (controls.engine != nil && compact) }
+    private var running: Bool { controls.engine == nil || transport.linkState.isRunning }
+
+    var body: some View {
+        let limit = min(560, (NSScreen.main?.visibleFrame.height ?? 680) - 100)
+        ScrollView {
+            panel
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { contentHeight = $0 }
+        }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: 312, height: contentHeight.map { min($0, limit) })
+        .presentationSizing(.fitted)
+        .onAppear { if !recording { transport.onRefreshOutputVolume?() } }
     }
 
-    private func moreControl(compact: Bool) -> some View {
-        Menu {
-            moreMenuContent(compact: compact, includesSidebarTools: true)
-        } label: { Image(systemName: "ellipsis").frame(width: PlayerChromeMetrics.toolButton, height: 28).contentShape(Rectangle()) }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help(t("更多控制", "More controls", language))
-        .accessibilityLabel(t("更多控制", "More controls", language))
+    private var panel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if recording || includeRecording { recordingControls }
+            if !recording {
+                if includeRecording { Divider() }
+                if !shortcuts.isEmpty {
+                    grid(shortcuts)
+                    Divider()
+                }
+                soundAndDisplay
+                Divider()
+                windowControls
+                Divider()
+                if controls.engine == nil || transport.onAdvanced != nil {
+                    row(t("引擎工具箱", "Engine Toolbox", language), "wrench.and.screwdriver", controls.tools)
+                }
+                if controls.engine != nil, let settings = transport.onOpenDeviceSettings {
+                    row(t("引擎配置", "Engine Settings", language), "gearshape", settings)
+                }
+            }
+        }
+        .padding(14)
+        .buttonStyle(.borderless)
     }
 
-    @ViewBuilder
-    func moreMenuContent(compact: Bool, includesSidebarTools: Bool) -> some View {
-        if compact {
-            Button(t("返回", "Back", language), action: back)
-            Button(t("键位映射", "Key Mapping", language), action: mapping)
-            Button(t("同步器", "Synchronizer", language), action: sync)
+    private func perform(_ action: @escaping () -> Void) {
+        dismiss()
+        DispatchQueue.main.async { action() }
+    }
+
+    private var shortcuts: [PlayerSidebarTool] {
+        var items: [PlayerSidebarTool] = []
+        if compact || includeRecording {
+            items = [
+                .init(symbol: WbIcon.back, label: t("返回", "Back", language), enabled: !controls.inputLocked, action: controls.back),
+                .init(symbol: "keyboard", label: t("键位映射", "Key Mapping", language), enabled: !controls.inputLocked, action: controls.mapping),
+                .init(symbol: "rectangle.on.rectangle", label: transport.syncButtonTitle, action: controls.sync)
+            ]
+        }
+        return items + (overflow ?? [
+            .init(symbol: WbIcon.camera, label: t("截图", "Screenshot", language), enabled: running, action: controls.screenshot),
+            .init(symbol: WbIcon.rotateRight, label: t("旋转", "Rotate", language), enabled: !chrome.rotating && !controls.inputLocked, action: controls.rotate),
+            .init(symbol: "gamecontroller", label: t("手柄", "Controllers", language), enabled: running, action: controls.gamepad),
+            .init(symbol: WbIcon.installAPK, label: t("安装应用", "Install Apps", language), enabled: running, action: controls.install),
+            .init(symbol: WbIcon.folder, label: t("发送文件", "Send File", language), enabled: running, action: controls.send)
+        ])
+    }
+
+    private func grid(_ tools: [PlayerSidebarTool]) -> some View {
+        VStack(spacing: 5) {
+            ForEach(0..<((tools.count + 2) / 3), id: \.self) { row in
+                HStack(spacing: 5) {
+                    ForEach((row * 3)..<min(row * 3 + 3, tools.count), id: \.self) { index in
+                        tile(tools[index])
+                    }
+                }
+            }
+        }
+    }
+
+    private func tile(_ tool: PlayerSidebarTool) -> some View {
+        Button { perform(tool.action) } label: {
+            VStack(spacing: 5) {
+                Image(systemName: tool.symbol).font(.system(size: 16)).frame(height: 19)
+                Text(tool.label).font(.caption).lineLimit(2).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .foregroundStyle(tool.active ? Color.accentColor : .primary)
+            .background(tool.active ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.045),
+                        in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .disabled(!tool.enabled)
+        .accessibilityAddTraits(tool.active ? [.isSelected] : [])
+    }
+
+    private var soundAndDisplay: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            let volume = transport.outputVolume
+            let mute = volume == 0 ? t("取消静音", "Unmute", language) : t("静音", "Mute", language)
+            HStack {
+                Button {
+                    if volume > 0 { chrome.previousVolume = volume }
+                    transport.onSetOutputVolume?(volume == 0 ? chrome.previousVolume : 0)
+                } label: {
+                    Image(systemName: volume == 0 ? "speaker.slash.fill" : volume < 50 ? "speaker.wave.1.fill" : "speaker.wave.3.fill")
+                        .frame(width: 24, height: 24)
+                }.help(mute).accessibilityLabel(mute)
+                Slider(value: Binding(get: { Double(transport.outputVolume) }, set: { value in
+                    let next = Int(value.rounded())
+                    guard next != transport.outputVolume else { return }
+                    if next == 0 { chrome.previousVolume = transport.outputVolume }
+                    transport.onSetOutputVolume?(next)
+                }), in: 0...100)
+                .accessibilityLabel(t("引擎音量", "Engine Volume", language))
+                Text("\(volume)%").monospacedDigit().font(.callout).frame(width: 42, alignment: .trailing)
+            }
+            HStack {
+                let title = t("屏幕翻译", "Screen Translation", language)
+                Text(title)
+                Spacer(minLength: 4)
+                TranslationTargetPicker(model: translation, language: language)
+                    .labelsHidden().controlSize(.small).fixedSize()
+                Toggle(title, isOn: Binding(
+                    get: { translation.active }, set: { if $0 != translation.active { translation.toggle() } }
+                )).labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+            if translation.active && translation.failedTranslation {
+                Button(t("重试屏幕翻译", "Retry Screen Translation", language), action: translation.retry)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                let title = t("画面锐化", "Sharpness", language)
+                Text(title)
+                WbSegmentedControl(
+                    label: title, selectedLabel: t("已选择", "Selected", language), selection: $sharpness,
+                    options: [
+                        .init(value: 0, title: t("关闭", "Off", language)),
+                        .init(value: 25, title: t("轻度", "Low", language)),
+                        .init(value: 50, title: t("中度", "Medium", language)),
+                        .init(value: 100, title: t("强", "High", language))
+                    ], segmentHeight: 24, inset: 2
+                )
+            }
+        }
+    }
+
+    private var windowControls: some View {
+        VStack(spacing: 8) {
+            grid([
+                .init(symbol: fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                      label: fullScreen ? t("退出全屏", "Exit Full Screen", language) : t("全屏", "Full Screen", language),
+                      active: fullScreen, action: controls.fullscreen),
+                .init(symbol: pinned ? "pin.fill" : "pin", label: pinned ? t("取消置顶", "Unpin", language) : t("置顶", "Keep on Top", language),
+                      active: pinned, action: controls.pin),
+                .init(symbol: "pip.enter", label: t("画中画", "Picture in Picture", language), enabled: !fullScreen && !transport.mapping.editing, action: controls.picture)
+            ])
+            Button { advanced.toggle() } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.3").frame(width: 22)
+                    Text(t("高级设置", "Advanced", language))
+                    Spacer()
+                    Image(systemName: advanced ? "chevron.down" : "chevron.right")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.foregroundStyle(.primary).frame(minHeight: 28).contentShape(Rectangle())
+            }
+            .accessibilityValue(advanced ? t("已展开", "Expanded", language) : t("已折叠", "Collapsed", language))
+            if advanced {
+                if let engine = controls.engine {
+                    if let session = transport.avoSession {
+                        Picker(t("画质", "Display quality", language), selection: Binding(
+                            get: { transport.windowQuality }, set: { session.setWindowQuality($0) }
+                        )) {
+                            Text(t("流畅", "Smooth", language)).tag(UInt8(0))
+                            Text(t("清晰", "Sharp", language)).tag(UInt8(1))
+                            Text(t("节能", "Power saving", language)).tag(UInt8(2))
+                        }.disabled(!running || transport.windowQualityPending)
+                    }
+                    row(t("画面原始像素大小", "Original Pixel Size", language), "viewfinder") { engine.pixelPerfectAction?() }
+                        .disabled(!running)
+                }
+                HStack {
+                    let title = t("标题栏样式", "Title Bar Style", language)
+                    Text(title)
+                    Spacer(minLength: 4)
+                    WbSegmentedControl(
+                        label: title, selectedLabel: t("已选择", "Selected", language),
+                        selection: Binding(get: { controls.native }, set: {
+                            if $0 != controls.native { perform(controls.toggle) }
+                        }),
+                        options: [
+                            .init(value: true, title: t("系统", "System", language), symbol: "macwindow"),
+                            .init(value: false, title: t("悬浮", "Floating", language), symbol: "menubar.rectangle")
+                        ], segmentHeight: 24, fontSize: 11, inset: 2
+                    ).frame(width: 170).disabled(fullScreen)
+                }
+                if let reset = controls.resetStyle {
+                    Button(controls.followsDefault ? t("此应用已跟随全局默认", "Using global default", language)
+                           : t("此应用恢复跟随全局默认", "Use global default for this app", language)) { perform(reset) }
+                        .disabled(controls.followsDefault || fullScreen).font(.caption)
+                }
+                HStack {
+                    let title = t("调试浮层", "Debug Overlay", language)
+                    Text(title)
+                    Spacer()
+                    Toggle(title, isOn: Binding(
+                        get: { controls.engine?.overlay ?? chrome.debugOverlay }, set: { _ in controls.debug() }
+                    )).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private func row(_ label: String, _ icon: String, _ action: @escaping () -> Void) -> some View {
+        Button { perform(action) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon).frame(width: 22)
+                Text(label)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            }.foregroundStyle(.primary).frame(minHeight: 28).contentShape(Rectangle())
+        }
+    }
+
+    private var recordingControls: some View {
+        let video = controls.videoRecording
+        let paused = transport.scriptRecording == .paused
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(controls.engine == nil ? t("录制应用画面", "App video", language) : t("录制引擎画面", "Engine video", language)).font(.caption).foregroundStyle(.secondary)
+            row(video.label, video.symbol, video.action).disabled(!video.enabled)
             Divider()
-        }
-        Menu(t("画面", "Display", language)) {
-            if includesSidebarTools {
-                Button(t("旋转窗口", "Rotate Window", language), action: rotate).disabled(chrome.rotating)
+            Text(t("操作录制", "Operation Recording", language)).font(.caption).foregroundStyle(.secondary)
+            if transport.scriptRecording == .idle {
+                row(t("开始操作录制", "Start Operation Recording", language), "record.circle", controls.scriptRecord)
+                    .disabled(controls.inputLocked)
+            } else {
+                HStack {
+                    Button(paused ? t("继续", "Resume", language) : t("暂停", "Pause", language),
+                           systemImage: paused ? "play" : "pause") {
+                        if paused { transport.scriptRecordResume() } else { transport.scriptRecordPause() }
+                    }
+                    Spacer()
+                    Button(transport.scriptRecordFinishing ? t("正在保存…", "Saving…", language) : t("停止并保存", "Stop and Save", language),
+                           systemImage: "stop.circle") { perform(controls.scriptStop) }
+                }.buttonStyle(.bordered).disabled(transport.scriptRecordFinishing)
             }
-            Button(chrome.debugOverlay ? t("隐藏调试浮层", "Hide Debug Overlay", language) : t("显示调试浮层", "Show Debug Overlay", language), action: debug)
-            ScreenTranslationMenu(model: translation, language: language)
-            AvoSharpnessMenu(language: language)
-            if includesSidebarTools {
-                Button(t("截图", "Screenshot", language), action: screenshot)
-                videoRecordingMenuItem
-            }
+            row(t("管理操作录制", "Manage Operation Recordings", language), "list.bullet", controls.scripts)
         }
-        if includesSidebarTools {
-            Button(t("游戏手柄…", "Game Controllers…", language), action: gamepad)
-            Menu(t("文件", "Files", language)) {
-                Button(t("安装 APK", "Install APK", language), action: install)
-                Button(t("发送文件", "Send File", language), action: send)
-            }
-        }
-        Menu(t("此引擎", "This Engine", language)) {
-            Button(transport.outputMuted ? t("取消引擎静音", "Unmute Engine", language) : t("静音此引擎", "Mute This Engine", language)) {
-                transport.onSetOutputMute?(!transport.outputMuted)
-            }.disabled(transport.outputMuteBusy).onAppear { transport.onRefreshOutputMute?() }
-            Button(t("引擎工具箱", "Engine Toolbox", language), action: tools)
-        }
-        Divider()
-        Menu(t("窗口", "Window", language)) {
-            Button(chrome.fullScreen ? t("退出全屏", "Exit Full Screen", language) : t("进入全屏", "Enter Full Screen", language), action: fullscreen)
-            Button(chrome.pinned ? t("取消置顶", "Stop Keeping on Top", language) : t("窗口置顶", "Keep on Top", language), action: pin)
-            Button(chrome.pictureInPicture ? t("退出画中画", "Exit Picture in Picture", language) : t("进入画中画", "Enter Picture in Picture", language), action: picture)
-            Button(native ? t("使用悬浮标题栏", "Use Floating Title Bar", language) : t("使用系统标题栏", "Use System Title Bar", language), action: toggle)
-        }
-        Button(t("打开应用中心", "Open App Center", language), action: center)
     }
 }
 
@@ -2196,6 +2680,7 @@ private struct AvoAppRecordingStatus: View {
     let controls: AvoAppWindowControls
     @ObservedObject var chrome: AvoAppChromeState
     @ObservedObject var transport: PlayerTransport
+    let host: CenterModel?
     private var language: Int { transport.language }
 
     var body: some View {
@@ -2217,6 +2702,7 @@ private struct AvoAppRecordingStatus: View {
                         .accessibilityLabel(t("停止操作录制", "Stop operation recording", language))
                 }
             }
+            if let host { AvoAppFeedback(model: host) }
         }.fixedSize(horizontal: false, vertical: true)
     }
 
@@ -2233,6 +2719,19 @@ private struct AvoAppRecordingStatus: View {
     }
 }
 
+private struct AvoAppFeedback: View {
+    @ObservedObject var model: CenterModel
+
+    var body: some View {
+        if let progress = model.appInstallation {
+            InstallationStatusView(status: progress).frame(maxWidth: 340)
+        } else if let toast = model.toast {
+            ToastOverlay(toast: toast, action: model.toastAction) { model.dismissToast() }
+                .frame(maxWidth: 340)
+        }
+    }
+}
+
 private struct AvoAppToolSidebar: View {
     let controls: AvoAppWindowControls
     @ObservedObject var transport: PlayerTransport
@@ -2240,8 +2739,9 @@ private struct AvoAppToolSidebar: View {
     let key: (Int) -> Void
 
     var body: some View {
-        PlayerToolsSidebar(groups: sidebarTools, language: transport.language) {
-            controls.moreMenuContent(compact: chrome.compactControls, includesSidebarTools: false)
+        PlayerToolsSidebar(groups: sidebarTools) { overflow in
+            AppPanelButton(controls: controls, chrome: chrome, transport: transport,
+                           compact: chrome.compactControls, overflow: overflow)
         }
     }
 
@@ -2249,15 +2749,15 @@ private struct AvoAppToolSidebar: View {
         let language = transport.language
         return [
             [
-                PlayerSidebarTool(symbol: WbIcon.power, label: t("电源", "Power", language)) { key(26) },
-                PlayerSidebarTool(symbol: WbIcon.volumeUp, label: t("音量增大", "Volume Up", language)) { key(24) },
-                PlayerSidebarTool(symbol: WbIcon.volumeDown, label: t("音量减小", "Volume Down", language)) { key(25) },
+                PlayerSidebarTool(symbol: WbIcon.power, label: t("引擎电源键", "Engine Power Button", language), enabled: !controls.inputLocked) { key(26) },
+                PlayerSidebarTool(symbol: WbIcon.volumeUp, label: t("音量增大", "Volume Up", language), enabled: !controls.inputLocked) { key(24) },
+                PlayerSidebarTool(symbol: WbIcon.volumeDown, label: t("音量减小", "Volume Down", language), enabled: !controls.inputLocked) { key(25) },
                 PlayerSidebarTool(symbol: WbIcon.rotateRight, label: t("旋转窗口", "Rotate Window", language),
-                                  enabled: !chrome.rotating, action: controls.rotate),
+                                  enabled: !chrome.rotating && !controls.inputLocked, action: controls.rotate),
             ],
             [
                 PlayerSidebarTool(symbol: WbIcon.camera, label: t("截图", "Screenshot", language), action: controls.screenshot),
-                PlayerSidebarTool(symbol: WbIcon.installAPK, label: t("安装 APK", "Install APK", language), action: controls.install),
+                PlayerSidebarTool(symbol: WbIcon.installAPK, label: t("安装应用…", "Install Apps…", language), action: controls.install),
                 PlayerSidebarTool(symbol: WbIcon.folder, label: t("发送文件", "Send File", language), action: controls.send),
                 PlayerSidebarTool(symbol: "gamecontroller", label: t("游戏手柄", "Game Controllers", language), action: controls.gamepad),
             ],

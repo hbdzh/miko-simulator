@@ -516,7 +516,7 @@ struct PlayerScriptsView: View {
                 .buttonStyle(.borderless).help(t("回放", "Play", language))
                 .accessibilityLabel(t("回放", "Play", language) + " " + script.name)
             Button { optionsFor = script.id } label: { Image(systemName: "slider.horizontal.3") }
-                .buttonStyle(.borderless).help(t("回放设置", "Playback settings", language))
+                .buttonStyle(.borderless).tint(WbColor.textSecondary).help(t("回放设置", "Playback settings", language))
                 .accessibilityLabel(t("回放设置", "Playback settings", language) + " " + script.name)
                 .sheet(isPresented: Binding(get: { optionsFor == script.id }, set: { if !$0 { optionsFor = nil } })) {
                     VStack(alignment: .trailing) {
@@ -538,6 +538,7 @@ struct PlayerScriptsView: View {
                 Button(t("删除", "Delete", language), role: .destructive) { delete(script) }
             } label: { Image(systemName: "ellipsis") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .tint(WbColor.textSecondary)
             .help(t("更多操作", "More actions", language))
         }
         .padding(.vertical, 5)

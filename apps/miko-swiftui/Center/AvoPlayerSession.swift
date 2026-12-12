@@ -76,17 +76,23 @@ final class AvoPlayerSession {
             self.onGeometry?(size, Int(self.rotation))
             self.transport?.avoFrameSize(size)
         }
-        transport.onRefreshOutputMute = { [weak self] in self?.refreshOutputMute() }
-        transport.onSetOutputMute = { [weak self] muted in self?.setOutputMute(muted) }
+        transport.onRefreshOutputVolume = { [weak self] in self?.refreshOutputVolume() }
+        transport.onSetOutputVolume = { [weak self] volume in self?.setOutputVolume(volume) }
     }
 
-    private func refreshOutputMute() {
-        guard let model else { return }
-        model.call("audio.output.get", ["device": name]) { [weak transport, weak model] result in
-            guard let transport, !transport.outputMuteBusy else { return }
+    private var volumeRevision = 0
+    private var pendingVolume: Int?
+
+    private func refreshOutputVolume() {
+        guard let model, transport?.outputVolumeBusy == false else { return }
+        let revision = volumeRevision
+        model.call("audio.volume.get", ["device": name]) { [weak self, weak model] result in
+            guard let self, self.volumeRevision == revision, let transport = self.transport else { return }
             switch result {
             case .success(let value):
-                if let muted = (value as? [String: Any])?["muted"] as? Bool { transport.outputMuted = muted }
+                if let volume = ((value as? [String: Any])?["volume"] as? NSNumber)?.intValue {
+                    transport.outputVolume = max(0, min(100, volume))
+                }
             case .failure(let error): model?.showError(error)
             }
         }
@@ -103,15 +109,34 @@ final class AvoPlayerSession {
         }
     }
 
-    private func setOutputMute(_ muted: Bool) {
-        guard let model, let transport, !transport.outputMuteBusy else { return }
-        transport.outputMuteBusy = true
-        model.call("audio.output.set", ["device": name, "muted": muted]) { [weak transport, weak model] result in
-            guard let transport else { return }
-            transport.outputMuteBusy = false
+    private func setOutputVolume(_ volume: Int) {
+        let clamped = max(0, min(100, volume))
+        guard let transport else { return }
+        volumeRevision += 1
+        transport.outputVolume = clamped
+        pendingVolume = clamped
+        if !transport.outputVolumeBusy { sendVolume() }
+    }
+
+    // Keep the latest slider position while an engine update is in flight.
+    private func sendVolume() {
+        guard let model, let transport, let clamped = pendingVolume else { return }
+        pendingVolume = nil
+        transport.outputVolumeBusy = true
+        model.call("audio.volume.set", ["device": name, "volume": clamped]) { [weak self, weak model] result in
+            guard let self, let transport = self.transport else { return }
+            if self.pendingVolume != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.sendVolume() }
+                return
+            }
+            transport.outputVolumeBusy = false
             switch result {
-            case .success: transport.outputMuted = muted
-            case .failure(let error): model?.showError(error)
+            case .success(let value):
+                let actual = ((value as? [String: Any])?["volume"] as? NSNumber)?.intValue ?? clamped
+                transport.outputVolume = max(0, min(100, actual))
+            case .failure(let error):
+                model?.showError(error)
+                self.refreshOutputVolume()
             }
         }
     }
@@ -289,7 +314,7 @@ final class AvoPlayerSession {
             if let path = message["path"] { perform("media.screenshot", ["path": path], success: model.text("截图已保存", "Screenshot saved")) }
         case "install", "send_file", "push":
             if let path = message["path"] as? String {
-                let install = PlayerDrop.isPackage(URL(fileURLWithPath: path))
+                let install = message["type"] as? String != "push" && PlayerDrop.isPackage(URL(fileURLWithPath: path))
                 if install { model.installAppPackages([URL(fileURLWithPath: path)], preferredDevice: name) }
                 else { perform("file.push", ["local": path], success: model.text("文件已发送", "File sent")) }
             }
@@ -446,15 +471,21 @@ final class AvoPlayerSession {
     private func perform(_ command: String, _ values: [String: Any], success: String) {
         var values = values
         values["device"] = name
-        model?.call(command, values) { [weak transport] result in
+        model?.call(command, values) { [weak transport, weak model] result in
             switch result {
-            case .success: transport?.onStatus?(success)
+            case .success:
+                if command == "media.screenshot", let path = values["path"] as? String {
+                    model?.didSaveScreenshot(URL(fileURLWithPath: path))
+                }
+                transport?.onStatus?(success)
             case .failure(let error): transport?.onStatus?(error.localizedDescription)
             }
         }
     }
 
     func release() {
+        // App windows send their touches and keys through their own display.
+        let releaseEngine = appWindowTarget == nil || lastPad != nil
         stopGamepadFeedback()
         pending.removeAll()
         held.removeAll()
@@ -462,7 +493,7 @@ final class AvoPlayerSession {
         padButtons.removeAll()
         padAxes.removeAll()
         transport?.onGamepadReset?()
-        if transport?.syncFollowerLocked != true { enqueue(["type": "release"]) }
+        if releaseEngine, transport?.syncFollowerLocked != true { enqueue(["type": "release"]) }
     }
 
     private func enqueue(_ event: [String: Any], move: Int? = nil) {
@@ -605,8 +636,14 @@ final class AvoPlayerSession {
     }
 
     private func sampleGamepad() {
-        guard boot != nil, let transport, !transport.gamepadTestOnly, !transport.syncFollowerLocked, !transport.scriptPlaybackActive,
-              (isGamepadWindowActive?() ?? ((gamepadWindow ?? video.window)?.isKeyWindow == true)) else { return }
+        guard boot != nil, let transport, !transport.gamepadTestOnly, !transport.syncFollowerLocked, !transport.scriptPlaybackActive else { return }
+        guard isGamepadWindowActive?() ?? ((gamepadWindow ?? video.window)?.isKeyWindow == true) else {
+            if lastPad != nil || !padButtons.isEmpty || !padAxes.isEmpty {
+                transport.onReleasePlayerInput?()
+                release()
+            }
+            return
+        }
         let deadZone: Float = 0.08
         let controllers = GCController.controllers()
         if let selectedPad, !controllers.contains(where: { $0 === selectedPad }) {

@@ -3,6 +3,29 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct EnginePrimaryAction: View {
+    @ObservedObject var model: CenterModel
+    let device: Device
+
+    var body: some View {
+        switch model.isStartingDevice(device.id) ? .cancelStart : DeviceOverviewPrimaryAction(state: device.status.state) {
+        case .start:
+            Button(model.text("启动并打开", "Start & Open"), systemImage: "play") { model.startAndOpenDevice(device.id) }
+                .buttonStyle(WbPillButtonStyle(prominent: true))
+                .disabled(model.busy.contains(device.id))
+        case .stop:
+            Button(model.text("打开窗口", "Open Window"), systemImage: "macwindow") { model.focusOrOpenDeviceWindow(device.id) }
+                .buttonStyle(WbPillButtonStyle(prominent: true))
+        case .cancelStart where model.canCancelStart(device.id):
+            Button(model.text("取消启动", "Cancel Start")) { model.stop(device.id) }
+                .buttonStyle(WbPillButtonStyle())
+        case .cancelStart, .progress:
+            ProgressView().controlSize(.small)
+                .accessibilityLabel(device.statusText(language: model.language))
+        }
+    }
+}
+
 struct DeviceOverviewView: View {
     @ObservedObject var model: CenterModel
     @ObservedObject private var blur = MikoWindowBlur.shared
@@ -14,7 +37,8 @@ struct DeviceOverviewView: View {
 
     private var canOperate: Bool { device.running && !model.busy.contains(device.id) && model.busyHolder(for: device.id) == nil }
     private var filteredApps: [AndroidApp] {
-        model.apps.filter { appQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(appQuery) || $0.package.localizedCaseInsensitiveContains(appQuery) }
+        let term = appQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.apps.filter { term.isEmpty || $0.name.localizedCaseInsensitiveContains(term) || $0.package.localizedCaseInsensitiveContains(term) }
     }
 
     private func t(_ zh: String, _ en: String) -> String { model.text(zh, en) }
@@ -77,18 +101,23 @@ struct DeviceOverviewView: View {
                     }
                 }
                 ActionFlowLayout(spacing: 8) {
-                    primaryAction
+                    EnginePrimaryAction(model: model, device: device)
+                    if device.stopped && !model.isStartingDevice(device.id) {
+                        Button(t("后台启动", "Start in Background"), systemImage: "play") { model.start(device.id) }
+                            .buttonStyle(WbPillButtonStyle()).disabled(model.busy.contains(device.id))
+                    }
                     Button(t("引擎配置", "Engine settings"), systemImage: "slider.horizontal.3") {
                         let manager = model.engineManagementWindow?.window
                         model.presentDeviceSettings(device.id, relativeTo: manager?.attachedSheet ?? manager)
                     }.buttonStyle(WbPillButtonStyle()).controlSize(.regular)
                         .disabled(details == nil || model.busy.contains(device.id))
-                    Button(t("打开引擎窗口", "Open engine window"), systemImage: "macwindow") {
-                        model.focusOrOpenDeviceWindow(device.id)
-                    }.buttonStyle(WbPillButtonStyle()).controlSize(.regular)
                     Button(t("工具箱", "Toolbox"), systemImage: "wrench.and.screwdriver") {
                         model.openAdvanced(device.id, name: device.name)
                     }.buttonStyle(WbPillButtonStyle()).controlSize(.regular)
+                    if device.running && !model.isStartingDevice(device.id) {
+                        Button(t("停止", "Stop"), systemImage: "stop") { model.stop(device.id) }
+                            .buttonStyle(WbPillButtonStyle()).disabled(model.busy.contains(device.id))
+                    }
                     EngineActionsButton(model: model, device: device)
                         .frame(width: 30, height: 28)
                         .background(Color.primary.opacity(blur.isEnabled ? 0.07 : 0.045),
@@ -116,24 +145,6 @@ struct DeviceOverviewView: View {
             .foregroundStyle(color).padding(.horizontal, 10).padding(.vertical, 5)
             .background(color.opacity(0.1), in: Capsule())
     }
-    @ViewBuilder private var primaryAction: some View {
-        switch model.isStartingDevice(device.id) ? .cancelStart : DeviceOverviewPrimaryAction(state: device.status.state) {
-        case .stop:
-            Button(t("停止", "Stop"), systemImage: "stop") { model.stop(device.id) }
-                .buttonStyle(WbPillButtonStyle(prominent: true)).controlSize(.regular)
-                .disabled(model.busy.contains(device.id))
-        case .start:
-            Button(t("启动", "Start"), systemImage: "play") { model.start(device.id) }
-                .buttonStyle(WbPillButtonStyle(prominent: true)).controlSize(.regular)
-                .disabled(model.busy.contains(device.id))
-        case .cancelStart:
-            Button(t("取消启动", "Cancel start")) { model.stop(device.id) }
-                .buttonStyle(WbPillButtonStyle()).controlSize(.regular).disabled(!model.canCancelStart(device.id))
-        case .progress:
-            ProgressView().controlSize(.small)
-        }
-    }
-
     private var mainColumn: some View {
         VStack(spacing: 20) {
             OverviewInfoCard(title: t("文件与媒体", "Files & media"), compact: true) {
@@ -166,6 +177,9 @@ struct DeviceOverviewView: View {
                     appSearch
                 }
             }
+            if let progress = model.appInstallation, progress.device == device.id {
+                InstallationStatusView(status: progress)
+            }
             if !device.running && model.apps.isEmpty {
                 emptyState("square.grid.2x2", t("启动引擎后查看已安装应用。", "Start the engine to see installed apps."))
             } else if model.appsLoading {
@@ -175,9 +189,12 @@ struct DeviceOverviewView: View {
                 Button(t("重试", "Retry")) { model.load(device.id) }
                     .buttonStyle(WbPillButtonStyle())
             } else if filteredApps.isEmpty {
-                emptyState("square.grid.2x2", appQuery.isEmpty
-                           ? t("尚未安装可启动的应用。", "No launchable apps installed yet.")
-                           : t("没有匹配的应用。", "No matching apps."))
+                if model.apps.isEmpty {
+                    emptyState("square.grid.2x2", t("尚未安装可启动的应用。", "No launchable apps installed yet."))
+                } else {
+                    emptyState("magnifyingglass", t("没有匹配的应用。", "No matching apps."))
+                    Button(t("清除搜索", "Clear Search")) { appQuery = "" }.buttonStyle(.link)
+                }
             } else {
                 appsGrid
                 if filteredApps.count > 6 {
@@ -220,12 +237,11 @@ struct DeviceOverviewView: View {
                             Text(app.name).font(.system(size: 13, weight: .semibold)).lineLimit(1).help(app.name)
                             Text(app.package).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).help(app.package)
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                        Button { model.openSeparateAppWindow(app, device: device.id) } label: { Image(systemName: "play") }
-                            .buttonStyle(WbPillButtonStyle()).disabled(model.busy.contains(device.id))
-                            .help(t("启动", "Launch") + " " + app.name)
-                            .accessibilityLabel(t("启动", "Launch") + " " + app.name)
+                        AppInstanceButton(model: model, windows: model.avoAppWindows, app: app, engine: device)
+                            .labelStyle(.iconOnly).buttonStyle(WbPillButtonStyle())
+                            .accessibilityHint(app.name)
                         Menu {
-                            Button(t("键位设置…", "Key Mapping…")) { model.avoAppWindows.openMapping(app, device: device.id) }
+                            Button(t("键位映射…", "Key Mapping…")) { model.avoAppWindows.openMapping(app, device: device.id) }
                             Button(t("卸载…", "Uninstall…"), role: .destructive) { model.uninstallLibraryApp(app, device: device) }
                         } label: {
                             Label(t("管理 \(app.name)", "Manage \(app.name)"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)
@@ -249,9 +265,10 @@ struct DeviceOverviewView: View {
             .frame(height: 30).disabled((!device.running && model.apps.isEmpty) || model.appsLoading)
     }
     private var installButton: some View {
-        Button(t("安装 APK", "Install APK"), systemImage: "square.and.arrow.down") {
-            model.chooseFile(device: device.id, apk: true)
-        }.buttonStyle(WbPillButtonStyle()).controlSize(.large).disabled(model.busy.contains(device.id))
+        Button(t("安装应用", "Install Apps"), systemImage: "plus") {
+            model.chooseAppPackages(device: device.id)
+        }.buttonStyle(WbPillButtonStyle()).controlSize(.large)
+            .disabled(model.busy.contains(device.id) || model.installingAppPackages)
             .accessibilityIdentifier("overview-install-apk")
     }
     private func receiveAPK(_ providers: [NSItemProvider]) -> Bool {
@@ -261,7 +278,7 @@ struct DeviceOverviewView: View {
         ActionFlowLayout(spacing: 16) {
             Button(t("截图", "Screenshot"), systemImage: "camera") { model.screenshot(device: device.id) }
                 .disabled(!canOperate)
-            Button(model.recording.contains(device.id) ? t("停止录屏", "Stop recording") : t("录屏", "Record"), systemImage: "video") {
+            Button(model.recording.contains(device.id) ? t("停止引擎录屏", "Stop engine recording") : t("录制引擎画面", "Record engine screen"), systemImage: "video") {
                 model.toggleRecording(device: device.id)
             }.disabled(!canOperate && !model.recording.contains(device.id))
             Button(t("发送文件", "Send file"), systemImage: "arrow.up.doc") { model.chooseFile(device: device.id, apk: false) }

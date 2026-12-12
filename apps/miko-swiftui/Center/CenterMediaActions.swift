@@ -36,19 +36,48 @@ extension CenterModel {
             }
         }
     }
-    func chooseFile(device:String, apk:Bool) {
-        if apk { chooseAppPackages(device: device); return }
-        let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        if apk { panel.allowedContentTypes = PlayerDrop.packageTypes }
-        guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
-        operation(apk ? "file.install" : "file.push",id:device,params:apk ? ["apk":url.path,"replace":true] : ["local":url.path])
+    func chooseFile(device: String, apk: Bool, relativeTo owner: NSWindow? = nil) {
+        if apk { chooseAppPackages(device: device, relativeTo: owner); return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.prompt = text("发送", "Send")
+        panel.message = text("文件将复制到引擎，安装包也只传输。", "Copy files to the engine without installing packages.")
+        guard panel.runOwnedModal(for: owner ?? NSApp.keyWindow) == .OK, let url = panel.url else { return }
+        sendToEngine(url, device: device)
     }
+
+    func sendToEngine(_ url: URL, device: String) {
+        guard !busy.contains(device) else { showError(text("引擎正忙", "Engine is busy")); return }
+        showToast(text("正在发送文件…", "Sending file…"))
+        operation("file.push", id: device, params: ["local": url.path], then: { [weak self] in
+            guard let self else { return }
+            self.showToast(self.text("文件已发送", "File sent"))
+        })
+    }
+
+    func didSaveScreenshot(_ url: URL) {
+        titlebarDefaults.set(url.path, forKey: "lastScreenshotPath")
+        showToast(text("截图已保存", "Screenshot saved"), action: (text("在访达中显示", "Show in Finder"), {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }))
+    }
+
     func screenshot(device:String) {
         let panel = NSSavePanel(); panel.allowedContentTypes = [.png]; panel.nameFieldStringValue = text("miko 截图.png", "miko screenshot.png")
         guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
-        operation("media.screenshot",id:device,params:["path":url.path])
+        operation("media.screenshot",id:device,params:["path":url.path], then: { [weak self] in self?.didSaveScreenshot(url) })
     }
+    var lastScreenshot: URL? {
+        guard let path = titlebarDefaults.string(forKey: "lastScreenshotPath"),
+              FileManager.default.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
     func openScreenshotFolder() {
+        if let lastScreenshot {
+            NSWorkspace.shared.activateFileViewerSelecting([lastScreenshot])
+            return
+        }
         let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Pictures/miko",isDirectory:true)
         do {
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -56,7 +85,10 @@ extension CenterModel {
         } catch { showError(error) }
     }
     func toggleRecording(device: String) {
-        if avoAppWindows.stopRecording(device: device) { return }
+        if players[device]?.transport.recording != .recording, let app = avoAppWindows.recordingApps(device: device).first {
+            showError(text("请先在「\(app)」窗口停止录屏。", "Stop recording in the \(app) window first."))
+            return
+        }
         if let player = players[device], player.transport.linkState.isRunning {
             player.transport.toggleRecording()
             return

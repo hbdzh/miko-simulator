@@ -126,6 +126,14 @@ struct OutputMuteSet {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct OutputVolumeSet {
+    device: String,
+    /// Output media volume percentage (0-100); 0 mutes device output.
+    volume: u8,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SystemWriteSet {
     device: String,
     enabled: bool,
@@ -161,6 +169,8 @@ struct Definition {
     shell_root: bool,
     #[serde(default)]
     output_muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_volume: Option<u8>,
     #[serde(default)]
     cameras: camera::Cameras,
     #[serde(default)]
@@ -507,6 +517,7 @@ fn import(ctx: &CallCtx, params: Create) -> MikoResult<Definition> {
         root_enabled: params.root_enabled,
         shell_root: params.shell_root,
         output_muted: false,
+        output_volume: None,
         cameras: camera::Cameras::default(),
         network: network::Settings::default(),
     };
@@ -915,6 +926,17 @@ impl SyncOptions {
         let InputEvent::Touch { id, x, y, down } = *event else {
             return event.clone();
         };
+        let (x, y) = self.adapt_point(x, y, source, target);
+        InputEvent::Touch { id, x, y, down }
+    }
+
+    fn adapt_point(
+        self,
+        x: u16,
+        y: u16,
+        source: (u32, u32, u32),
+        target: (u32, u32, u32),
+    ) -> (u16, u16) {
         let oriented = |(width, height, rotation): (u32, u32, u32)| {
             if rotation.is_multiple_of(2) {
                 DisplaySize { width, height }
@@ -925,7 +947,7 @@ impl SyncOptions {
                 }
             }
         };
-        let (x, y) = if self.adaptation == SyncAdaptation::Letterbox {
+        if self.adaptation == SyncAdaptation::Letterbox {
             let (x, y) = rotate_touch(x, y, (4 - source.2) % 4);
             let (x, y) = oriented(source).project(
                 (f64::from(x) / 32767.0, f64::from(y) / 32767.0),
@@ -938,8 +960,7 @@ impl SyncOptions {
             )
         } else {
             rotate_touch(x, y, (target.2 + 4 - source.2) % 4)
-        };
-        InputEvent::Touch { id, x, y, down }
+        }
     }
 }
 
@@ -1367,6 +1388,12 @@ impl AvoProvider {
         };
         let mut instance = Instance::start(spec, &ctx.cancel).await?;
         network::restore(&mut instance, &profile.network).await;
+        if let Some(volume) = profile.output_volume
+            && !profile.output_muted
+            && volume > 0
+        {
+            let _ = instance.set_output_volume(volume).await;
+        }
         let boot_id = instance.boot_id();
         let events = Arc::downgrade(&ctx.daemon);
         let guest_device = name.to_owned();
@@ -1436,7 +1463,7 @@ impl AvoProvider {
             .lock()
             .await
             .insert(name.to_owned(), vm.clone());
-        Self::info(name, vm).await
+        Self::info(name, vm, false).await
     }
 
     async fn by_boot(&self, boot: Uuid) -> MikoResult<Running> {
@@ -1800,9 +1827,10 @@ impl AvoProvider {
         drop(slot);
         if let Some(active) = sync
             .as_mut()
-            .filter(|active| active.leader == target.boot_id)
+            .filter(|active| active.leader == target.boot_id && active.options.allows(&event))
         {
             active.options.delay().await;
+            let mut forwarded = false;
             for &boot in &active.followers {
                 let result: MikoResult<()> = async {
                     let follower = self.by_boot(boot).await?;
@@ -1819,53 +1847,42 @@ impl AvoProvider {
                     if session.instance.app_window_input_busy(scanout, id, 0)? {
                         return Ok(());
                     }
-                    if active.options.allows(&event) {
-                        let target_geometry = session.instance.app_window_geometry(scanout, id)?;
-                        let mapped: Vec<_> = snapshot
-                            .iter()
-                            .map(|&(id, x, y)| {
-                                match active.options.adapt(
-                                    &InputEvent::Touch {
-                                        id,
-                                        x,
-                                        y,
-                                        down: true,
-                                    },
-                                    geometry,
-                                    target_geometry,
-                                ) {
-                                    InputEvent::Touch { id, x, y, .. } => (id, x, y),
-                                    _ => (id, x, y),
-                                }
-                            })
-                            .collect();
-                        Self::apply_app_flow(
-                            &mut session.instance,
-                            scanout,
-                            id,
-                            0,
-                            &event,
-                            &mapped,
-                            meta,
-                        )
-                        .await?;
-                    }
+                    let target_geometry = session.instance.app_window_geometry(scanout, id)?;
+                    let mapped: Vec<_> = snapshot
+                        .iter()
+                        .map(|&(id, x, y)| {
+                            let (x, y) =
+                                active.options.adapt_point(x, y, geometry, target_geometry);
+                            (id, x, y)
+                        })
+                        .collect();
+                    Self::apply_app_flow(
+                        &mut session.instance,
+                        scanout,
+                        id,
+                        0,
+                        &event,
+                        &mapped,
+                        meta,
+                    )
+                    .await?;
+                    forwarded = true;
                     Ok(())
                 }
                 .await;
                 if let Err(error) = result {
                     if let Some(session) = vm.session.lock().await.as_mut() {
-                        session.instance.release_app_window_touches(owner).await;
+                        session
+                            .instance
+                            .release_app_window_input(target.scanout, target.window_id, owner)
+                            .await;
                     }
-                    self.release_followers(&active.followers).await;
+                    self.release_follower_app(&active.followers, &package).await;
                     points.clear();
                     return Err(error);
                 }
             }
-            if !active.followers.is_empty()
-                && active.options.allows(&event)
-                && !matches!(event, InputEvent::Release)
-            {
+            if forwarded && !matches!(event, InputEvent::Release) {
                 active.forwarded += 1;
             }
         }
@@ -1888,7 +1905,7 @@ impl AvoProvider {
                     .await
             }
             InputEvent::Release => {
-                instance.release_app_window_touches(owner).await;
+                instance.release_app_window_input(scanout, id, owner).await;
                 Ok(())
             }
             InputEvent::Text { text } => instance.text_app_window(scanout, id, text).await,
@@ -1902,6 +1919,20 @@ impl AvoProvider {
                     .await
             }
             _ => Err(MikoError::usage("unsupported app window playback input")),
+        }
+    }
+
+    async fn release_follower_app(&self, followers: &BTreeSet<Uuid>, package: &str) {
+        for &boot in followers {
+            if let Ok(vm) = self.by_boot(boot).await
+                && let Some(session) = vm.session.lock().await.as_mut()
+                && let Some((scanout, id)) = session.instance.app_window_for_package(package)
+            {
+                session
+                    .instance
+                    .release_app_window_input(scanout, id, 0)
+                    .await;
+            }
         }
     }
 
@@ -1921,23 +1952,22 @@ impl AvoProvider {
     pub(crate) async fn reap(&self) {
         let running = self.running.lock().await.clone();
         for vm in running.into_values() {
-            let exited = match vm.session.try_lock() {
-                Ok(mut slot) => {
-                    if let Some(session) = slot.as_mut() {
-                        let exited = session.instance.exited();
-                        if !exited && session.instance.gamepad_idle() {
-                            let _ = session.instance.unplug_gamepad().await;
-                        }
-                        exited
-                    } else {
-                        false
-                    }
-                }
-                Err(_) => false,
-            };
-            if exited {
-                self.stop_boot(vm.boot_id).await;
-            }
+            self.reap_vm(&vm).await;
+        }
+    }
+
+    async fn reap_vm(&self, vm: &Running) {
+        let Ok(mut slot) = vm.session.try_lock() else {
+            return;
+        };
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        if session.instance.exited() {
+            drop(slot);
+            self.stop_boot(vm.boot_id).await;
+        } else if session.instance.gamepad_idle() {
+            let _ = session.instance.unplug_gamepad().await;
         }
     }
 
@@ -2020,11 +2050,14 @@ impl AvoProvider {
         }
     }
 
-    async fn info(device: &str, running: Running) -> MikoResult<Value> {
+    async fn info(device: &str, running: Running, hold_active: bool) -> MikoResult<Value> {
         let slot = running.session.lock().await;
         let Some(session) = slot.as_ref() else {
             return Ok(Value::Null);
         };
+        if hold_active {
+            session.instance.wake().await?;
+        }
         let info: ConnectionInfo = session.instance.info()?;
         #[derive(Serialize)]
         struct Named<'a> {
@@ -2284,6 +2317,14 @@ impl CommandProvider for AvoProvider {
             CommandSpec::new::<OutputMuteSet>(
                 "audio.output.set",
                 "Mute or unmute all device output",
+            ),
+            CommandSpec::new::<DeviceParams>(
+                "audio.volume.get",
+                "Read the device output media volume percentage (0-100)",
+            ),
+            CommandSpec::new::<OutputVolumeSet>(
+                "audio.volume.set",
+                "Set the device output media volume percentage (0-100)",
             ),
             CommandSpec::new::<camera::Set>(
                 "camera.set",
@@ -2756,7 +2797,7 @@ impl CommandProvider for AvoProvider {
                 let storage = device_root(ctx).join(&device);
                 let running = self.running.lock().await.get(&device).cloned();
                 let connection = match running {
-                    Some(vm) => Self::info(&device, vm).await?,
+                    Some(vm) => Self::info(&device, vm, false).await?,
                     None => Value::Null,
                 };
                 let usage_root = storage.clone();
@@ -3295,7 +3336,8 @@ impl CommandProvider for AvoProvider {
                 let _profiles = self.profiles.lock().await;
                 let mut profile = read_profile(&profiles(ctx), &device)?;
                 if let Some(muted) = muted {
-                    if let Some(vm) = self.running.lock().await.get(&device).cloned() {
+                    let vm = self.running.lock().await.get(&device).cloned();
+                    if let Some(vm) = vm {
                         let mut slot = vm.session.lock().await;
                         let session = slot
                             .as_mut()
@@ -3304,10 +3346,88 @@ impl CommandProvider for AvoProvider {
                         session.instance.set_output_muted(muted).await?;
                     }
                     profile.output_muted = muted;
+                    if !muted && profile.output_volume == Some(0) {
+                        profile.output_volume = None;
+                    }
                     write_profile(ctx, &profile, true)?;
                     ctx.daemon.emit("device.changed", json!({"device": device}));
                 }
                 Ok(json!({"device": device, "muted": profile.output_muted}))
+            }
+            "audio.volume.get" | "audio.volume.set" => {
+                let (device, requested) = if method == "audio.volume.set" {
+                    let request: OutputVolumeSet = parse_params(params)?;
+                    if request.volume > 100 {
+                        return Err(MikoError::usage("volume must be between 0 and 100"));
+                    }
+                    (request.device, Some(request.volume))
+                } else {
+                    (parse_params::<DeviceParams>(params)?.device, None)
+                };
+                let device = name(&device)?;
+                let starting = self.starting.lock().await;
+                if starting.contains(&device) && requested.is_some() {
+                    return Err(MikoError::busy("the device is starting"));
+                }
+                let _profiles = self.profiles.lock().await;
+                let mut profile = read_profile(&profiles(ctx), &device)?;
+                // Never hold the device registry while waiting for a session.
+                // stop_boot removes the entry after shutting down that session.
+                let vm = self.running.lock().await.get(&device).cloned();
+                if let Some(requested) = requested {
+                    let mut actual = requested;
+                    if let Some(vm) = vm {
+                        let mut slot = vm.session.lock().await;
+                        let session = slot
+                            .as_mut()
+                            .ok_or_else(|| MikoError::busy("the device is starting"))?;
+                        session.instance.wake().await?;
+                        if requested == 0 {
+                            session.instance.set_output_muted(true).await?;
+                            let _ = session.instance.set_output_volume(0).await;
+                        } else {
+                            actual = session.instance.set_output_volume(requested).await?;
+                            if profile.output_muted {
+                                session.instance.set_output_muted(false).await?;
+                            }
+                        }
+                    }
+                    profile.output_muted = requested == 0;
+                    profile.output_volume = Some(actual);
+                    write_profile(ctx, &profile, true)?;
+                    ctx.daemon.emit("device.changed", json!({"device": device}));
+                    return Ok(json!({
+                        "device": device,
+                        "volume": actual,
+                        "muted": profile.output_muted,
+                    }));
+                }
+                drop(_profiles);
+                drop(starting);
+                let saved = profile.output_volume.unwrap_or(100);
+                let volume = if profile.output_muted {
+                    0
+                } else if let Some(vm) = vm {
+                    let slot = vm.session.lock().await;
+                    if let Some(session) = slot.as_ref()
+                        && !session.instance.paused().await
+                    {
+                        let adb = session.instance.adb()?;
+                        drop(slot);
+                        miko_backend::avo::output_volume(&adb)
+                            .await
+                            .unwrap_or(saved)
+                    } else {
+                        saved
+                    }
+                } else {
+                    saved
+                };
+                Ok(json!({
+                    "device": device,
+                    "volume": volume,
+                    "muted": profile.output_muted,
+                }))
             }
             "microphone.get" | "microphone.set" => {
                 let (device, enabled) = if method == "microphone.set" {
@@ -3356,7 +3476,9 @@ impl CommandProvider for AvoProvider {
                 if instance.paused().await {
                     return Ok(json!({"paused": true, "processes": []}));
                 }
-                let output = instance.adb()?.shell("ps -A -o PID,UID,RSS,TIME+,NAME; echo MIKO_MEMORY; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo").await?;
+                let adb = instance.adb()?;
+                drop(slot);
+                let output = adb.shell("ps -A -o PID,UID,RSS,TIME+,NAME; echo MIKO_MEMORY; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo").await?;
                 let (processes, memory) = output.split_once("MIKO_MEMORY").unwrap_or((&output, ""));
                 let rows: Vec<_> = processes.lines().skip(1).filter_map(|line| {
                     let mut fields = line.split_whitespace();
@@ -3368,8 +3490,7 @@ impl CommandProvider for AvoProvider {
                     if uid < 10000 || process.starts_with('[') { return None; }
                     let (minutes, seconds) = time.rsplit_once(':')?;
                     let seconds = seconds.parse::<f64>().ok()?;
-                    let parts: Vec<_> = minutes.split(':').collect();
-                    let elapsed = parts.iter().try_fold(0f64, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n))? * 60.0 + seconds;
+                    let elapsed = minutes.split(':').try_fold(0f64, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n))? * 60.0 + seconds;
                     Some(json!({"pid": pid, "uid": uid, "memory_kib": memory_kib, "cpu_seconds": elapsed, "name": process}))
                 }).collect();
                 let value = |key: &str| {
@@ -3510,15 +3631,24 @@ impl CommandProvider for AvoProvider {
                 let vm = self.by_boot(target.boot_id).await?;
                 if method == "avo.app_window_info" {
                     let mut slot = vm.session.lock().await;
+                    let instance = &slot
+                        .as_ref()
+                        .ok_or_else(|| MikoError::not_found("the Avo boot has stopped"))?
+                        .instance;
+                    let (scanout, id) = (target.scanout, target.window_id);
+                    let Some((adb, android)) = instance.app_rotation_source(scanout, id).await?
+                    else {
+                        return Ok(json!(instance.app_window_info(scanout, id)?));
+                    };
+                    drop(slot);
+                    let rotation = adb.viewport_rotation(android).await;
+                    slot = vm.session.lock().await;
                     let instance = &mut slot
                         .as_mut()
                         .ok_or_else(|| MikoError::not_found("the Avo boot has stopped"))?
                         .instance;
-                    return Ok(json!(
-                        instance
-                            .refresh_app_window_info(target.scanout, target.window_id)
-                            .await?
-                    ));
+                    instance.update_app_rotation(scanout, id, android, rotation);
+                    return Ok(json!(instance.app_window_info(scanout, id)?));
                 }
                 let sync = self.sync.lock().await;
                 let mut slot = vm.session.lock().await;
@@ -3526,8 +3656,8 @@ impl CommandProvider for AvoProvider {
                     .as_mut()
                     .ok_or_else(|| MikoError::not_found("the Avo boot has stopped"))?
                     .instance;
+                let package = instance.app_window_package(target.scanout, target.window_id)?;
                 if method == "avo.app_window_rotate" {
-                    let package = instance.app_window_package(target.scanout, target.window_id)?;
                     let updated = instance
                         .rotate_app_window(target.scanout, target.window_id)
                         .await?;
@@ -3550,13 +3680,7 @@ impl CommandProvider for AvoProvider {
                     .as_ref()
                     .filter(|active| active.leader == target.boot_id)
                 {
-                    for &boot in &active.followers {
-                        if let Ok(follower) = self.by_boot(boot).await
-                            && let Some(session) = follower.session.lock().await.as_mut()
-                        {
-                            session.instance.release_app_window_touches(0).await;
-                        }
-                    }
+                    self.release_follower_app(&active.followers, &package).await;
                 }
                 Ok(json!({}))
             }
@@ -3608,14 +3732,12 @@ impl CommandProvider for AvoProvider {
                     return Err(MikoError::busy("operation recording playback owns input"));
                 }
                 let instance = &mut session.instance;
-                let package = instance.app_window_package(target.scanout, target.window_id)?;
                 let owner = ctx
                     .connection
                     .ok_or_else(|| MikoError::usage("app input requires a connection"))?;
                 if instance.app_window_input_busy(target.scanout, target.window_id, owner)? {
                     return Err(MikoError::busy("another source owns the app window input"));
                 }
-                let geometry = instance.app_window_geometry(target.scanout, target.window_id)?;
                 let mut touch_points = None;
                 if let Some(key) = params.key {
                     if let Some(down) = params.key_down {
@@ -3651,39 +3773,24 @@ impl CommandProvider for AvoProvider {
                         .connection
                         .filter(|id| ctx.daemon.connection_alive(*id))
                         .ok_or_else(|| MikoError::not_found("input client disconnected"))?;
-                    if let Some(points) = params.points {
+                    let points: Vec<_> = if let Some(points) = params.points {
                         if points.len() > 10 {
                             return Err(MikoError::usage("Avo supports up to ten active touches"));
                         }
-                        let points: Vec<_> = points
+                        points
                             .into_iter()
                             .map(|point| (point.id, point.x.min(32767), point.y.min(32767)))
-                            .collect();
-                        instance
-                            .touch_app_window_points(
-                                target.scanout,
-                                target.window_id,
-                                conn,
-                                &points,
-                            )
-                            .await?;
-                        touch_points = Some(points);
+                            .collect()
                     } else {
-                        instance
-                            .touch_app_window(
-                                target.scanout,
-                                target.window_id,
-                                conn,
-                                params.position,
-                            )
-                            .await?;
-                        touch_points = Some(
-                            params
-                                .position
-                                .map(|[x, y]| vec![(1, x, y)])
-                                .unwrap_or_default(),
-                        );
-                    }
+                        params
+                            .position
+                            .map(|[x, y]| vec![(1, x, y)])
+                            .unwrap_or_default()
+                    };
+                    instance
+                        .touch_app_window_points(target.scanout, target.window_id, conn, &points)
+                        .await?;
+                    touch_points = Some(points);
                 }
                 let mut event_count = None;
                 if let Some(recording) = session.recording.as_mut().filter(|recording| {
@@ -3696,7 +3803,7 @@ impl CommandProvider for AvoProvider {
                     if let Some(points) = &touch_points {
                         let next: BTreeMap<_, _> =
                             points.iter().map(|&(id, x, y)| (id, (x, y))).collect();
-                        let previous = std::mem::replace(&mut recording.app_points, next.clone());
+                        let previous = std::mem::take(&mut recording.app_points);
                         for (&id, &(x, y)) in &previous {
                             if !next.contains_key(&id) {
                                 recording.record(&InputEvent::Touch {
@@ -3717,6 +3824,7 @@ impl CommandProvider for AvoProvider {
                                 });
                             }
                         }
+                        recording.app_points = next;
                     } else if let Some(text) = &params.paste {
                         recording.record(&InputEvent::EditingShortcut {
                             key: EditingShortcut::V,
@@ -3750,12 +3858,24 @@ impl CommandProvider for AvoProvider {
                     }
                     event_count = Some(recording.recorder.event_count());
                 }
-                drop(slot);
                 if let Some(active) = sync
                     .as_mut()
                     .filter(|active| active.leader == target.boot_id)
                 {
+                    let enabled = match params.key {
+                        Some(3 | 4 | 24 | 25 | 26 | 187) => active.options.sync_tool_keys,
+                        Some(_) => active.options.sync_keyboard,
+                        None => touch_points.is_some() || active.options.sync_text,
+                    };
+                    if !enabled {
+                        return Ok(json!({"event_count": event_count}));
+                    }
+                    let package = instance.app_window_package(target.scanout, target.window_id)?;
+                    let geometry =
+                        instance.app_window_geometry(target.scanout, target.window_id)?;
+                    drop(slot);
                     active.options.delay().await;
+                    let mut forwarded = false;
                     for &boot in &active.followers {
                         let result: MikoResult<()> = async {
                             let follower = self.by_boot(boot).await?;
@@ -3778,19 +3898,13 @@ impl CommandProvider for AvoProvider {
                                 let mapped: Vec<_> = points
                                     .iter()
                                     .map(|&(id, x, y)| {
-                                        match active.options.adapt(
-                                            &InputEvent::Touch {
-                                                id,
-                                                x,
-                                                y,
-                                                down: true,
-                                            },
+                                        let (x, y) = active.options.adapt_point(
+                                            x,
+                                            y,
                                             geometry,
                                             target_geometry,
-                                        ) {
-                                            InputEvent::Touch { id, x, y, .. } => (id, x, y),
-                                            _ => (id, x, y),
-                                        }
+                                        );
+                                        (id, x, y)
                                     })
                                     .collect();
                                 session
@@ -3798,60 +3912,46 @@ impl CommandProvider for AvoProvider {
                                     .touch_app_window_points(scanout, id, 0, &mapped)
                                     .await?;
                             } else if let Some(key) = params.key {
-                                let enabled = if matches!(key, 3 | 4 | 24 | 25 | 26 | 187) {
-                                    active.options.sync_tool_keys
+                                if let Some(down) = params.key_down {
+                                    session
+                                        .instance
+                                        .key_app_window_event(
+                                            scanout,
+                                            id,
+                                            0,
+                                            key,
+                                            down,
+                                            params.key_meta.unwrap_or(0),
+                                        )
+                                        .await?;
                                 } else {
-                                    active.options.sync_keyboard
-                                };
-                                if enabled {
-                                    if let Some(down) = params.key_down {
-                                        session
-                                            .instance
-                                            .key_app_window_event(
-                                                scanout,
-                                                id,
-                                                0,
-                                                key,
-                                                down,
-                                                params.key_meta.unwrap_or(0),
-                                            )
-                                            .await?;
-                                    } else {
-                                        session.instance.key_app_window(scanout, id, key).await?;
-                                    }
+                                    session.instance.key_app_window(scanout, id, key).await?;
                                 }
                             } else if let Some(text) = &params.paste {
-                                if active.options.sync_text {
-                                    session.instance.paste_app_window(scanout, id, text).await?;
-                                }
-                            } else if let Some(text) = &params.text
-                                && active.options.sync_text
-                            {
+                                session.instance.paste_app_window(scanout, id, text).await?;
+                            } else if let Some(text) = &params.text {
                                 session.instance.text_app_window(scanout, id, text).await?;
                             }
+                            forwarded = true;
                             Ok(())
                         }
                         .await;
                         if let Err(error) = result {
-                            if let Some(conn) = ctx.connection
-                                && let Some(session) = vm.session.lock().await.as_mut()
-                            {
-                                session.instance.release_app_window_touches(conn).await;
+                            if let Some(session) = vm.session.lock().await.as_mut() {
+                                session
+                                    .instance
+                                    .release_app_window_input(
+                                        target.scanout,
+                                        target.window_id,
+                                        owner,
+                                    )
+                                    .await;
                             }
-                            self.release_followers(&active.followers).await;
+                            self.release_follower_app(&active.followers, &package).await;
                             return Err(error);
                         }
                     }
-                    let forwarded = touch_points.is_some()
-                        || params.key.is_some_and(|key| {
-                            if matches!(key, 3 | 4 | 24 | 25 | 26 | 187) {
-                                active.options.sync_tool_keys
-                            } else {
-                                active.options.sync_keyboard
-                            }
-                        })
-                        || (params.text.is_some() && active.options.sync_text);
-                    if forwarded && !active.followers.is_empty() {
+                    if forwarded {
                         active.forwarded += 1;
                     }
                 }
@@ -3942,19 +4042,12 @@ impl CommandProvider for AvoProvider {
                     .as_deref()
                     .unwrap_or("Avo")
                     .to_ascii_lowercase();
-                self.reap().await;
                 let vm = self.running.lock().await.get(&device).cloned();
-                match vm {
-                    Some(vm) => {
-                        if params.hold_active
-                            && let Some(session) = vm.session.lock().await.as_ref()
-                        {
-                            session.instance.wake().await?;
-                        }
-                        Self::info(&device, vm).await
-                    }
-                    None => Ok(Value::Null),
-                }
+                let Some(vm) = vm else {
+                    return Ok(Value::Null);
+                };
+                self.reap_vm(&vm).await;
+                Self::info(&device, vm, params.hold_active).await
             }
             "avo.list" => {
                 let _: NoParams = parse_params(params)?;
@@ -3962,7 +4055,7 @@ impl CommandProvider for AvoProvider {
                 let running = self.running.lock().await.clone();
                 let mut result = Vec::new();
                 for (name, vm) in running {
-                    let info = Self::info(&name, vm).await?;
+                    let info = Self::info(&name, vm, false).await?;
                     if !info.is_null() {
                         result.push(info);
                     }
@@ -4203,19 +4296,27 @@ impl CommandProvider for AvoProvider {
                     })
                     .ok_or_else(|| MikoError::not_found("no active recording for this player"))?;
                 drop(slot);
-                if recording.app_window.is_some() {
+                if let Some(target) = recording.app_window {
                     let sync = self.sync.lock().await;
-                    if let Some(session) = vm.session.lock().await.as_mut() {
-                        session
-                            .instance
-                            .release_app_window_touches(recording.owner)
+                    let mut slot = vm.session.lock().await;
+                    if let Some(session) = slot.as_mut() {
+                        let instance = &mut session.instance;
+                        instance
+                            .release_app_window_input(
+                                target.scanout,
+                                target.window_id,
+                                recording.owner,
+                            )
                             .await;
-                    }
-                    if let Some(active) = sync
-                        .as_ref()
-                        .filter(|active| active.leader == params.boot_id)
-                    {
-                        self.release_followers(&active.followers).await;
+                        if let Some(active) = sync
+                            .as_ref()
+                            .filter(|active| active.leader == params.boot_id)
+                            && let Ok(package) =
+                                instance.app_window_package(target.scanout, target.window_id)
+                        {
+                            drop(slot);
+                            self.release_follower_app(&active.followers, &package).await;
+                        }
                     }
                 } else {
                     let _ = self

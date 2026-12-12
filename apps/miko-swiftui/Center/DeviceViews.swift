@@ -55,7 +55,7 @@ struct DeviceMoreButton: NSViewRepresentable {
             func add(_ zh: String, _ en: String, _ tag: Int, enabled: Bool = true, destructive: Bool = false) {
                 let item = NSMenuItem(title: model.text(zh, en), action: #selector(performAction(_:)), keyEquivalent: "")
                 item.target = self; item.tag = tag; item.isEnabled = enabled
-                let symbols = [19: "stop", 17: "waveform.path.ecg", 6: "shield", 12: "arrow.clockwise", 13: "trash", 14: "moon.zzz", 15: "doc.on.doc", 16: "arrow.counterclockwise"]
+                let symbols = [20: "play", 19: "stop", 17: "waveform.path.ecg", 6: "shield", 12: "arrow.clockwise", 13: "trash", 14: "moon.zzz", 15: "doc.on.doc", 16: "arrow.counterclockwise"]
                 if let symbol = symbols[tag], let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
                     if destructive && enabled,
                        let redImage = image.withSymbolConfiguration(.init(paletteColors: [.systemRed])) {
@@ -76,6 +76,7 @@ struct DeviceMoreButton: NSViewRepresentable {
                 }
                 menu.addItem(item)
             }
+            if device.stopped { add("后台启动", "Start in Background", 20, enabled: !model.busy.contains(device.id)) }
             if device.running { add("停止", "Stop", 19, enabled: !model.busy.contains(device.id)) }
             if !device.stopped && model.fullRoot[device.id] != nil { add("查看 Root 配置", "View root setup", 6) }
             if !device.stopped {
@@ -91,6 +92,7 @@ struct DeviceMoreButton: NSViewRepresentable {
         @objc func performAction(_ item: NSMenuItem) {
             let model = parent.model, device = parent.device
             switch item.tag {
+            case 20: model.start(device.id)
             case 19: model.stop(device.id)
             case 6: parent.showRoot?(RootPresentation(id: device.id, name: device.name))
             case 12: model.restart(device.id)
@@ -137,7 +139,7 @@ struct CenterView: View {
                     layout
                         .overlay(alignment: .bottom) {
                             if !model.toastInEngineWindow, model.isEmptyDeviceLibrary, let toast = model.toast {
-                                ToastOverlay(toast: toast) { model.dismissToast() }
+                                ToastOverlay(toast: toast, action: model.toastAction) { model.dismissToast() }
                                     .frame(maxWidth: 440)
                                     .padding(.horizontal, WbSpace.lg)
                             }
@@ -176,10 +178,15 @@ struct CenterView: View {
         .preferredColorScheme(model.colorScheme)
         return base
         .accessibilityHidden(model.formBlocks(model.centerWindow))
-        .onChange(of: model.isEmptyDeviceLibrary) { empty in
-            if empty { model.deviceQuery = "" }
+        .onChange(of: model.isEmptyDeviceLibrary) { _, empty in
+            if empty {
+                model.deviceQuery = ""
+                appQuery = ""
+                librarySection = .all
+                model.appLibrarySection = .all
+            }
         }
-        .onChange(of: model.appLibrarySection) { section in
+        .onChange(of: model.appLibrarySection) { _, section in
             if let section { librarySection = section == .home ? .all : section }
         }
         .modifier(CenterAPKDrop(model: model))
@@ -220,7 +227,7 @@ struct CenterView: View {
 
     private var navigationLayout: some View {
         VStack(spacing: 0) {
-            AppLibraryView(model: model, section: $librarySection, query: $appQuery, openEngines: openEngines)
+            AppLibraryView(model: model, section: $librarySection, query: $appQuery)
             CenterFooter(model: model)
         }
         .wbWindowSurface(ignoreSafeArea: false)
@@ -228,13 +235,9 @@ struct CenterView: View {
         .overlay(alignment: .bottom) { libraryToast }
     }
 
-    private func openEngines() {
-        model.showAllDevices()
-    }
-
     @ViewBuilder private var libraryToast: some View {
         if !model.toastInEngineWindow, !model.isEmptyDeviceLibrary, let toast = model.toast {
-            ToastOverlay(toast: toast) { model.dismissToast() }
+            ToastOverlay(toast: toast, action: model.toastAction) { model.dismissToast() }
                 .frame(maxWidth: 440)
                 .padding(.horizontal, WbSpace.lg)
         }
@@ -277,7 +280,7 @@ private struct EngineManagementView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .bottom) {
                 if model.toastInEngineWindow, let toast = model.toast {
-                    ToastOverlay(toast: toast) { model.dismissToast() }
+                    ToastOverlay(toast: toast, action: model.toastAction) { model.dismissToast() }
                         .frame(maxWidth: 440).padding(WbSpace.lg)
                 }
             }

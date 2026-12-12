@@ -170,6 +170,15 @@ struct ScreenTranslationMenu: View {
         if model.active && model.failedTranslation {
             Button(t("重试屏幕翻译", "Retry Screen Translation", language)) { model.retry() }
         }
+        TranslationTargetPicker(model: model, language: language)
+    }
+}
+
+struct TranslationTargetPicker: View {
+    @ObservedObject var model: ScreenTranslation
+    let language: Int
+
+    var body: some View {
         Picker(t("翻译为", "Translate Into", language), selection: Binding(
             get: { model.target }, set: { model.setTarget($0) }
         )) {

@@ -151,7 +151,7 @@ final class DeviceSheetPanelController: NSWindowController, NSWindowDelegate {
     let deviceID: String? = nil
     init(model: CenterModel) {
         self.model = model
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 650, height: 580),
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: NewDeviceView.sheetSize),
                             styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.titleVisibility = .hidden
@@ -227,8 +227,15 @@ final class TaskPanelController: NSObject {
     }
 
     func showWindow(_ owner: NSWindow?) {
-        guard let owner, owner.isVisible, let content = owner.contentView else { model?.taskPanelDidClose(); return }
         panel.appearance = model?.windowAppearance
+        guard let owner, owner.isVisible, !owner.isMiniaturized, let content = owner.contentView else {
+            panel.parent?.removeChildWindow(panel)
+            panel.center()
+            installMonitors()
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
         let anchorRect: NSRect
         if let button = model?.taskButtonAnchor, button.window === owner {
             anchorRect = owner.convertToScreen(button.convert(button.bounds, to: nil))
