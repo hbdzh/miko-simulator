@@ -95,6 +95,7 @@ struct SyncFollowerModel: Codable, Equatable, Identifiable {
     var display: SyncDisplaySize?
     var status: SyncFollowerStatus
     var counters: SyncFollowerCounters
+    var paused: Bool? = nil
 }
 
 struct SyncSessionModel: Codable, Equatable, Identifiable {
@@ -190,7 +191,7 @@ final class SyncHub: ObservableObject {
         }
         let currentSession = session
         let canRelay = overflows[deviceID, default: 0] < Self.overflowLimit
-        if let currentSession, currentSession.followers.contains(where: { $0.device == deviceID }),
+        if let currentSession, currentSession.followers.contains(where: { $0.device == deviceID && $0.paused != true }),
            canRelay {
             activeFollowers.insert(deviceID)
         }
@@ -243,14 +244,14 @@ final class SyncHub: ObservableObject {
         guard let currentSession else { return }
         if currentSession.leader == deviceID {
             releaseFollowers(from: deviceID)
-        } else if currentSession.followers.contains(where: { $0.device == deviceID }) {
+        } else if currentSession.followers.contains(where: { $0.device == deviceID && $0.paused != true }) {
             reportHealth?(deviceID, .detached, c)
         }
     }
 
     /// A failed follower cannot safely resume halfway through an input stream.
     func failFollower(_ deviceID: String, message: String) {
-        guard let session, session.followers.contains(where: { $0.device == deviceID }) else { return }
+        guard let session, session.followers.contains(where: { $0.device == deviceID && $0.paused != true }) else { return }
         stateLock.lock()
         guard activeFollowers.remove(deviceID) != nil else {
             stateLock.unlock()
@@ -348,7 +349,7 @@ final class SyncHub: ObservableObject {
 
         guard let next else { return }
         let activeIDs = Set([next.leader] + next.followers.map(\.device))
-        let followerIDs = Set(next.followers.map(\.device))
+        let followerIDs = Set(next.followers.filter { $0.paused != true }.map(\.device))
         let sessionOrLeaderChanged = previous?.id != next.id || previous?.leader != next.leader
 
         stateLock.lock()
@@ -363,6 +364,11 @@ final class SyncHub: ObservableObject {
         }
         activeFollowers = followerIDs.intersection(Set(bridges.keys)).filter {
             overflows[$0, default: 0] < Self.overflowLimit
+        }
+        for member in next.followers where member.paused == true {
+            pendingQueues.removeValue(forKey: member.device)
+            downFingers.removeValue(forKey: member.device)
+            lastDeadlines.removeValue(forKey: member.device)
         }
 
         var removedTargets: [(String, SyncBridgeTarget)] = []
@@ -681,14 +687,14 @@ final class SyncHub: ObservableObject {
             let role: String
             if session.leader == deviceID {
                 role = "leader"
-            } else if session.followers.contains(where: { $0.device == deviceID }) {
+            } else if session.followers.contains(where: { $0.device == deviceID && $0.paused != true }) {
                 role = "follower"
             } else {
                 role = "off"
             }
             nextMode = AppliedSyncMode(
                 role: role,
-                lock: session.options.lock_followers,
+                lock: role != "off" && session.options.lock_followers,
                 leader: session.leader,
                 leaderDisplay: session.leader_display,
                 adaptation: session.options.adaptation.rawValue,

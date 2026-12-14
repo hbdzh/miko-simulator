@@ -9,6 +9,9 @@ mod folder_sync;
 pub mod jobs;
 mod lifecycle;
 mod locks;
+mod ocr;
+#[doc(hidden)]
+pub use ocr::run_ocr_worker;
 pub mod protocol_doc;
 pub mod registry;
 pub use miko_core::rpc;
@@ -90,6 +93,7 @@ impl DaemonBuilder {
         registry.register(Arc::new(flow::FlowProvider::with_avo(avo.clone())))?;
         let folder_sync = Arc::new(folder_sync::SyncProvider::new(state.clone(), avo.clone()));
         registry.register(folder_sync.clone())?;
+        registry.register(Arc::new(avo::library::LibraryProvider(avo.clone())))?;
         registry.register(avo.clone())?;
         for p in self.providers {
             registry.register(p)?;

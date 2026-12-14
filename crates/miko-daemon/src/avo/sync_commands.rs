@@ -39,6 +39,39 @@ impl AvoProvider {
                     options: None,
                 })
             }
+            "sync.pause_follower" | "sync.resume_follower" => {
+                let device = boot(&parse_params::<DeviceParams>(params)?.device)?;
+                let current = session
+                    .as_mut()
+                    .filter(|s| s.followers.contains(&device))
+                    .ok_or_else(|| MikoError::not_found("not a synchronization follower"))?;
+                let pause = method == "sync.pause_follower";
+                if current.paused.contains(&device) != pause {
+                    let vm = self.by_boot(device).await?;
+                    let mut slot = vm.session.lock().await;
+                    let follower = slot
+                        .as_mut()
+                        .ok_or_else(|| MikoError::not_found("follower stopped"))?;
+                    if pause {
+                        follower.instance.release_app_window_touches(0).await;
+                        if follower.owner == Some(InputOwner::Sync) {
+                            follower.release().await?;
+                        }
+                        current.paused.insert(device);
+                    } else {
+                        if follower.owner.is_some() || follower.playback.is_some() {
+                            return Err(MikoError::busy(
+                                "release local input before resuming sync",
+                            ));
+                        }
+                        if current.options.lock_followers {
+                            follower.instance.release_all_app_window_touches().await;
+                        }
+                        current.paused.remove(&device);
+                    }
+                }
+                None
+            }
             "sync.start" => {
                 let start: Start = parse_params(params)?;
                 Some(SyncParams {
@@ -105,11 +138,23 @@ impl AvoProvider {
             return Ok(Value::Null);
         };
         let names: BTreeMap<_, _> = devices.iter().map(|(id, boot)| (*boot, id)).collect();
-        let followers: Vec<_> = current.followers.iter().filter_map(|boot| names.get(boot))
-            .map(|id| json!({"device":id,"status":{"state":"ready"},"counters":{"forwarded":0,"dropped":0}})).collect();
+        let followers: Vec<_> = current
+            .followers
+            .iter()
+            .filter_map(|boot| {
+                let id = names.get(boot)?;
+                let stats = current.stats.get(boot).cloned().unwrap_or_default();
+                let status = match stats.error {
+                    Some(message) => json!({"state":"error","message":message}),
+                    None => json!({"state":"ready"}),
+                };
+                Some(json!({"device":id,"paused":current.paused.contains(boot),"status":status,"counters":{
+                "forwarded":stats.forwarded,"dropped":stats.dropped}}))
+            })
+            .collect();
         Ok(
             json!({"id":current.leader,"leader":names.get(&current.leader),"followers":followers,
-            "options":current.options,"started_at":current.started_at}),
+            "options":current.options,"started_at":current.started_at,"forwarded":current.forwarded}),
         )
     }
 }

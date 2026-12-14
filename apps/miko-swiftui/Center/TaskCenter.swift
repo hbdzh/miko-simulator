@@ -110,6 +110,7 @@ enum TaskCatalog {
     static func title(for job: JobInfo, deviceName: String?, message: String, text: (String, String) -> String) -> String {
         let base: String
         switch job.kind {
+        case "flow.run": base = text("自动化流程", "Workflow")
         case "audio.inject": base = text("麦克风音频注入", "Microphone playback")
         case "root.writable_system": base = text("设置系统分区写入", "Changing system write access")
         case "image.install":

@@ -20,7 +20,24 @@ enum AvoSharedMemory {
     }
 }
 
-private final class AvoFrameRing {
+// A sparse, orientation-correct RGB sample, kept only in memory.
+struct AvoFrameSample: Equatable {
+    let pixels: [UInt32]
+    var black: Bool { pixels.allSatisfy { ($0 & 0xf0f0f0) == 0 } }
+
+    func differs(from other: Self) -> Bool {
+        let changed = zip(pixels, other.pixels).reduce(into: 0) { count, pair in
+            let (a, b) = pair
+            let delta = abs(Int(a & 255) - Int(b & 255))
+                + abs(Int((a >> 8) & 255) - Int((b >> 8) & 255))
+                + abs(Int((a >> 16) & 255) - Int((b >> 16) & 255))
+            if delta > 150 { count += 1 }
+        }
+        return changed * 2 > pixels.count
+    }
+}
+
+final class AvoFrameRing {
     let width: Int
     let height: Int
     let rgba: Bool
@@ -66,6 +83,68 @@ private final class AvoFrameRing {
         let value = UInt64(littleEndian: map.load(fromByteOffset: 48, as: UInt64.self))
         atomicMemoryFence(ordering: .acquiring)
         return value
+    }
+
+    func sample(rotation: UInt32) -> AvoFrameSample? {
+        let published = sequence
+        let slot = Int(UInt32(littleEndian: map.load(fromByteOffset: 40, as: UInt32.self)))
+        guard published > 0, slot < 3 else { return nil }
+        let source = map.advanced(by: offset + slot * bufferSize)
+        var pixels = [UInt32](repeating: 0, count: 256)
+        for row in 0..<16 {
+            let line = source.advanced(by: (2 * row + 1) * height / 32 * stride)
+            for col in 0..<16 {
+                let index: Int
+                switch rotation {
+                case 1: index = (15 - col) * 16 + row
+                case 2: index = 255 - row * 16 - col
+                case 3: index = col * 16 + 15 - row
+                default: index = row * 16 + col
+                }
+                let pixel = line.loadUnaligned(fromByteOffset: (2 * col + 1) * width / 32 * 4, as: UInt32.self)
+                pixels[index] = rgba ? pixel & 0xffffff :
+                    ((pixel & 255) << 16) | (pixel & 0xff00) | ((pixel >> 16) & 255)
+            }
+        }
+        atomicMemoryFence(ordering: .acquiring)
+        return sequence <= published + 1 ? AvoFrameSample(pixels: pixels) : nil
+    }
+
+    // Sample the published slot directly. The monitor keeps only a small
+    // independent image per device, never a full-size player swapchain.
+    func thumbnail(rotation: UInt32) -> CGImage? {
+        let published = sequence
+        let slot = Int(UInt32(littleEndian: map.load(fromByteOffset: 40, as: UInt32.self)))
+        guard published > 0, slot < 3 else { return nil }
+        let source = map.advanced(by: offset + slot * bufferSize)
+        let step = max(1, (max(width, height) + 319) / 320)
+        let w = max(1, width / step), h = max(1, height / step)
+        let outWidth = rotation % 2 == 0 ? w : h
+        let outHeight = rotation % 2 == 0 ? h : w
+        var pixels = Data(count: w * h * 4)
+        pixels.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            for row in 0..<h {
+                let line = source.advanced(by: row * step * stride)
+                for col in 0..<w {
+                    let index: Int
+                    switch rotation {
+                    case 1: index = (w - 1 - col) * h + row
+                    case 2: index = (h - 1 - row) * w + w - 1 - col
+                    case 3: index = col * h + h - 1 - row
+                    default: index = row * w + col
+                    }
+                    let pixel = line.loadUnaligned(fromByteOffset: col * step * 4, as: UInt32.self)
+                    bytes.storeBytes(of: pixel, toByteOffset: index * 4, as: UInt32.self)
+                }
+            }
+        }
+        atomicMemoryFence(ordering: .acquiring)
+        guard sequence <= published + 1, let provider = CGDataProvider(data: pixels as CFData) else { return nil }
+        let format = rgba ? CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+            : CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue))
+        return CGImage(width: outWidth, height: outHeight, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: outWidth * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: format,
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
     func copyLatest(to surface: IOSurface) -> UInt64? {
@@ -132,36 +211,27 @@ private final class AvoFrameSwapchain: @unchecked Sendable {
             return true
         }
         guard shouldStart else { return }
-        copyQueue.async { [self] in drainCopies() }
+        copyQueue.async { [self] in copyFrame() }
     }
 
-    private func drainCopies() {
-        while true {
-            let slot: Int? = lock.withLock {
-                guard !cancelled, ring.sequence > readySequence else {
-                    copying = false
-                    return nil
-                }
-                return (0..<3).first { $0 != presentingSlot && $0 != readySlot }
-            }
-            guard let slot else { return }
-            let copied = ring.copyLatest(to: surfaces[slot])
-            let keepGoing = lock.withLock { () -> Bool in
-                guard !cancelled else {
-                    copying = false
-                    return false
-                }
-                if let copied, copied > readySequence {
-                    readySlot = slot
-                    readySequence = copied
-                }
-                if ring.sequence > readySequence {
-                    return true
-                }
+    // A draw request budgets one copy. A faster producer must not keep
+    // this queue running when the window is throttled or no longer visible.
+    private func copyFrame() {
+        let slot: Int? = lock.withLock {
+            guard !cancelled, ring.sequence > readySequence else {
                 copying = false
-                return false
+                return nil
             }
-            if !keepGoing { return }
+            return (0..<3).first { $0 != presentingSlot && $0 != readySlot }
+        }
+        guard let slot else { return }
+        let copied = ring.copyLatest(to: surfaces[slot])
+        lock.withLock {
+            copying = false
+            if !cancelled, let copied, copied > readySequence {
+                readySlot = slot
+                readySequence = copied
+            }
         }
     }
 
@@ -210,8 +280,60 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
     private var shownSize = CGSize.zero
     private var rotation: UInt32 = 0
     private var shownRotation: UInt32 = 0
-    private var recorder: AvoScreenRecorder?
+    var frameLimit = 60 {
+        didSet { updateCadence() }
+    }
+    var renderPercent = 100 {
+        didSet {
+            autoResizeDrawable = renderPercent == 100
+            resizeTarget()
+        }
+    }
+
+    private func resizeTarget() {
+        let pixels = convertToBacking(bounds).size
+        guard pixels.width > 0, pixels.height > 0 else { return }
+        let scale = CGFloat(renderPercent) / 100
+        let size = CGSize(width: max(1, (pixels.width * scale).rounded()),
+                          height: max(1, (pixels.height * scale).rounded()))
+        if drawableSize != size { drawableSize = size }
+    }
+
+    override func layout() {
+        super.layout()
+        if renderPercent != 100 { resizeTarget() }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if renderPercent != 100 { resizeTarget() }
+    }
+    private var recorder: AvoScreenRecorder? {
+        didSet { updateCadence() }
+    }
     private var recordingNeedsFrame = false
+    private var windowObservers: [NSObjectProtocol] = []
+    // CADisplayLink retains its target. Keep the player weak so a closed
+    // window does not keep its surfaces, recorder or callbacks alive.
+    private final class DisplayTarget: NSObject {
+        weak var player: AvoPlayerView?
+        @objc func tick(_ sender: CADisplayLink) {
+            guard let player else { sender.invalidate(); return }
+            player.draw()
+        }
+    }
+    private var displayClock: CADisplayLink?
+    private weak var clockScreen: NSScreen?
+    var backgroundOverride: BackgroundFrameMode? { didSet { updateCadence() } }
+    var backgroundMode: BackgroundFrameMode = .saved {
+        didSet { if oldValue != backgroundMode { updateCadence() } }
+    }
+    var sharpnessOverride: Int? {
+        didSet {
+            sharpness = sharpnessOverride.map { Float($0) } ?? UserDefaults.standard.float(forKey: "avoSharpness")
+            shownRotation = .max
+        }
+    }
     private var sharpness = UserDefaults.standard.float(forKey: "avoSharpness")
     private var preferencesObserver: NSObjectProtocol?
     var onFirstFrame: (() -> Void)?
@@ -232,16 +354,104 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
         super.init(frame: .zero, device: device)
         colorPixelFormat = .bgra8Unorm
         clearColor = MTLClearColorMake(0, 0, 0, 1)
-        preferredFramesPerSecond = 60
+        isPaused = true
+        enableSetNeedsDisplay = false
         delegate = self
         preferencesObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
+            self.backgroundMode = .saved
+            guard self.sharpnessOverride == nil else { return }
             let value = UserDefaults.standard.float(forKey: "avoSharpness")
             if value != self.sharpness { self.sharpness = value; self.shownRotation = .max }
         }
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+        windowObservers.removeAll()
+        if let window {
+            for name in [NSWindow.didChangeScreenNotification, NSWindow.didChangeOcclusionStateNotification, NSWindow.didBecomeKeyNotification,
+                         NSWindow.didResignKeyNotification, NSWindow.didMiniaturizeNotification,
+                         NSWindow.didDeminiaturizeNotification] {
+                windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) {
+                    [weak self] _ in self?.updateCadence()
+                })
+            }
+        }
+        updateCadence()
+    }
+
+    private func updateCadence() {
+        // MTKView's default timer can remain on the primary monitor's rate.
+        // A screen link also keeps recording when the window is occluded.
+        let saving = (backgroundOverride ?? backgroundMode) == .saveResources
+        let visible = window?.occlusionState.contains(.visible) == true
+        let pause = recorder == nil && (window?.isMiniaturized == true || (saving && !visible))
+        guard let window, let screen = window.screen ?? NSScreen.main, !pause else {
+            displayClock?.invalidate()
+            displayClock = nil
+            clockScreen = nil
+            releaseDrawables()
+            return
+        }
+        let requested = recorder != nil ? 60 : (saving && !window.isKeyWindow ? 5 : frameLimit)
+        let rate = Float(min(requested, max(1, screen.maximumFramesPerSecond)))
+        if clockScreen !== screen || displayClock == nil {
+            displayClock?.invalidate()
+            let target = DisplayTarget()
+            target.player = self
+            let link = screen.displayLink(target: target, selector: #selector(DisplayTarget.tick(_:)))
+            link.add(to: .main, forMode: .common)
+            displayClock = link
+            clockScreen = screen
+            shownRotation = .max
+        }
+        if displayClock?.preferredFrameRateRange.preferred != rate {
+            displayClock?.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
+        }
+    }
+
+    private var previousSample: AvoFrameSample?
+    private var unchangedSince: TimeInterval?
+    private var firstUnansweredInput: TimeInterval?
+    private var warningIssued = false
+    func noteInput() {
+        if firstUnansweredInput == nil { firstUnansweredInput = ProcessInfo.processInfo.systemUptime }
+    }
+
+    enum Warning { case black, unresponsive }
+
+    func checkPicture() -> Warning? {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard window?.occlusionState.contains(.visible) == true, !isHiddenOrHasHiddenAncestor,
+              let sample = swapchain?.ring.sample(rotation: rotation) else {
+            previousSample = nil
+            firstUnansweredInput = nil
+            return nil
+        }
+        if sample != previousSample {
+            previousSample = sample
+            firstUnansweredInput = nil
+            unchangedSince = now
+            warningIssued = false
+            return nil
+        }
+        guard !warningIssued, let since = unchangedSince else { return nil }
+        if sample.black && now - since >= 10 {
+            warningIssued = true
+            return .black
+        }
+        if let input = firstUnansweredInput, now - input >= 15 {
+            warningIssued = true
+            return .unresponsive
+        }
+        return nil
+    }
+
     deinit {
+        displayClock?.invalidate()
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
         swapchain?.invalidate()
         if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) }
     }
@@ -256,6 +466,8 @@ final class AvoPlayerView: MTKView, MTKViewDelegate {
             if rotated, let ring = swapchain?.ring { onDisplaySize?(logicalSize(ring)) }
             return
         }
+        previousSample = nil
+        firstUnansweredInput = nil
         guard let name else {
             finishRecording()
             swapchain?.invalidate()

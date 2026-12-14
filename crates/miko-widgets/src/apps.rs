@@ -61,6 +61,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "app.launch",
             "Launch an installed app by package (or APK)",
         ),
+        CommandSpec::new::<PackageParams>(
+            "app.health",
+            "Check the primary process and last exit reason for a package",
+        ),
+        CommandSpec::new::<PackageParams>(
+            "app.diagnose",
+            "Check an installed package against the running Android system",
+        ),
         CommandSpec::new::<PackageParams>("app.uninstall", "Uninstall an app and its data")
             .destructive()
             .locks_device(),
@@ -168,8 +176,84 @@ async fn launch(t: &Target, package: &str) -> MikoResult<bool> {
     Ok(false)
 }
 
+async fn last_exit_reason(adb: &miko_adb::Adb, package: &str) -> MikoResult<Option<u32>> {
+    // Only expose the last Android exit reason, never the dump, stack or user data.
+    let exits = adb
+        .shell(&format!("dumpsys activity exit-info {package}"))
+        .await?;
+    Ok(exits
+        .lines()
+        .filter_map(|line| line.split_once("reason="))
+        .find_map(|(_, tail)| tail.split_whitespace().next()?.parse::<u32>().ok()))
+}
+
+async fn diagnose(ctx: &CallCtx, params: PackageParams) -> MikoResult<Value> {
+    let package = check_package(&params.package)?;
+    let adb = target(ctx, &params.device).await?.adb();
+    let details = adb.shell(&format!("dumpsys package {package}")).await?;
+    let header = format!("Package [{package}]");
+    let fields = details
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with(&header))
+        .take_while(|line| !line.starts_with("User 0:"))
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        return Err(MikoError::not_found(format!("{package} is not installed")));
+    }
+    let field = |key: &str| fields.iter().find_map(|line| line.strip_prefix(key));
+    let sdk = |key: &str| {
+        field("versionCode=")?
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix(key))?
+            .parse::<u32>()
+            .ok()
+    };
+    let api = adb
+        .shell("getprop ro.build.version.sdk")
+        .await?
+        .trim()
+        .parse::<u32>()
+        .ok();
+    let abis = adb.shell("getprop ro.product.cpu.abilist").await?;
+    let abi = field("primaryCpuAbi=").filter(|v| !v.is_empty() && *v != "null");
+    let services = adb.shell("pm list packages com.google.android.gms").await?;
+    let resolved = adb
+        .shell(&format!(
+            "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {package}"
+        ))
+        .await?;
+    let reason = last_exit_reason(&adb, package).await?;
+    Ok(json!({
+        "package":package, "version":field("versionName="),
+        "min_sdk":sdk("minSdk="), "target_sdk":sdk("targetSdk="), "api":api,
+        "device_abis":abis.trim(), "app_abi":abi,
+        "abi_match":abi.filter(|_| !abis.trim().is_empty()).map(|name| abis.trim().split(',').any(|a| a == name)),
+        "play_services_installed":services.lines().any(|line| line.trim()=="package:com.google.android.gms"),
+        "launcher":parse_resolved(&resolved).is_some(), "last_exit_reason":reason
+    }))
+}
+
 pub async fn call(ctx: &CallCtx, method: &str, params: Value) -> MikoResult<Value> {
     match method {
+        "app.health" => {
+            let p: PackageParams = parse_params(params)?;
+            let package = check_package(&p.package)?;
+            let t = target(ctx, &p.device).await?;
+            let adb = t.adb();
+            let (code, output) = adb.shell_status(&format!("pidof {package}")).await?;
+            let running = code == 0
+                && output
+                    .split_whitespace()
+                    .any(|pid| pid.parse::<u32>().is_ok());
+            let reason = if running {
+                None
+            } else {
+                last_exit_reason(&adb, package).await?
+            };
+            Ok(json!({"boot_id":t.info.boot_id, "running":running, "last_exit_reason":reason}))
+        }
+        "app.diagnose" => diagnose(ctx, parse_params(params)?).await,
         "app.list" => crate::game_list::list(ctx, parse_params(params)?).await,
         "app.inspect" => {
             let p: InspectParams = parse_params(params)?;

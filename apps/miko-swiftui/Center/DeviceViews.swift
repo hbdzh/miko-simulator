@@ -371,6 +371,9 @@ private struct CenterFooter: View {
             .background(TaskButtonAnchor(model: model).allowsHitTesting(false))
             if starting > 0 { Text(model.text("\(starting) 个正在启动", "\(starting) starting")) }
             Spacer()
+            Button { model.openFlowEditor() } label: {
+                Label(model.text("自动化", "Workflows"), systemImage: "point.3.connected.trianglepath.dotted")
+            }.help(model.text("我的流程、定时任务与执行记录", "Workflows, schedules and run history"))
             Button { model.showAllDevices() } label: {
                 Label(model.text("引擎管理", "Engines"), systemImage: "square.3.layers.3d")
             }

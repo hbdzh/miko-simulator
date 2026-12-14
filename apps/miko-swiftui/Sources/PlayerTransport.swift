@@ -209,6 +209,9 @@ final class PlayerTransport: ObservableObject, SyncBridgeTarget {
     @Published private(set) var scriptActions: [PlayerScriptActionRow] = []
     var scriptPlaybackActive: Bool { scriptPlayback != .idle }
 
+    @Published var workflowStatus: String?
+    var onOpenWorkflow: (() -> Void)?
+
     // MARK: Multi-device input synchronizer (D45)
     @Published var syncRole: PlayerSyncRole = .off
     var syncButtonTitle: String {

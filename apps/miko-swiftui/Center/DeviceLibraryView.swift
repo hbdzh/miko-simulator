@@ -242,6 +242,8 @@ struct DeviceOverviewView: View {
                             .accessibilityHint(app.name)
                         Menu {
                             Button(t("键位映射…", "Key Mapping…")) { model.avoAppWindows.openMapping(app, device: device.id) }
+                            Button(device.running ? t("兼容性诊断…", "Compatibility Check…") : t("兼容性诊断（需启动引擎）", "Compatibility Check (start engine first)")) { model.diagnoseApp(app, device: device) }
+                                .disabled(!device.running)
                             Button(t("卸载…", "Uninstall…"), role: .destructive) { model.uninstallLibraryApp(app, device: device) }
                         } label: {
                             Label(t("管理 \(app.name)", "Manage \(app.name)"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)

@@ -100,7 +100,10 @@ extension CenterModel {
         case .engineManagement: showAllDevices()
         case .systemStatus: openSystemStatus()
         case .imageManagement: present(.imageManagement, relativeTo: owner)
-        case .workflows: openFlowEditor(initialDevices: [])
+        case .workflows: openFlowEditor()
+        case .flowSchedules: openFlowEditor(page: .schedules)
+        case .flowHistory: openFlowEditor(page: .history)
+        case .compatibility: showCompatibilityRecords()
         case .toggleAppearance: setPreference("appearance", appearance == 2 ? 1 : 2)
         case .openApp(let package, let engine):
             if let app = lastInstalledApps[engine]?.first(where: { $0.package == package }) {

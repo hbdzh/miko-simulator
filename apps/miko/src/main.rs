@@ -19,6 +19,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--miko-ocr-worker")) {
+        return match miko_daemon::run_ocr_worker() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let cli = Cli::parse();
     let out = Out {
         json: cli.json,

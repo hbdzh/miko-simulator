@@ -2,15 +2,24 @@
 import SwiftUI
 import Combine
 
+extension PlayerTransport {
+    func closeGamepadPanel() {
+        gamepadPanelOpen = false
+        gamepadTestOnly = false
+    }
+}
+
 struct GamepadPanel: View {
     @ObservedObject var transport: PlayerTransport
     @ObservedObject private var mapping: KeyMappingStore
+    private let onBack: (() -> Void)?
     @State private var tuningController: Int?
     @State private var tuningPackage: String?
     @State private var tuning = GamepadTuning()
     private let refreshTimer = Timer.publish(every: 0.4, on: .main, in: .common).autoconnect()
 
-    init(transport: PlayerTransport) {
+    init(transport: PlayerTransport, onBack: (() -> Void)? = nil) {
+        self.onBack = onBack
         self.transport = transport
         _mapping = ObservedObject(wrappedValue: transport.mapping)
     }
@@ -20,6 +29,11 @@ struct GamepadPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
+                if let onBack {
+                    Button(action: onBack) { Image(systemName: "chevron.left") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(t("返回", "Back", language))
+                }
                 Text(t("游戏手柄", "Game controllers", language)).font(.headline)
                 Spacer()
                 if transport.gamepadState == .connected {
@@ -28,12 +42,24 @@ struct GamepadPanel: View {
                     Button(t("取消自动重连", "Cancel reconnection", language)) { transport.onToggleGamepad?() }.buttonStyle(WbPillButtonStyle())
                 }
             }
-            Picker(t("模式", "Mode", language), selection: $transport.gamepadMode) {
-                Text(t("原生直通", "Native", language)).tag(GamepadInputMode.native)
-                Text(t("映射触控", "Touch mapping", language)).tag(GamepadInputMode.touch)
-            }.wbDropdownStyle()
-            .disabled(transport.gamepadState == .connected || transport.gamepadState == .connecting || transport.gamepadRecovering)
-            Toggle(t("仅测试输入", "Test Input Only", language), isOn: $transport.gamepadTestOnly)
+            Divider()
+            HStack {
+                let title = t("模式", "Mode", language)
+                Text(title)
+                Spacer()
+                Picker(title, selection: $transport.gamepadMode) {
+                    Text(t("原生直通", "Native", language)).tag(GamepadInputMode.native)
+                    Text(t("映射触控", "Touch mapping", language)).tag(GamepadInputMode.touch)
+                }
+                .labelsHidden().wbDropdownStyle().fixedSize()
+                .disabled(transport.gamepadState == .connected || transport.gamepadState == .connecting || transport.gamepadRecovering)
+            }
+            HStack {
+                let title = t("仅测试输入", "Test Input Only", language)
+                Text(title)
+                Spacer()
+                Toggle(title, isOn: $transport.gamepadTestOnly).labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
             if transport.gamepadTestOnly || transport.gamepadState == .connected {
                 Text(transport.gamepadTestOnly
                      ? t("可以查看按键与摇杆的实时数值，转发已暂停。", "Live buttons and stick values are visible. Forwarding is paused.", language)
@@ -44,6 +70,7 @@ struct GamepadPanel: View {
                 Text(t("手柄已断开，等待重新连接。", "Controller disconnected; waiting for it to reconnect.", language))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Divider()
             if let error = transport.gamepadListError {
                 Text(error).foregroundStyle(.secondary)
             } else if transport.gamepads.isEmpty {
@@ -101,22 +128,19 @@ struct GamepadPanel: View {
                             Divider()
                         }
                     }
-                }.frame(maxHeight: 360)
+                }.frame(height: 300)
             }
         }
-        .padding(16)
-        .frame(width: 300, alignment: .leading)
-        .wbWindowSurface()
+        .padding(14)
+        .frame(width: 312, alignment: .leading)
+        .presentationSizing(.fitted)
         .tint(WbColor.accent)
         .onAppear {
             transport.gamepadPanelOpen = true
             transport.onRefreshGamepads?()
             transport.onRefreshGamepadStatus?()
         }
-        .onDisappear {
-            transport.gamepadPanelOpen = false
-            transport.gamepadTestOnly = false
-        }
+        .onDisappear { transport.closeGamepadPanel() }
         .onReceive(refreshTimer) { _ in transport.onRefreshGamepads?() }
         .onChange(of: tuning) { value in
             guard let gamepad = transport.gamepads.first(where: { $0.id == tuningController }) else { return }

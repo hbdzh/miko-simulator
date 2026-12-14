@@ -80,6 +80,9 @@ enum PaletteAction: Equatable {
     case systemStatus
     case imageManagement
     case workflows
+    case flowSchedules
+    case flowHistory
+    case compatibility
 }
 
 struct PaletteEntry: Identifiable, Equatable {
@@ -146,7 +149,10 @@ enum PaletteCatalog {
         }
         add(.action, text("引擎管理", "Engine Management"), text("多开、批量操作、资源", "Instances, batch actions, resources"), "", .engineManagement)
         add(.action, text("系统镜像管理", "System Image Management"), text("下载或导入 Android 镜像", "Download or import Android images"), "", .imageManagement)
-        add(.action, text("自动化流程", "Automation Workflows"), text("自动化、工作流、流程编辑器", "Automation and workflow editor"), "", .workflows)
+        add(.action, text("自动化流程", "Automation Workflows"), text("我的流程、工作流、流程编辑器、OCR、断点", "My workflows, editor, OCR and breakpoints"), "⇧⌘A", .workflows)
+        add(.action, text("定时任务", "Schedules"), text("自动化预约、改期、立即执行", "Scheduled workflows, reschedule, run now"), "", .flowSchedules)
+        add(.action, text("执行记录", "Run History"), text("自动化流程、报告、失败截图", "Workflow reports and failure screenshots"), "", .flowHistory)
+        add(.setting, text("兼容性记录", "Compatibility Records"), text("应用诊断、兼容性、评价与备注", "App diagnostics, ratings and notes"), "", .compatibility)
         if !devices.isEmpty {
             for tool in PaletteTool.allCases {
                 add(.action, tool.title(text), text("工具箱 · 选择目标引擎", "Toolbox · Choose target engine"), "", .tool(tool))
@@ -187,7 +193,7 @@ enum PaletteCatalog {
             }
         }
         add(.action, text("后台任务", "Background tasks"), text("查看进度或取消正在运行的任务", "See progress or cancel running tasks"), "", .tasks)
-        add(.action, text("同步器", "Synchronizer"), text("同步主控与跟随引擎的触控与按键输入", "Mirror touch and key input between engines"), "⇧⌘Y", .openSynchronizer)
+        add(.action, text("同步器", "Synchronizer"), text("多开方案、多开监控、主控与跟随端输入", "Multi-engine presets, live previews and synchronized input"), "⇧⌘Y", .openSynchronizer)
         add(.setting, text("设置", "Settings"), text("SDK、存储、智能体、关于", "SDK, storage, agents, about"), "⌘,", .settings)
         return entries
     }
@@ -220,6 +226,9 @@ enum PaletteCatalog {
         case .systemStatus: return "system-status"
         case .imageManagement: return "images"
         case .workflows: return "workflows"
+        case .flowSchedules: return "flow-schedules"
+        case .flowHistory: return "flow-history"
+        case .compatibility: return "compatibility"
         }
     }
 

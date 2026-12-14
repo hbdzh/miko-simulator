@@ -332,6 +332,7 @@ impl Daemon {
         };
         let flow_start = (method == "flow.run").then(|| {
             (
+                params["device"].as_str().unwrap_or_default().to_owned(),
                 params
                     .pointer("/flow/name")
                     .and_then(Value::as_str)
@@ -389,7 +390,7 @@ impl Daemon {
         match result {
             Ok(v) => Response::ok(id, v),
             Err(mut e) => {
-                if let Some((name, started)) = flow_start {
+                if let Some((device, name, started)) = flow_start {
                     let dir = self
                         .state
                         .paths
@@ -399,6 +400,7 @@ impl Daemon {
                     crate::flow::log_start_failure(
                         &dir,
                         &name,
+                        &device,
                         started.elapsed().as_millis() as u64,
                         &mut e,
                     )

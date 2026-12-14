@@ -31,6 +31,14 @@ pub enum Locator {
         text: Option<String>,
         resource_id: Option<String>,
     },
+    Ocr {
+        text: String,
+    },
+    Color {
+        point: Point,
+        rgb: [u8; 3],
+        tolerance: u8,
+    },
     Template {
         path: String,
         threshold: f64,
@@ -95,24 +103,31 @@ impl Flow {
         if self.name.trim().is_empty() {
             return Err(MikoError::usage("flow name is empty"));
         }
+        if self.nodes.is_empty() {
+            return Err(MikoError::usage("add at least one workflow node"));
+        }
         validate_nodes(&self.nodes, 0)
     }
 }
 
-fn validate_locator(locator: &Locator) -> MikoResult<()> {
-    match locator {
-        Locator::Ui { text, resource_id }
-            if text.as_ref().is_some_and(|s| !s.is_empty())
-                || resource_id.as_ref().is_some_and(|s| !s.is_empty()) =>
-        {
-            Ok(())
+impl Locator {
+    pub fn validate(&self) -> MikoResult<()> {
+        match self {
+            Locator::Ocr { text } if !text.trim().is_empty() => Ok(()),
+            Locator::Color { point, .. } if validate_point(*point) => Ok(()),
+            Locator::Ui { text, resource_id }
+                if text.as_ref().is_some_and(|s| !s.is_empty())
+                    || resource_id.as_ref().is_some_and(|s| !s.is_empty()) =>
+            {
+                Ok(())
+            }
+            Locator::Template { path, threshold }
+                if !path.is_empty() && threshold.is_finite() && (0.0..=1.0).contains(threshold) =>
+            {
+                Ok(())
+            }
+            _ => Err(MikoError::usage("invalid element locator")),
         }
-        Locator::Template { path, threshold }
-            if !path.is_empty() && threshold.is_finite() && (0.0..=1.0).contains(threshold) =>
-        {
-            Ok(())
-        }
-        _ => Err(MikoError::usage("invalid element locator")),
     }
 }
 
@@ -141,7 +156,7 @@ fn validate_nodes(nodes: &[FlowNode], depth: usize) -> MikoResult<()> {
                 {
                     return Err(MikoError::usage("invalid swipe"));
                 }
-                FlowAction::TapElement { locator } => validate_locator(locator)?,
+                FlowAction::TapElement { locator } => locator.validate()?,
                 FlowAction::Key { key } if key.is_empty() => {
                     return Err(MikoError::usage("empty key"));
                 }
@@ -157,7 +172,7 @@ fn validate_nodes(nodes: &[FlowNode], depth: usize) -> MikoResult<()> {
                 interval_ms,
                 ..
             } => {
-                validate_locator(locator)?;
+                locator.validate()?;
                 if *timeout_ms == 0
                     || *timeout_ms > crate::MAX_SCRIPT_MS
                     || *interval_ms == 0
@@ -173,7 +188,7 @@ fn validate_nodes(nodes: &[FlowNode], depth: usize) -> MikoResult<()> {
                 then_nodes,
                 else_nodes,
             } => {
-                validate_locator(locator)?;
+                locator.validate()?;
                 validate_nodes(then_nodes, depth + 1)?;
                 validate_nodes(else_nodes, depth + 1)?;
             }
@@ -381,12 +396,12 @@ impl<H: FlowHost> Runner<'_, H> {
                     if Instant::now() >= end {
                         return Err(MikoError::unexpected("element wait timed out"));
                     }
-                    self.sleep(
-                        Duration::from_millis(*interval_ms)
-                            .min(end.saturating_duration_since(Instant::now())),
-                        Some(end),
-                    )
-                    .await?;
+                    let delay = Duration::from_millis(*interval_ms)
+                        .min(end.saturating_duration_since(Instant::now()));
+                    self.sleep(delay, deadline).await?;
+                    if Instant::now() >= end {
+                        return Err(MikoError::unexpected("element wait timed out"));
+                    }
                 }
             }
             FlowNode::Branch {

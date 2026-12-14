@@ -112,6 +112,9 @@ private struct PaletteRow: View {
         case .systemStatus: return "chart.bar.xaxis"
         case .imageManagement: return "externaldrive"
         case .workflows: return "point.3.connected.trianglepath.dotted"
+        case .flowSchedules: return "clock"
+        case .flowHistory: return "clock.arrow.circlepath"
+        case .compatibility: return "checklist"
         }
     }
 

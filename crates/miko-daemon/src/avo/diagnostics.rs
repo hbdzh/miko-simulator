@@ -191,13 +191,19 @@ impl AvoProvider {
         let redactor = Redactor::new()?;
         let running = self.running.lock().await.clone();
         let starting = self.starting.lock().await.clone();
+        let samples = Instance::resource_usage(running.values().filter_map(|vm| vm.pid)).await;
         let mut devices = Vec::new();
         for profile in registered_profiles(ctx)? {
             ctx.cancel.check()?;
             let id = profile.device;
             let vm = running.get(&id);
+            let usage = vm.and_then(|vm| vm.pid).and_then(|pid| samples.get(&pid));
             let mut facts = json!({"name":redactor.text(profile.display_name.unwrap_or_else(||id.clone())),
                 "state":if vm.is_some() {"running"} else if starting.contains(&id) {"starting"} else {"stopped"},
+                "cpus":profile.hardware.cpus, "memory_mib":profile.hardware.memory_mib,
+                "width":profile.hardware.width, "height":profile.hardware.height,
+                "vmm_cpu_percent":usage.map(|sample| sample.0),
+                "vmm_rss_mib":usage.map(|sample| sample.1),
                 "android_api":avo_images::api(&profile.image_dir).unwrap_or(0)});
             let android = if options.include_android_log {
                 let (status, log) = android_log(vm).await;

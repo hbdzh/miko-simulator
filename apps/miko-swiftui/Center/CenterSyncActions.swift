@@ -13,10 +13,20 @@ extension CenterModel {
         else { showError(message) }
     }
 
-    func refreshSyncStatus() {
+    func refreshSyncStatus(checkDisconnect: Bool = false) {
         call("sync.status", [:]) { [weak self] result in
             if case .success(let value) = result, let self {
+                let old = self.syncHub.session
                 CenterSyncSession.apply(value, to: self.syncHub)
+                if checkDisconnect, !self.isAppHost, let old, old != self.syncHub.session {
+                    let current = self.syncHub.session
+                    let lost = Set(old.followers.map(\.device)).subtracting(current?.followers.map(\.device) ?? [])
+                    if current == nil {
+                        self.reportSyncError(self.text("同步已结束，请检查主控和跟随端。", "Sync ended. Check the leader and followers."))
+                    } else if !lost.isEmpty && current?.leader == old.leader {
+                        self.reportSyncError(self.text("跟随端已断开", "Follower disconnected") + " · " + lost.sorted().joined(separator: ", "))
+                    }
+                }
             }
         }
     }

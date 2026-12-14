@@ -53,6 +53,10 @@
       "description": "Cancel a long-running operation"
     },
     {
+      "name": "record_screen",
+      "description": "Record the device display to a local MP4 file"
+    },
+    {
       "name": "screenshot",
       "description": "PNG of the device screen at native resolution"
     },
@@ -91,6 +95,46 @@
     {
       "name": "sync_status",
       "description": "Return the active input synchronizer session, or null"
+    },
+    {
+      "name": "flow_list",
+      "description": "List managed workflows and IDs"
+    },
+    {
+      "name": "flow_run",
+      "description": "Submit a saved workflow on one or more devices. Returns job IDs immediately, including scheduled runs"
+    },
+    {
+      "name": "flow_schedules",
+      "description": "List all pending schedules with device and run_id"
+    },
+    {
+      "name": "flow_control",
+      "description": "Pause, resume, step, stop, start now or reschedule a run"
+    },
+    {
+      "name": "flow_history",
+      "description": "List recent local run reports"
+    },
+    {
+      "name": "flow_report",
+      "description": "Read one local run report by ID"
+    },
+    {
+      "name": "sync_preset_list",
+      "description": "List saved multi-engine setups"
+    },
+    {
+      "name": "sync_preset_launch",
+      "description": "Start preset engines without an active sync session. With synchronize=true, open the specified app on all members before forwarding input"
+    },
+    {
+      "name": "screenshots",
+      "description": "Save multiple device screenshots locally and return per-device PNG paths or errors"
+    },
+    {
+      "name": "app_diagnose",
+      "description": "Check compatibility of an installed Android app"
     }
   ],
   "compatibility": {

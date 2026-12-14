@@ -325,6 +325,22 @@ impl<'a> FlowDevice<'a> {
                 let (x, y) = screen.project((point.x, point.y), DisplaySize { width, height });
                 Ok(Some(Point { x, y }))
             }
+            Locator::Ocr { text } => crate::ocr::find(&self.screenshot_png().await?, text).await,
+            Locator::Color {
+                point,
+                rgb,
+                tolerance,
+            } => {
+                let screen = decode_png(&self.screenshot_png().await?)?;
+                let x = ((point.x * f64::from(screen.width)) as u32).min(screen.width - 1);
+                let y = ((point.y * f64::from(screen.height)) as u32).min(screen.height - 1);
+                let start = (y as usize * screen.width as usize + x as usize) * 4;
+                let matches = screen.pixels[start..start + 3]
+                    .iter()
+                    .zip(rgb)
+                    .all(|(actual, expected)| actual.abs_diff(*expected) <= *tolerance);
+                Ok(matches.then_some(*point))
+            }
             Locator::Template { path, threshold } => {
                 let screen = decode_png(&self.screenshot_png().await?)?;
                 let data = tokio::fs::read(path)

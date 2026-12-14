@@ -10,6 +10,17 @@ struct DeviceWindowLayoutSpec {
 }
 
 enum DeviceWindowLayout {
+    /// Keep the restored top edge and video aspect when a display disappears
+    /// or its usable area changes. Screen coordinates may be negative.
+    static func restored(_ frame: CGRect, spec: DeviceWindowLayoutSpec, visible: CGRect) -> CGRect {
+        let limit = floor(min(visible.height - spec.decorations, (visible.width - spec.side) / spec.aspect))
+        let height = max(spec.minimumHeight, min(frame.height - spec.decorations, limit))
+        let size = CGSize(width: round(height * spec.aspect) + spec.side, height: height + spec.decorations)
+        let x = max(visible.minX, min(frame.minX, visible.maxX - size.width))
+        let top = min(visible.maxY, max(frame.maxY, visible.minY + size.height))
+        return CGRect(x: x, y: top - size.height, width: size.width, height: size.height)
+    }
+
     /// Keep the standard window buttons and native player actions side by side,
     /// including when the removable sidebar is collapsed.
     static func minimumVideoHeight(aspect: CGFloat, nativeControlsWidth: CGFloat) -> CGFloat {

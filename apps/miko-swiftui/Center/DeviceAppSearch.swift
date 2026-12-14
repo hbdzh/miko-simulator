@@ -50,17 +50,22 @@ final class DeviceAppSearch {
     }
 
     /// Updates cached matches immediately and owns the debounced request and retry timers.
-    func scheduleUpdate(query: String, running: [String], retryFailed: Bool = false) {
+    func scheduleUpdate(query: String, running: [String]) {
         cancelScheduled()
         update(query: query, running: running)
-        if retryFailed { self.retryFailed() }
         guard !self.query.isEmpty else { return }
         let work = DispatchWorkItem { [weak self] in self?.startRequests() }
         debounceWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + debounceInterval, execute: work)
+        scheduleRetry()
+    }
+
+    private func scheduleRetry() {
         let refresh = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.scheduleUpdate(query: self.query, running: self.running, retryFailed: true)
+            self.retryFailed()
+            self.startRequests()
+            self.scheduleRetry()
         }
         retryWork = refresh
         DispatchQueue.main.asyncAfter(deadline: .now() + retryInterval, execute: refresh)

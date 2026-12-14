@@ -28,6 +28,57 @@ private final class PlayerWindowCanvas: NSView {
     override func mouseExited(with event: NSEvent) { pointerMoved?(.infinity) }
 }
 
+/// A separate normal-window position for each connected set of displays.
+/// Offsets are in AppKit points from the target screen's visible top left.
+final class DisplayLayoutMemory {
+    private var pending: DispatchWorkItem?
+    private let defaults: UserDefaults
+    private let prefix: String
+
+    init(key: String, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        prefix = "miko.displayLayout." + key + "."
+    }
+
+    private func id(_ screen: NSScreen) -> String? {
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              let uuid = CGDisplayCreateUUIDFromDisplayID(number.uint32Value)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    private var key: String { prefix + NSScreen.screens.compactMap(id).sorted().joined(separator: "+") }
+
+    func remember(_ window: NSWindow, immediately: Bool = false) {
+        guard window.isVisible, !window.isMiniaturized, !window.styleMask.contains(.fullScreen),
+              let screen = window.screen, let identifier = id(screen) else { return }
+        let visible = screen.visibleFrame
+        let frame = window.frame
+        let position: [String: Any] = ["screen": identifier, "left": frame.minX - visible.minX,
+                                       "top": visible.maxY - frame.maxY, "height": frame.height]
+        let destination = key
+        pending?.cancel()
+        let write = DispatchWorkItem { [defaults] in defaults.set(position, forKey: destination) }
+        if immediately { write.perform() }
+        else {
+            pending = write
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: write)
+        }
+    }
+
+    func restore(_ window: NSWindow, spec: DeviceWindowLayoutSpec) -> Bool {
+        pending?.cancel()
+        guard let position = defaults.dictionary(forKey: key),
+              let display = position["screen"] as? String,
+              let visible = NSScreen.screens.first(where: { id($0) == display })?.visibleFrame,
+              let left = position["left"] as? Double, let top = position["top"] as? Double,
+              let height = position["height"] as? Double else { return false }
+        let frame = NSRect(x: visible.minX + left, y: visible.maxY - top - height,
+                           width: window.frame.width, height: height)
+        window.setFrame(DeviceWindowLayout.restored(frame, spec: spec, visible: visible), display: window.isVisible)
+        return true
+    }
+}
+
 final class SidebarState: ObservableObject {
     @Published var visible = false
 }
@@ -47,6 +98,15 @@ final class GameWindowController: NSObject, NSWindowDelegate {
     private(set) var displayTitle = ""
     private let sidebar = SidebarState()
     private var stateStore: GameWindowStateStore?
+    private var layouts: DisplayLayoutMemory?
+
+    private func rememberLayout(immediately: Bool = false) {
+        guard let window, !chrome.pictureInPicture, !chrome.fullscreen, !chrome.mappingPanelMounted else { return }
+        layouts?.remember(window, immediately: immediately)
+    }
+
+    func windowDidMove(_ notification: Notification) { rememberLayout() }
+
     private var visibilityObservers: [NSObjectProtocol] = []
     /// Raw occlusion state observed while the window was known to be on screen.
     /// Some host/SDK combinations (seen on macOS 27 with an older SDK) report an
@@ -232,6 +292,7 @@ final class GameWindowController: NSObject, NSWindowDelegate {
 
     func windowDidEndLiveResize(_ notification: Notification) {
         resizeStartSize = nil
+        rememberLayout()
     }
 
     private var minimumVideoHeight: CGFloat {
@@ -464,10 +525,18 @@ final class GameWindowController: NSObject, NSWindowDelegate {
                 window.center()
             }
         }
+        if let dataDirectory {
+            layouts = DisplayLayoutMemory(key: dataDirectory + ".main." + device)
+        }
         if let screen { centerOnScreen(screen) }
+        else if let spec = gridLayoutSpec() { _ = layouts?.restore(window, spec: spec) }
         screenChangeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.clampToVisibleScreen() }
+        ) { [weak self] _ in
+            guard let self, let window = self.window, !self.chrome.pictureInPicture,
+                  !window.isMiniaturized, let spec = self.gridLayoutSpec() else { return }
+            if self.layouts?.restore(window, spec: spec) != true { self.clampToVisibleScreen() }
+        }
         switch launch {
         case .running:
             do {
@@ -874,6 +943,7 @@ final class GameWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         GlobalScriptShortcuts.shared.unregister(device: deviceID)
+        rememberLayout(immediately: true)
         saveState()
         removeMonitors()
         transport.setDisplayVisible(false)

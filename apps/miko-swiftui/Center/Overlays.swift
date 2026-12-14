@@ -59,6 +59,10 @@ struct TaskCenterView: View {
                 Text(model.text("后台任务", "Background tasks")).font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(WbColor.textPrimary)
                 Spacer()
+                Button(model.text("定时任务", "Schedules")) {
+                    model.closeOverlay()
+                    DispatchQueue.main.async { model.openFlowEditor(page: .schedules) }
+                }.buttonStyle(.borderless)
                 if !rows.isEmpty {
                     Button { model.refreshJobs() } label: { Image(systemName: WbIcon.refresh) }
                         .buttonStyle(.borderless).accessibilityLabel(model.text("刷新任务", "Refresh tasks"))

@@ -9,6 +9,14 @@ private struct FlowDraftNode: Identifiable, Equatable, Codable {
     var type = "wait"
     var x = "0.5", y = "0.5", endX = "0.7", endY = "0.5", duration = "300"
     var value = "", locatorType = "ui", resourceID = "", template = "", threshold = "0.9"
+    var colorHex: String?
+    var tolerance: String?
+    private var rgb: [Int]? {
+        var hex = colorHex ?? ""
+        if hex.first == "#" { hex.removeFirst() }
+        guard hex.count == 6, hex.allSatisfy(\.isHexDigit), let n = Int(hex, radix: 16) else { return nil }
+        return [n >> 16, (n >> 8) & 255, n & 255]
+    }
     var present = true, timeout = "10000", interval = "500", attempts = "3"
     var thenNodes: [FlowDraftNode] = [], elseNodes: [FlowDraftNode] = []
 
@@ -24,7 +32,15 @@ private struct FlowDraftNode: Identifiable, Equatable, Codable {
             return t("请填写有效的时长，最长 24 小时。", "Enter a valid duration of up to 24 hours.")
         }
         if ["tap_element", "wait_element", "branch"].contains(type) {
-            if locatorType == "template" {
+            if locatorType == "ocr" {
+                if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return t("请填写要识别的整行文字。", "Enter a full line of text.")
+                }
+            } else if locatorType == "color" {
+                if !unit(x) || !unit(y) || rgb == nil || !between(tolerance ?? "10", 0, 255) {
+                    return t("请输入 0–1 坐标、六位十六进制颜色和 0–255 容差。", "Use 0–1 coordinates, a six-digit hex color and a tolerance of 0–255.")
+                }
+            } else if locatorType == "template" {
                 if template.isEmpty || !unit(threshold) {
                     return t("请选择参考图并填写 0–1 之间的匹配阈值。", "Choose a reference image and enter a threshold between 0 and 1.")
                 }
@@ -62,6 +78,12 @@ private struct FlowDraftNode: Identifiable, Equatable, Codable {
         return result
     }
     func locator() throws -> [String: Any] {
+        if locatorType == "ocr" { return ["type":"ocr", "text":value] }
+        if locatorType == "color" {
+            guard let rgb else { throw FlowDraftError.invalidNumber }
+            return ["type":"color", "point":["x":try number(x), "y":try number(y)],
+                    "rgb":rgb, "tolerance":try integer(tolerance ?? "10")]
+        }
         if locatorType == "template" { return ["type":"template", "path":template, "threshold":try number(threshold)] }
         return ["type":"ui", "text":value.isEmpty ? NSNull() : value as Any,
                 "resource_id":resourceID.isEmpty ? NSNull() : resourceID as Any]
@@ -95,6 +117,13 @@ private struct FlowDraftNode: Identifiable, Equatable, Codable {
         value = str(action["text"] ?? action["key"] ?? action["id"], value)
         let loc = (action["locator"] ?? json["locator"]) as? [String: Any] ?? [:]
         locatorType = loc["type"] as? String ?? "ui"
+        if locatorType == "color" {
+            guard let point = loc["point"] as? [String: Any], let channels = loc["rgb"] as? [Int],
+                  channels.count == 3, channels.allSatisfy({ (0...255).contains($0) }) else { throw FlowDraftError.invalidFile }
+            x = str(point["x"], ""); y = str(point["y"], "")
+            colorHex = channels.map { String(format: "%02X", $0) }.joined()
+            tolerance = str(loc["tolerance"], "")
+        }
         if let text = loc["text"] as? String { value = text }
         resourceID = loc["resource_id"] as? String ?? ""
         template = loc["path"] as? String ?? ""; threshold = str(loc["threshold"],threshold)
@@ -121,12 +150,97 @@ private struct FlowDraftFile: Codable {
     }
 }
 
+enum FlowPage { case library, editor, schedules, history }
+
+private struct FlowHistory: View {
+    let directory: URL?
+    let language: Int
+    private struct Entry: Identifiable {
+        let id: URL
+        let date: Date
+        let name: String
+        let detail: String
+        let failed: Bool
+        let screenshot: URL?
+    }
+    @State private var entries: [Entry] = []
+    @State private var loading = true
+    @State private var error = ""
+    @State private var reload = 0
+
+    private static func read(_ root: URL) throws -> [Entry] {
+        let files = FileManager.default
+        guard files.fileExists(atPath: root.path) else { return [] }
+        let dirs = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+        return dirs.compactMap { dir -> Entry? in
+            let file = dir.appendingPathComponent("report.json")
+            guard let data = try? Data(contentsOf: file),
+                  let report = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let name = report["name"] as? String else { return nil }
+            let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            let failure = report["error"] as? String
+            let shot = dir.appendingPathComponent("failure.png")
+            let detail = [report["device"] as? String, report["failed_node"] as? String, failure, (report["elapsed_ms"] as? Int).map { "\($0) ms" }]
+                .compactMap { $0 }.joined(separator: " · ")
+            return Entry(id: dir, date: date, name: name, detail: detail, failed: failure != nil || report["failed_node"] is String,
+                         screenshot: files.fileExists(atPath: shot.path) ? shot : nil)
+        }.sorted { $0.date > $1.date }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(t("本机执行记录", "Local run history", language)).font(.headline)
+                Spacer()
+                Button(t("刷新", "Refresh", language)) { reload += 1 }.disabled(loading)
+            }
+            if loading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            else if entries.isEmpty {
+                Text(error.isEmpty ? t("流程结束后，执行报告会显示在这里。", "Completed workflow reports appear here.", language) : error)
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(entries) { entry in
+                    HStack(spacing: 12) {
+                        Label(entry.failed ? t("失败", "Failed", language) : t("成功", "Succeeded", language),
+                              systemImage: entry.failed ? "exclamationmark.circle" : "checkmark.circle")
+                            .foregroundStyle(entry.failed ? WbColor.negative : WbColor.positive)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(entry.name).fontWeight(.medium).lineLimit(1)
+                            Text(entry.date.formatted() + " · " + entry.detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                        Spacer()
+                        if let shot = entry.screenshot {
+                            Button(t("失败截图", "Screenshot", language)) { NSWorkspace.shared.open(shot) }
+                        }
+                        Button(t("查看报告", "Show Report", language)) {
+                            NSWorkspace.shared.activateFileViewerSelecting([entry.id.appendingPathComponent("report.json")])
+                        }
+                    }.padding(.vertical, 6).buttonStyle(.borderless)
+                }.scrollContentBackground(.hidden)
+            }
+        }.padding(20)
+        .task(id: reload) {
+            guard let directory else { loading = false; return }
+            loading = true
+            do { entries = try await Task.detached(priority: .utility) { try Self.read(directory) }.value }
+            catch { self.error = error.localizedDescription }
+            loading = false
+        }
+    }
+}
+
 struct FlowEditorView: View {
     @ObservedObject var model: CenterModel
     @ObservedObject private var blur = MikoWindowBlur.shared
     @Environment(\.colorScheme) private var colorScheme
     let initialDevices: Set<String>
     var closeActions: FlowEditorCloseActions? = nil
+    @State private var page: FlowPage
+    private struct ManagedFlow: Decodable, Identifiable { let id: UUID; let name: String }
+    @State private var managed: [ManagedFlow] = []
+    @State private var managedID: UUID?
+    @State private var removing: ManagedFlow?
+    @State private var recent: [URL] = []
     @State private var savedName: String
     @State private var savedNodes: [FlowDraftNode] = []
     @State private var fileURL: URL?
@@ -143,12 +257,25 @@ struct FlowEditorView: View {
     @State private var nodes: [FlowDraftNode] = []
     @State private var selected = Set<String>()
     @State private var statuses: [String:String] = [:]
+    @State private var runIDs: [String:String] = [:]
+    @State private var reservations: [String:Date] = [:]
+    @State private var editingReservation: String?
+    @State private var revisedDate = Date()
     @State private var runTargets: [Device] = []
+    @State private var submitted = Set<String>()
+    @State private var checking = Set<String>()
     @State private var outcomes: [String: (success: Bool, detail: String)] = [:]
     private var dirty: Bool { name != savedName || nodes != savedNodes }
     @State private var message = ""
     @State private var screenshots = false
     @State private var paused = false
+    @State private var failureScreenshot = false
+    @State private var scheduled = false
+    @State private var startDate = Date().addingTimeInterval(300)
+    @State private var breakpoints = Set<UUID>()
+    private var breakpointNumbers: [Int] {
+        nodes.enumerated().compactMap { breakpoints.contains($0.element.id) ? $0.offset + 1 : nil }
+    }
     private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     private func t(_ zh: String, _ en: String) -> String { model.text(zh,en) }
     private var running: [Device] { model.devices.filter(\.running) }
@@ -158,15 +285,24 @@ struct FlowEditorView: View {
     }
     private func flow() throws -> [String:Any] { ["name":name,"nodes":try nodes.map { try $0.json() }] }
     private var selectedRunning: Set<String> { selected.intersection(Set(running.map(\.id))) }
+    private var runBlocked: String? {
+        if nodes.isEmpty { return t("请先添加流程节点。", "Add a workflow node first.") }
+        if selectedRunning.isEmpty { return t("请选择运行中的引擎。", "Select a running engine.") }
+        if !selectedRunning.isDisjoint(with: submitted.union(runIDs.keys)) {
+            return t("所选引擎有运行或预约中的流程，请取消勾选忙碌的引擎。", "Deselect engines with active or scheduled workflows.")
+        }
+        return nil
+    }
     private var scriptTarget: String? { running.first { selectedRunning.contains($0.id) }?.id }
     private var incomplete: Bool {
         name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || nodes.contains { $0.firstInvalidNode(t) != nil }
     }
 
-    init(model: CenterModel, initialDevices: Set<String>, closeActions: FlowEditorCloseActions? = nil) {
+    init(model: CenterModel, initialDevices: Set<String>, page: FlowPage = .editor, closeActions: FlowEditorCloseActions? = nil) {
         self.model = model
         self.initialDevices = initialDevices
+        _page = State(initialValue: page)
         self.closeActions = closeActions
         let defaultName = model.text("新建流程", "Workflow")
         _name = State(initialValue: defaultName)
@@ -175,36 +311,248 @@ struct FlowEditorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspaceTitlebar { toolbar }
+            WorkspaceTitlebar {
+                HStack(spacing: 16) {
+                    Text(t("自动化", "Automation")).font(.headline)
+                    Spacer()
+                    Picker(t("自动化", "Automation"), selection: $page) {
+                        Text(t("我的流程", "My Workflows")).tag(FlowPage.library)
+                        Text(dirty ? t("编辑器 · 未保存", "Editor · Unsaved") : t("编辑器", "Editor")).tag(FlowPage.editor)
+                        Text(t("定时任务", "Schedules") + (reservations.isEmpty ? "" : " (\(reservations.count))")).tag(FlowPage.schedules)
+                        Text(t("执行记录", "History")).tag(FlowPage.history)
+                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                }.padding(.horizontal, 18).frame(height: 52)
+            }
             WbDivider()
-            HStack(spacing: 0) {
-                canvas.disabled(saving)
-                if showRunSidebar {
-                    WbDivider().frame(width: 1)
-                    runSidebar.frame(width: 272)
+            switch page {
+            case .library: library
+            case .schedules: schedules
+            case .history: FlowHistory(directory: model.flowLogsURL, language: model.language).id(model.flowLogsURL)
+            case .editor:
+                toolbar
+                WbDivider()
+                HStack(spacing: 0) {
+                    canvas.disabled(saving)
+                    if showRunSidebar {
+                        WbDivider().frame(width: 1)
+                        runSidebar.frame(width: 272)
+                    }
                 }
             }
         }
-        .frame(minWidth: 780, minHeight: 620)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .wbWindowSurface(ignoreSafeArea: false)
         .ignoresSafeArea(.container, edges: .top)
         .textFieldStyle(WbTextFieldStyle())
         .tint(WbColor.accent)
-        .onAppear { selected = initialDevices.intersection(Set(running.map(\.id))); refresh(); updateCloseAction() }
+        .onAppear {
+            selected = initialDevices.intersection(Set(running.map(\.id)))
+            closeActions?.navigate = { destination in page = destination }
+            refresh()
+            updateCloseAction()
+        }
+        .onChange(of: model.libraryRevision) { _, _ in if page == .library { reloadLibrary() } }
+        .onChange(of: page, initial: true) { _, value in
+            if value == .library { reloadLibrary(); recent = model.titlebarDefaults.stringArray(forKey: recentKey)?.map { URL(fileURLWithPath: $0) } ?? [] }
+            if value == .schedules { refresh() }
+        }
         .onChange(of: dirty) { _ in updateCloseAction() }
         .onChange(of: saving) { _ in updateCloseAction() }
         .onReceive(timer) { _ in refresh() }
-        .onChange(of: running.map(\.id)) { ids in selected.formIntersection(Set(ids)) }
+        .onChange(of: running.map(\.boot_id)) { _ in
+            let ids = Set(running.map(\.id))
+            selected.formIntersection(ids)
+            for id in Array(statuses.keys) where !ids.contains(id) {
+                statuses[id] = nil
+                reservations[id] = nil
+                runIDs[id] = nil
+                if editingReservation == id { editingReservation = nil }
+            }
+            refresh()
+        }
         .onChange(of: scriptTarget, initial: true) { _, _ in loadRecordings() }
         .onReceive(NotificationCenter.default.publisher(for: .playerScriptsChanged)) { _ in loadRecordings() }
     }
 
+    private var recentKey: String { "miko.flow.recent." + (model.dataDirectory ?? "") }
+
+    private func remember(_ url: URL) {
+        let existing = model.titlebarDefaults.stringArray(forKey: recentKey) ?? []
+        model.titlebarDefaults.set(Array(([url.path] + existing.filter { $0 != url.path }).prefix(30)), forKey: recentKey)
+    }
+
+    private func reloadLibrary() {
+        guard !model.usesCenterFixture else { return }
+        model.call("flow.list") { result in
+            do {
+                let data = try result.get() as? [String: Any]
+                managed = try model.decode(data?["flows"] ?? [], as: [ManagedFlow].self)
+            } catch { message = model.readable(error) }
+        }
+    }
+
+    private func saveToLibrary(then proceed: @escaping () -> Void = {}) {
+        do {
+            var params: [String: Any] = ["flow": try flow()]
+            if let managedID { params["id"] = managedID.uuidString }
+            saving = true
+            model.call("flow.save", params) { result in
+                saving = false
+                do {
+                    guard let data = try result.get() as? [String: Any], let raw = data["id"] as? String,
+                          let id = UUID(uuidString: raw) else { throw FlowDraftError.invalidFile }
+                    managedID = id
+                    fileURL = nil
+                    fileIsDraft = false
+                    savedName = name
+                    savedNodes = nodes
+                    message = t("已保存到流程库，MCP 可调用。", "Saved to the workflow library for MCP.")
+                    proceed()
+                } catch { message = model.readable(error) }
+            }
+        } catch { message = model.readable(error) }
+    }
+
+    private var library: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text(t("我的流程", "My Workflows")).font(.headline)
+                Spacer()
+                Button(t("打开文件…", "Open File…")) { confirmDraft(then: open) }
+                Button(t("新建流程", "New Workflow")) {
+                    confirmDraft {
+                        name = t("新建流程", "Workflow")
+                        savedName = name
+                        nodes = []; savedNodes = []; fileURL = nil; managedID = nil; fileIsDraft = false
+                        resetEditor()
+                    }
+                }.buttonStyle(WbPillButtonStyle(prominent: true))
+            }
+            if dirty {
+                Button(t("继续编辑", "Continue Editing") + " · " + name) { page = .editor }
+            }
+            if !message.isEmpty { Text(message).font(.callout).foregroundStyle(.secondary) }
+            if recent.isEmpty && managed.isEmpty {
+                ContentUnavailableView(t("暂无最近流程", "No Recent Workflows"), systemImage: "point.3.connected.trianglepath.dotted",
+                    description: Text(t("点击上方「新建流程」，或打开已有的 JSON 文件。", "Create a workflow above or open an existing JSON file.")))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    if !managed.isEmpty {
+                        Section(t("流程库 · MCP 可调用", "Workflow Library · MCP")) {
+                            ForEach(managed) { item in
+                                HStack {
+                                    Text(item.name).fontWeight(.medium)
+                                    Spacer()
+                                    Button(t("编辑与运行", "Edit & Run")) {
+                                        confirmDraft {
+                                            saving = true
+                                            model.call("flow.get", ["id": item.id.uuidString]) { result in
+                                                saving = false
+                                                do {
+                                                    guard let data = try result.get() as? [String: Any], let flow = data["flow"] else { throw FlowDraftError.invalidFile }
+                                                    try loadDocument(JSONSerialization.data(withJSONObject: flow), url: nil, id: item.id)
+                                                } catch { message = model.readable(error) }
+                                            }
+                                        }
+                                    }
+                                    Button(t("删除…", "Delete…"), role: .destructive) { removing = item }
+                                }.buttonStyle(.borderless).padding(.vertical, 6)
+                            }
+                        }
+                    }
+                    if !recent.isEmpty {
+                        Section(t("最近文件", "Recent Files")) {
+                            ForEach(recent, id: \.self) { url in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(url.deletingPathExtension().lastPathComponent).fontWeight(.medium)
+                                        Text(url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    Button(t("编辑与运行", "Edit & Run")) { confirmDraft { load(url) } }
+                                    Menu {
+                                        Button(t("在访达中显示", "Show in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                                        Button(t("从最近列表移除", "Remove from Recents")) {
+                                            recent.removeAll { $0 == url }
+                                            model.titlebarDefaults.set(recent.map(\.path), forKey: recentKey)
+                                        }
+                                    } label: { Image(systemName: "ellipsis.circle") }.menuIndicator(.hidden).fixedSize()
+                                }.padding(.vertical, 6).buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }.scrollContentBackground(.hidden)
+            }
+        }.padding(20).disabled(saving)
+        .alert(item: $removing) { item in
+            Alert(title: Text(t("从流程库删除？", "Delete from library?")), message: Text(item.name),
+                  primaryButton: .destructive(Text(t("删除", "Delete"))) {
+                      model.call("flow.delete", ["id": item.id.uuidString]) { result in
+                          if case .failure(let error) = result { message = model.readable(error); return }
+                          if managedID == item.id { managedID = nil }
+                          reloadLibrary()
+                      }
+                  }, secondaryButton: .cancel(Text(t("取消", "Cancel"))))
+        }
+    }
+
+    private var schedules: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(t("定时任务", "Schedules")).font(.headline)
+                Spacer()
+                Button(nodes.isEmpty ? t("选择流程", "Choose Workflow") : t("设置预约", "Set Schedule")) {
+                    guard !nodes.isEmpty else { page = .library; return }
+                    scheduled = true
+                    if startDate <= Date() { startDate = Date().addingTimeInterval(300) }
+                    showRunSidebar = true
+                    page = .editor
+                }
+            }
+            Text(t("可预约未来 24 小时内运行一次。请保持引擎和后台服务运行。", "Schedule one run in the next 24 hours. Keep the engine and daemon running."))
+                .foregroundStyle(.secondary)
+            if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
+            if reservations.isEmpty {
+                ContentUnavailableView(t("暂无等待执行的预约", "No Pending Schedules"), systemImage: "calendar.badge.clock",
+                    description: Text(t("在编辑器中选择引擎，勾选「定时运行一次」并设置时间。", "Select an engine in the editor, enable Schedule once and choose a time.")))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(running.filter { reservations[$0.id] != nil }) { device in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(model.engineDisplayName(device)).fontWeight(.medium)
+                            Spacer()
+                            Button(t("立即执行", "Run Now")) { control(device.id, "start_now") }
+                            Button(t("改期", "Reschedule")) {
+                                revisedDate = reservations[device.id] ?? Date()
+                                editingReservation = device.id
+                            }
+                            Button(t("取消预约", "Cancel Schedule"), role: .destructive) { control(device.id, "stop") }
+                        }.buttonStyle(.borderless)
+                        Text(statuses[device.id] ?? "").foregroundStyle(.secondary)
+                        reservationEditor(device)
+                    }.padding(.vertical, 8)
+                }.scrollContentBackground(.hidden)
+            }
+        }.padding(20)
+    }
+
+    private func resetEditor() {
+        page = .editor
+        validationAttempted = false
+        invalidNode = nil
+        message = ""
+        breakpoints.removeAll()
+        paused = false
+        scheduled = false
+        screenshots = false
+        failureScreenshot = false
+        startDate = Date().addingTimeInterval(300)
+    }
+
     private var toolbar: some View {
         HStack(spacing: 10) {
-            Text(t("自动化流程", "Workflows"))
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(WbColor.textPrimary)
-                .fixedSize()
             TextField(t("流程名称", "Workflow name"), text: $name)
                 .textFieldStyle(WbTextFieldStyle()).frame(minWidth: 120, idealWidth: 170, maxWidth: 210).disabled(saving)
                 .accessibilityLabel(t("流程名称", "Workflow name"))
@@ -216,7 +564,7 @@ struct FlowEditorView: View {
                     .padding(.vertical, 2)
                     .background(Color.primary.opacity(0.07), in: Capsule())
             }
-            if dirty {
+            if dirty && !fileIsDraft {
                 Text(t("未保存", "Unsaved"))
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(WbColor.warning)
@@ -229,10 +577,13 @@ struct FlowEditorView: View {
             Button(t("保存", "Save")) { save() }
                 .buttonStyle(WbPillButtonStyle()).keyboardShortcut("s").disabled(saving)
             if fileIsDraft, !incomplete, !nodes.isEmpty {
-                Button(t("保存为可执行流程…", "Save as Executable Workflow…"), action: exportDraft)
+                Button(t("导出流程…", "Export…"), action: exportDraft)
                     .buttonStyle(WbPillButtonStyle()).disabled(saving || validating)
+                    .help(t("保存为可执行流程…", "Save as Executable Workflow…"))
             }
             Menu {
+                Button(t("保存到流程库（MCP）", "Save to Library (MCP)")) { saveToLibrary() }
+                    .disabled(incomplete || nodes.isEmpty)
                 Button(t("另存为…", "Save As…")) { save(asCopy: true) }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                 Button(t("保存草稿…", "Save Draft…")) { save(asCopy: !fileIsDraft, draft: true) }
@@ -361,6 +712,39 @@ struct FlowEditorView: View {
         .controlSize(.small)
     }
 
+    private var runOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(t("失败时保存截图", "Screenshot on failure"), isOn: $failureScreenshot)
+            Menu {
+                ForEach(nodes) { node in
+                    let number = (nodes.firstIndex { $0.id == node.id } ?? 0) + 1
+                    Toggle(t("节点", "Node") + " \(number)", isOn: Binding(
+                        get: { breakpoints.contains(node.id) },
+                        set: { enabled in
+                            if enabled { breakpoints.insert(node.id) } else { breakpoints.remove(node.id) }
+                        }
+                    ))
+                }
+                Divider()
+                Button(t("清除断点", "Clear breakpoints")) { breakpoints.removeAll() }
+            } label: {
+                let indices = breakpointNumbers.map(String.init).joined(separator: ", ")
+                Text(indices.isEmpty ? t("设置断点", "Set Breakpoints") : t("断点", "Breakpoints") + " · " + indices)
+            }.disabled(nodes.isEmpty)
+            Toggle(t("定时运行一次", "Schedule once"), isOn: $scheduled)
+                .onChange(of: scheduled) { _, enabled in
+                    if enabled && startDate <= Date() { startDate = Date().addingTimeInterval(300) }
+                }
+            if scheduled {
+                DatePicker(t("开始时间", "Start time"), selection: $startDate, displayedComponents: [.date, .hourAndMinute])
+                    .labelsHidden()
+                Text(t("未来 24 小时内执行。请保持引擎和后台服务运行，重启后任务失效。",
+                       "Within 24 hours. Keep the engine and daemon running. A restart invalidates the task."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.toggleStyle(.checkbox).font(.callout)
+    }
+
     private var runSidebar: some View {
         let boxFill: AnyShapeStyle = blur.isEnabled
             ? AnyShapeStyle(Color.primary.opacity(0.05))
@@ -431,6 +815,7 @@ struct FlowEditorView: View {
                                 .allowsHitTesting(false)
                         )
                     }
+                    runOptions
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -443,12 +828,15 @@ struct FlowEditorView: View {
                            "\(successes) succeeded, \(outcomes.count - successes) failed"))
                         .font(.caption)
                 }
+                if let runBlocked {
+                    Text(runBlocked).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Button(action: run) {
-                    Label(t("运行所选引擎", "Run on selected engines") + " (\(selectedRunning.count))", systemImage: "play.fill")
+                    Label((scheduled ? t("预约运行", "Schedule") : t("运行所选引擎", "Run on selected engines")) + " (\(selectedRunning.count))", systemImage: scheduled ? "clock" : "play.fill")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(WbPillButtonStyle(prominent: true))
-                .disabled(selectedRunning.isEmpty || nodes.isEmpty || saving || validating || runTargets.count != outcomes.count)
+                .disabled(runBlocked != nil || saving || validating)
             }.padding(16)
         }
         .frame(maxHeight: .infinity)
@@ -463,17 +851,27 @@ struct FlowEditorView: View {
                     set: { if $0 { selected.insert(device.id) } else { selected.remove(device.id) } }
                 )).toggleStyle(.checkbox).lineLimit(1).disabled(!running.contains { $0.id == device.id })
                 Spacer(minLength: 0)
-                if statuses[device.id] != nil {
+                if runIDs[device.id] != nil {
                     Menu {
-                        ForEach(["pause", "resume", "step", "stop"], id: \.self) { command in
-                            Button(label(command)) { control(device.id, command) }
+                        if let date = reservations[device.id] {
+                            Button(t("立即执行", "Run now")) { control(device.id, "start_now") }
+                            Button(t("更改时间…", "Reschedule…")) {
+                                revisedDate = date
+                                editingReservation = device.id
+                            }
+                            Button(t("取消预约", "Cancel schedule")) { control(device.id, "stop") }
+                        } else {
+                            ForEach(["pause", "resume", "step", "stop"], id: \.self) { command in
+                                Button(label(command)) { control(device.id, command) }
+                            }
                         }
                     } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .help(t("调试控制", "Debug controls"))
                 }
             }
-            if let outcome = outcomes[device.id] {
+            reservationEditor(device)
+            if let outcome = outcomes[device.id], statuses[device.id] == nil {
                 DisclosureGroup(outcome.success ? t("成功", "Succeeded") : t("失败", "Failed")) {
                     Text(outcome.detail).textSelection(.enabled)
                 }.font(.caption)
@@ -486,20 +884,56 @@ struct FlowEditorView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    @ViewBuilder private func reservationEditor(_ device: Device) -> some View {
+            if editingReservation == device.id, reservations[device.id] != nil {
+                DatePicker(t("新时间", "New time"), selection: $revisedDate, displayedComponents: [.date, .hourAndMinute])
+                    .labelsHidden()
+                HStack {
+                    Button(t("取消", "Cancel")) { editingReservation = nil }
+                    Button(t("确认改期", "Reschedule")) {
+                        control(device.id, "reschedule", at: revisedDate)
+                        editingReservation = nil
+                    }.disabled(!(1...86400).contains(revisedDate.timeIntervalSinceNow))
+                }
+            }
+    }
+
     private func label(_ command:String) -> String {
         switch command { case "pause": return t("暂停","Pause"); case "resume": return t("继续","Resume"); case "step": return t("单步","Step"); default:return t("停止","Stop") }
     }
     private func refresh() {
         for device in running {
+            guard checking.insert(device.id).inserted else { continue }
             model.call("flow.status",["device":device.id]) { result in
+                checking.remove(device.id)
+                guard running.contains(where: { $0.id == device.id && $0.boot_id == device.boot_id }) else { return }
                 if case .success(let raw) = result, let status = raw as? [String:Any] {
+                    let run = status["run_id"] as? String
+                    if runIDs[device.id] != run, editingReservation == device.id { editingReservation = nil }
+                    runIDs[device.id] = run
+                    if let time = status["start_at"] as? Double {
+                        let date = Date(timeIntervalSince1970: time)
+                        reservations[device.id] = date
+                        let name = status["name"] as? String ?? ""
+                        statuses[device.id] = name + " · " + t("预约", "Scheduled") + " " + date.formatted(date: .abbreviated, time: .shortened)
+                        return
+                    }
+                    reservations[device.id] = nil
                     statuses[device.id] = "\((status["paused"] as? Bool == true) ? t("已暂停", "Paused") : t("运行中", "Running")) · \(status["node"] as? String ?? "")"
-                } else { statuses.removeValue(forKey:device.id) }
+                } else {
+                    statuses[device.id] = nil
+                    reservations[device.id] = nil
+                    runIDs[device.id] = nil
+                    if editingReservation == device.id { editingReservation = nil }
+                }
             }
         }
     }
-    private func control(_ device:String,_ command:String) {
-        model.call("flow.control",["device":device,"command":command]) { result in
+    private func control(_ device:String,_ command:String, at date: Date? = nil) {
+        guard let run = runIDs[device] else { return }
+        var params: [String: Any] = ["device":device,"command":command,"run_id":run]
+        if let date { params["start_at"] = Int(date.timeIntervalSince1970) }
+        model.call("flow.control",params) { result in
             if case .failure(let error) = result { message = error.localizedDescription }
             refresh()
         }
@@ -513,8 +947,15 @@ struct FlowEditorView: View {
         do {
             let payload = try flow()
             let targets = running.filter { selectedRunning.contains($0.id) }
-            let startPaused = paused
-            let saveScreenshots = screenshots
+            var options: [String: Any] = ["flow": payload, "start_paused": paused, "screenshots": screenshots,
+                                          "failure_screenshot": failureScreenshot, "breakpoints": breakpointNumbers]
+            if scheduled {
+                guard (1...86400).contains(startDate.timeIntervalSinceNow) else {
+                    message = t("请选择未来 24 小时内的时间。", "Choose a time within the next 24 hours.")
+                    return
+                }
+                options["start_at"] = Int(startDate.timeIntervalSince1970)
+            }
             validating = true
             message = ""
             model.call("flow.validate", ["flow": payload]) { result in
@@ -523,12 +964,15 @@ struct FlowEditorView: View {
                     message = model.readable(error)
                     return
                 }
-                runTargets = targets
+                runTargets = runTargets.filter { submitted.contains($0.id) } + targets
                 outcomes.removeAll()
+                submitted.formUnion(targets.map(\.id))
                 for engine in targets {
                     let device = engine.id
                     statuses[device] = t("正在启动…", "Starting…")
-                    model.call("flow.run", ["device": device, "flow": payload, "start_paused": startPaused, "screenshots": saveScreenshots],
+                    var request = options
+                    request["device"] = device
+                    model.call("flow.run", request,
                                onProgress: { text, _, _ in statuses[device] = text }) { result in
                         switch result {
                         case .success(let data):
@@ -537,7 +981,10 @@ struct FlowEditorView: View {
                             let data = (error as? CenterMessageError)?.data
                             outcomes[device] = (false, runDetail(data, fallback: model.readable(error)))
                         }
+                        submitted.remove(device)
                         statuses.removeValue(forKey: device)
+                        runIDs[device] = nil
+                        reservations[device] = nil
                     }
                 }
             }
@@ -555,26 +1002,32 @@ struct FlowEditorView: View {
     private func open() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.json]
         guard panel.runOwnedModal() == .OK, let url = panel.url else { return }
-        do {
-            let bytes = try Data(contentsOf: url)
-            let value = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
-            guard let value, let title = value["name"] as? String else { throw FlowDraftError.invalidFile }
-            let imported: [FlowDraftNode]
-            let draft = value["mikoFlowDraft"] != nil
-            if draft {
-                let document = try JSONDecoder().decode(FlowDraftFile.self, from: bytes)
-                guard document.mikoFlowDraft == 1 else { throw FlowDraftError.invalidFile }
-                imported = document.draftNodes
-            } else {
-                guard let rows = value["nodes"] as? [[String: Any]] else { throw FlowDraftError.invalidFile }
-                imported = try rows.map { try FlowDraftNode(json: $0) }
-            }
-            name = title; nodes = imported; savedName = title; savedNodes = imported; fileURL = url
-            fileIsDraft = draft
-            validationAttempted = false
-            invalidNode = nil
-            message = ""
-        } catch { message = model.readable(error) }
+        load(url)
+    }
+
+    private func load(_ url: URL) {
+        do { try loadDocument(Data(contentsOf: url), url: url, id: nil) }
+        catch { message = model.readable(error) }
+    }
+
+    private func loadDocument(_ bytes: Data, url: URL?, id: UUID?) throws {
+        let value = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+        guard let value, let title = value["name"] as? String else { throw FlowDraftError.invalidFile }
+        let imported: [FlowDraftNode]
+        let draft = value["mikoFlowDraft"] != nil
+        if draft {
+            let document = try JSONDecoder().decode(FlowDraftFile.self, from: bytes)
+            guard document.mikoFlowDraft == 1 else { throw FlowDraftError.invalidFile }
+            imported = document.draftNodes
+        } else {
+            guard let rows = value["nodes"] as? [[String: Any]] else { throw FlowDraftError.invalidFile }
+            imported = try rows.map { try FlowDraftNode(json: $0) }
+        }
+        name = title; nodes = imported; savedName = title; savedNodes = imported; fileURL = url
+        fileIsDraft = draft
+        managedID = id
+        if let url { remember(url) }
+        resetEditor()
     }
     private func updateCloseAction() {
         closeActions?.request = { close in confirmDraft(then: close) }
@@ -631,6 +1084,7 @@ struct FlowEditorView: View {
                       then proceed: @escaping () -> Void = {}) {
         guard !saving else { return }
         let saveDraft = draft || incomplete || (fileIsDraft && !asCopy)
+        if managedID != nil && !asCopy && !saveDraft { saveToLibrary(then: proceed); return }
         let chooseNewFile = asCopy || fileURL == nil || (saveDraft && !fileIsDraft)
         saving = true
         defer { saving = false }
@@ -664,6 +1118,8 @@ struct FlowEditorView: View {
             }
             try bytes.write(to: url, options: .atomic)
             fileURL = url
+            managedID = nil
+            remember(url)
             fileIsDraft = saveDraft
             savedName = name
             savedNodes = nodes
@@ -736,6 +1192,8 @@ private struct FlowNodeEditor: View {
     let move: (Int) -> Void
     @State private var capture = false
     @State private var inspectUI = false
+    @State private var checking = false
+    @State private var matchResult = ""
     private func t(_ zh:String,_ en:String)->String { model.text(zh,en) }
     private var types: [(String,String)] { [
         ("wait",t("固定等待","Wait")),("tap",t("点击坐标","Tap point")),("tap_element",t("点击元素","Tap element")),
@@ -865,8 +1323,23 @@ private struct FlowNodeEditor: View {
             Picker(t("识别方式","Recognition"),selection:$node.locatorType) {
                 Text(t("Android 控件树","Android UI tree")).tag("ui")
                 Text(t("图像模板","Image template")).tag("template")
+                Text(t("指定点颜色","Pixel color")).tag("color")
+                Text("OCR").tag("ocr")
             }.pickerStyle(.segmented)
-            if node.locatorType == "ui" {
+            if node.locatorType == "ocr" {
+                TextField(t("完整的一行文字", "Exact line of text"), text: $node.value)
+                Text(t("在本机识别简体中文和英文。多处匹配时停止点击。", "Recognizes Simplified Chinese and English locally. Ambiguous matches stop the tap."))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if node.locatorType == "color" {
+                HStack { field("X", $node.x); field("Y", $node.y) }
+                HStack {
+                    field("RGB", Binding(get: { node.colorHex ?? "" }, set: { node.colorHex = $0 }))
+                    field(t("容差", "Tolerance"), Binding(get: { node.tolerance ?? "10" }, set: { node.tolerance = $0 }))
+                }
+                Text(t("坐标范围 0–1，颜色示例 FF8800。容差分别应用于红、绿、蓝三个通道。",
+                       "Use 0–1 coordinates and a color such as FF8800. Tolerance applies to each RGB channel."))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if node.locatorType == "ui" {
                 HStack {
                     TextField(t("文本（可选）","Text (optional)"),text:$node.value)
                     TextField(t("Resource ID（可选）","Resource ID (optional)"),text:$node.resourceID)
@@ -887,6 +1360,37 @@ private struct FlowNodeEditor: View {
                     Button(t("截取…","Capture…")) { capture=true }.buttonStyle(WbPillButtonStyle()).controlSize(.small).disabled(device == nil)
                 }
                 field(t("匹配阈值 0–1","Threshold 0–1"),$node.threshold)
+            }
+            if let device {
+                HStack {
+                    Button(t("检查匹配", "Check Match")) { checkMatch(device) }
+                        .buttonStyle(WbPillButtonStyle()).controlSize(.small)
+                        .disabled(checking || node.validationMessage(t) != nil)
+                    if checking { ProgressView().controlSize(.small) }
+                    Text(device + " · " + (matchResult.isEmpty ? t("仅检查，不点击", "No input sent") : matchResult))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onChange(of: node) { matchResult = "" }
+        .onChange(of: device) { matchResult = "" }
+    }
+
+    private func checkMatch(_ target: String) {
+        let draft = node
+        guard let locator = try? draft.locator() else { return }
+        checking = true
+        matchResult = ""
+        model.call("flow.find", ["device": target, "locator": locator]) { result in
+            checking = false
+            guard node == draft, device == target else { return }
+            switch result {
+            case .success(let value):
+                if let point = (value as? [String: Any])?["point"] as? [String: Double],
+                   let x = point["x"], let y = point["y"] {
+                    matchResult = t("已匹配", "Matched") + String(format: " (%.3f, %.3f)", x, y)
+                } else { matchResult = t("未匹配", "No match") }
+            case .failure(let error): matchResult = model.readable(error)
             }
         }
     }
@@ -957,13 +1461,15 @@ private struct FlowTemplateCapture: View {
 final class FlowEditorCloseActions {
     weak var window: NSWindow?
     var request: ((@escaping () -> Void) -> Void)?
+    var navigate: ((FlowPage) -> Void)?
 }
 
 final class FlowEditorWindowController: NSWindowController, NSWindowDelegate {
     private weak var model: CenterModel?
     private let closeActions = FlowEditorCloseActions()
     private var appearanceSubscription: AnyCancellable?
-    init(model: CenterModel, initialDevices: Set<String>) {
+    func show(_ page: FlowPage) { closeActions.navigate?(page) }
+    init(model: CenterModel, initialDevices: Set<String>, page: FlowPage) {
         self.model = model
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 700),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -976,7 +1482,7 @@ final class FlowEditorWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.delegate = self
         closeActions.window = window
-        window.installFrostedContent(NSHostingView(rootView: FlowEditorView(model: model, initialDevices: initialDevices, closeActions: closeActions)))
+        window.installFrostedContent(NSHostingView(rootView: FlowEditorView(model: model, initialDevices: initialDevices, page: page, closeActions: closeActions)))
         appearanceSubscription = model.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async {
                 guard let self, let model = self.model else { return }
@@ -993,6 +1499,7 @@ final class FlowEditorWindowController: NSWindowController, NSWindowDelegate {
     }
     func windowWillClose(_ notification: Notification) {
         closeActions.request = nil
+        closeActions.navigate = nil
         let keepAlive = self
         let closing = window
         let model = self.model
@@ -1003,8 +1510,13 @@ final class FlowEditorWindowController: NSWindowController, NSWindowDelegate {
 }
 
 extension CenterModel {
-    func openFlowEditor(initialDevices: Set<String>) {
-        let controller = FlowEditorWindowController(model: self, initialDevices: initialDevices)
+    func openFlowEditor(initialDevices: Set<String> = [], page: FlowPage = .library) {
+        if initialDevices.isEmpty, let existing = flowEditorWindows.last {
+            existing.show(page)
+            presentWorkspaceWindow(existing.window)
+            return
+        }
+        let controller = FlowEditorWindowController(model: self, initialDevices: initialDevices, page: initialDevices.isEmpty ? page : .editor)
         flowEditorWindows.append(controller)
         presentWorkspaceWindow(controller.window)
     }

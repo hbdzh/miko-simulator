@@ -18,6 +18,7 @@ miko-sdk.workspace = true
 miko-adb.workspace = true
 miko-backend.workspace = true
 miko-automation.workspace = true
+miko-widgets.workspace = true
 png.workspace = true
 base64.workspace = true
 sha2.workspace = true
@@ -34,6 +35,9 @@ zip.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
 notify.workspace = true
+
+[build-dependencies]
+cc.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

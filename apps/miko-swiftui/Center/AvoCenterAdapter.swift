@@ -86,12 +86,15 @@ extension CenterModel {
                 result["tools_sdk"] = URL(fileURLWithPath: adb).deletingLastPathComponent().deletingLastPathComponent().path
             }
             done(.success(result))
-        case "sync.status", "sync.start", "sync.stop", "sync.set_leader", "sync.set_options", "sync.add_follower", "sync.remove_follower", "sync.display", "sync.set_display", "sync.report":
+        case "sync.status", "sync.pause_follower", "sync.resume_follower", "sync.start", "sync.stop", "sync.set_leader", "sync.set_options", "sync.add_follower", "sync.remove_follower", "sync.display", "sync.set_display", "sync.report":
             routeAvoSync(method, params, done: done)
         case "center.paths", "center.about", "center.prefs.get", "center.prefs.set", "center.quit", "center.storage.estimate", "center.storage.migrate", "cache.list", "cache.prune", "settings.get", "settings.set",
-             "device.stop", "device.edit", "device.reset", "device.delete", "device.connect_info", "app.list", "app.inspect", "app.launch", "app.uninstall",
+             "device.stop", "device.edit", "device.reset", "device.delete", "device.connect_info", "app.list", "app.health", "app.diagnose", "app.inspect", "app.launch", "app.uninstall",
              "image.remove", "image.offer", "image.offers", "image.install", "file.install", "file.push", "file.pull", "file.sync.start", "file.sync.stop", "file.sync.list", "file.sync.resolve", "logcat.dump", "logcat.clear", "logcat.follow",
-             "media.screenshot", "media.record", "clipboard.get", "clipboard.set", "flow.validate", "flow.run", "flow.status", "flow.control",
+             "flow.list", "flow.save", "flow.get", "flow.delete", "flow.schedules", "flow.history", "flow.report",
+             "sync.preset.list", "sync.preset.save", "sync.preset.delete", "compatibility.save", "compatibility.delete",
+             "gamepad.save", "app.instance.set", "app.instance.preferences",
+             "media.screenshot", "media.record", "clipboard.get", "clipboard.set", "flow.validate", "flow.find", "flow.run", "flow.status", "flow.control",
              "host.budget", "memory_budget.get", "memory_budget.set", "root.status", "root.set", "root.verify", "root.system_write", "root.auto_grant", "root.module.install", "root.cacert.install", "root.cacert.list", "root.cacert.verify", "root.cacert.remove", "device.props.get", "device.props.set", "phone.gsm", "phone.sms", "phone.call", "identity.get", "identity.set", "gps.get", "gps.set", "gps.reset", "camera.get", "camera.set", "microphone.get", "microphone.set", "audio.output.get", "audio.output.set", "audio.volume.get", "audio.volume.set", "system.activity", "widget.list", "widget.open", "widget.close", "dev.get", "dev.set",
              "battery.get", "battery.set", "battery.reset", "sensor.shake", "sensor.get", "sensor.set", "sensor.reset", "audio.inject", "audio.stop", "fingerprint.enable", "fingerprint.touch", "notification.action", "media.control", "auto_pause.get", "auto_pause.set",
              "gps.route", "gps.route_status", "gps.route_control", "gps.route_stop",

@@ -35,8 +35,10 @@ final class AvoPlayerSession {
     private var audioTap: AvoAudioTap?
     private var poll: Timer?
     private var refreshPending = false
+    private var workflowPending = false
     private var foregroundPoll: Timer?
     private var foregroundPending = false
+    private var nextBackgroundCheck: TimeInterval = 0
     private var gamepadTimer: Timer?
     private var lastPad: [Int]?
     private var padButtons = Set<String>()
@@ -98,14 +100,14 @@ final class AvoPlayerSession {
         }
     }
 
-    func sampleHostMemory(_ completion: @escaping (UInt64?) -> Void) {
+    func sampleHostUsage(_ completion: @escaping (DeviceBudget.Usage?) -> Void) {
         guard let model else { completion(nil); return }
         model.call("host.budget") { [weak model] result in
             guard let model, case .success(let value) = result,
                   let budget = try? model.decode(value, as: DeviceBudget.self) else {
                 completion(nil); return
             }
-            completion(budget.devices.first { $0.id == self.name }?.measured_mb)
+            completion(budget.devices.first { $0.id == self.name })
         }
     }
 
@@ -175,6 +177,8 @@ final class AvoPlayerSession {
             pending.removeAll()
         }
         boot = nil
+        transport?.workflowStatus = nil
+        transport?.onOpenWorkflow = nil
         transport?.updateForegroundApp(nil, isLauncher: nil)
         audioTap = nil
         video.useFrame(named: nil, rotation: 0)
@@ -185,6 +189,16 @@ final class AvoPlayerSession {
 
     private func refresh() {
         guard !refreshPending, let model else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if boot != nil && video.window?.occlusionState.contains(.visible) != true {
+            guard now >= nextBackgroundCheck else { return }
+            nextBackgroundCheck = now + 3
+        }
+        if let warning = video.checkPicture() {
+            transport?.onStatus?(warning == .black
+                ? model.text("画面持续黑屏，请检查应用状态。", "The display stayed black. Check the app.")
+                : model.text("操作后画面长时间未变化，请检查应用是否响应。", "The display has not changed after input. Check the app."))
+        }
         refreshPending = true
         model.call("avo.status", ["device": name, "hold_active": true]) { [weak self, weak model] result in
             guard let self, let model else { return }
@@ -223,14 +237,40 @@ final class AvoPlayerSession {
     }
 
     private func refreshForeground() {
-        guard let model, let boot, !foregroundPending, video.window?.isVisible == true else { return }
+        guard let model, let boot, !foregroundPending, video.window?.occlusionState.contains(.visible) == true else { return }
+        if !workflowPending {
+            workflowPending = true
+            model.call("flow.status", ["device": name]) { [weak self, weak model] result in
+                guard let self else { return }
+                self.workflowPending = false
+                guard self.boot == boot, let model, let transport = self.transport else { return }
+                guard let state = try? result.get() as? [String: Any] else {
+                    if transport.workflowStatus != nil { transport.workflowStatus = nil }
+                    return
+                }
+                let scheduled = state["start_at"] is Double
+                let title = scheduled ? model.text("已预约", "Scheduled")
+                    : state["paused"] as? Bool == true ? model.text("流程已暂停", "Paused") : model.text("流程运行中", "Running")
+                if transport.workflowStatus != title { transport.workflowStatus = title }
+                transport.onOpenWorkflow = { [weak model] in model?.openFlowEditor(page: scheduled ? .schedules : .editor) }
+            }
+        }
         foregroundPending = true
         model.call("avo.foreground", ["boot_id": boot]) { [weak self, weak model] result in
             guard let self, self.isActive, self.boot == boot else { return }
             self.foregroundPending = false
             guard let transport = self.transport, let model, case .success(let value) = result,
                   let app = try? model.decode(value, as: ForegroundApp.self) else { return }
-            let changed = transport.mapping.foregroundPackage != app.package
+            let previous = transport.mapping.foregroundPackage
+            let changed = previous != app.package
+            if changed, let previous, !previous.isEmpty, app.is_launcher == true {
+                model.call("app.health", ["device": self.name, "package": previous]) { [weak self] result in
+                    guard self?.boot == boot, let info = try? result.get() as? [String: Any],
+                          info["boot_id"] as? String == boot, let reason = info["last_exit_reason"] as? Int,
+                          (3...6).contains(reason) else { return }
+                    transport.onStatus?(model.text("上次进程异常退出，请查看兼容性诊断。", "The last process exit was abnormal. Check compatibility."))
+                }
+            }
             transport.updateForegroundApp(app.package, isLauncher: app.is_launcher)
             if changed { self.reloadGamepadTuning() }
         }
@@ -502,6 +542,7 @@ final class AvoPlayerSession {
             guard event["type"] as? String != "release", event["down"] as? Bool != false else { return }
             stopPlayback()
         }
+        if event["down"] as? Bool == true || event["type"] as? String == "text" { video.noteInput() }
         if let move, pending.last?.1 == move { pending.removeLast() }
         pending.append((event, move))
         sendNext()

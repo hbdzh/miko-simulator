@@ -370,6 +370,15 @@ import ObjectiveC
 
 private var workspaceToolbarAssocKey: UInt8 = 0
 
+// AppKit can reset the standard buttons to titlebar-local coordinates.
+// Keep that coordinate space at the top of the window even during a relayout.
+private final class TrafficLightStrip: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === self ? nil : hit
+    }
+}
+
 /// Hosts `NSVisualEffectView` directly as `window.contentView` so `.behindWindow` blur spans the titlebar and content area uniformly.
 class WindowSurfaceView: NSVisualEffectView {
     private let tintView: PassThroughTintView = {
@@ -381,7 +390,7 @@ class WindowSurfaceView: NSVisualEffectView {
     private weak var hostedView: NSView?
     private var hostedTopConstraint: NSLayoutConstraint?
     private weak var titlebarButtonContainer: NSView?
-    private var trafficLightConstraints: [NSLayoutConstraint] = []
+    private let trafficLights = TrafficLightStrip()
     private var windowObservers: [NSObjectProtocol] = []
     var managesWindowBackground = true
 
@@ -442,7 +451,7 @@ class WindowSurfaceView: NSVisualEffectView {
     func attachHostedView(_ hosting: NSView) {
         hostedView = hosting
         hosting.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(hosting)
+        addSubview(hosting, positioned: .above, relativeTo: tintView)
         if let guide = window?.contentLayoutGuide as? NSLayoutGuide {
             NSLayoutConstraint.activate([
                 hosting.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
@@ -479,64 +488,42 @@ class WindowSurfaceView: NSVisualEffectView {
     private func reconcileTrafficLightsIfNeeded() {
         guard managesWindowBackground, let window, window.workspaceHeaderToolbar != nil else { return }
         let overlayInSurface = MikoWindowBlur.shared.isEnabled && !window.styleMask.contains(.fullScreen)
-        if overlayInSurface {
-            let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
-                .compactMap { window.standardWindowButton($0) }
-            let hostedIndex = hostedView.flatMap { subviews.firstIndex(of: $0) } ?? -1
-            let aligned = !buttons.isEmpty
-                && buttons.allSatisfy { $0.superview === self && (subviews.firstIndex(of: $0) ?? -1) > hostedIndex }
-                && !trafficLightConstraints.isEmpty
-                && trafficLightConstraints.allSatisfy(\.isActive)
-            if !aligned {
-                reconcileTrafficLights(in: window, overlayInSurface: true)
-            }
-        } else {
-            reconcileTrafficLights(in: window, overlayInSurface: false)
-        }
+        reconcileTrafficLights(in: window, overlayInSurface: overlayInSurface)
     }
 
     private func reconcileTrafficLights(in window: NSWindow, overlayInSurface: Bool) {
-        let layout: [(NSWindow.ButtonType, CGFloat)] = [
-            (.closeButton, 19),
-            (.miniaturizeButton, 42),
-            (.zoomButton, 65),
-        ]
-        let buttons = layout.compactMap { type, x in
-            window.standardWindowButton(type).map { ($0, x) }
-        }
-        guard !buttons.isEmpty else { return }
-        if titlebarButtonContainer == nil, let superview = buttons[0].0.superview, superview !== self {
-            titlebarButtonContainer = superview
-        }
-        if overlayInSurface {
-            let aligned = buttons.allSatisfy { $0.0.superview === self } && !trafficLightConstraints.isEmpty
-            if !aligned {
-                NSLayoutConstraint.deactivate(trafficLightConstraints)
-                trafficLightConstraints.removeAll()
-                for (button, x) in buttons {
-                    button.translatesAutoresizingMaskIntoConstraints = false
-                    if button.superview !== self {
-                        addSubview(button, positioned: .above, relativeTo: nil)
-                    }
-                    trafficLightConstraints.append(contentsOf: [
-                        button.leadingAnchor.constraint(equalTo: leadingAnchor, constant: x),
-                        button.topAnchor.constraint(equalTo: topAnchor, constant: 19),
-                    ])
-                }
-                NSLayoutConstraint.activate(trafficLightConstraints)
-            } else {
-                for (button, _) in buttons {
-                    addSubview(button, positioned: .above, relativeTo: nil)
-                }
-            }
-        } else if !trafficLightConstraints.isEmpty || buttons.contains(where: { $0.0.superview === self }) {
-            NSLayoutConstraint.deactivate(trafficLightConstraints)
-            trafficLightConstraints.removeAll()
+        guard overlayInSurface || !trafficLights.subviews.isEmpty else { return }
+        let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+            .compactMap { window.standardWindowButton($0) }
+        guard let first = buttons.first else { return }
+        if !overlayInSurface {
             guard let container = titlebarButtonContainer else { return }
-            for (button, _) in buttons where button.superview !== container {
-                button.translatesAutoresizingMaskIntoConstraints = true
+            for button in buttons where button.superview === trafficLights {
                 container.addSubview(button)
             }
+            trafficLights.isHidden = true
+            return
+        }
+
+        if let container = first.superview, container !== trafficLights {
+            titlebarButtonContainer = container
+        }
+        if trafficLights.superview == nil {
+            trafficLights.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(trafficLights)
+            NSLayoutConstraint.activate([
+                trafficLights.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+                trafficLights.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+                trafficLights.widthAnchor.constraint(equalToConstant: 78),
+                trafficLights.heightAnchor.constraint(equalToConstant: 32),
+            ])
+        }
+        if trafficLights.isHidden { trafficLights.isHidden = false }
+        for (index, button) in buttons.enumerated() where button.superview !== trafficLights {
+            button.translatesAutoresizingMaskIntoConstraints = true
+            trafficLights.addSubview(button)
+            button.setFrameOrigin(NSPoint(x: 16 + CGFloat(index) * 23 - button.frame.width / 2,
+                                          y: 16 - button.frame.height / 2))
         }
     }
 

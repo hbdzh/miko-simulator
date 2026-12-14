@@ -373,6 +373,9 @@ struct SettingsView: View {
         .preferredColorScheme(model.colorScheme)
         .environment(\.locale, Locale(identifier: model.language == 0 ? "en" : "zh-Hans"))
         .onExitCommand { if model.settingsShowsImages { model.finishImageManagement() } else if !saving { onClose() } }
+        .sheet(isPresented: $model.compatibilityVisible) {
+            if let file = model.compatibilityFile { CompatibilityLibrary(model: model, file: file) }
+        }
         .onAppear(perform:load)
         .onChange(of: model.imageInventoryRevision) { _ in loadImageCount() }
         .alert(model.text("配置 Codex？", "Configure Codex?"),isPresented:$confirmCodexConfig) {
@@ -446,15 +449,15 @@ struct SettingsView: View {
         [model.text("通用", "General"), model.text("窗口", "Windows"),
          model.text("引擎与性能", "Engines & Performance"), model.text("存储与镜像", "Storage & Images"),
          model.text("智能体", "Agents"), model.text("地图服务", "Map Service"),
-         model.text("关于与诊断", "About & Diagnostics")]
+         model.text("诊断与兼容性", "Diagnostics & Compatibility"), model.text("关于", "About")]
     }
 
     private var settingsNavigation: some View {
         let titles = [model.text("通用", "General"), model.text("窗口", "Windows"),
                       model.text("引擎", "Engines"), model.text("存储与镜像", "Storage & Images"),
                       model.text("智能体", "Agents"), model.text("地图", "Maps"),
-                      model.text("关于", "About")]
-        let symbols = ["gearshape", "macwindow", "cpu", "externaldrive", "sparkles", "map", "info.circle"]
+                      model.text("诊断与兼容性", "Diagnostics"), model.text("关于", "About")]
+        let symbols = ["gearshape", "macwindow", "cpu", "externaldrive", "sparkles", "map", "checklist", "info.circle"]
         return VStack(alignment: .leading, spacing: 3) {
             ForEach(titles.indices, id: \.self) { index in
                 WbNavigationButton(title: titles[index], icon: symbols[index], selected: category == index) {
@@ -479,9 +482,8 @@ struct SettingsView: View {
                 case 2: deviceSettings
                 case 3: dataPage
                 case 4: agentsPage
-                default:
-                    aboutPage
-                    diagnosticsPage
+                case 6: diagnosticsPage
+                default: aboutPage
                 }
                 if category != 5, let message = messages[category], !message.isEmpty {
                     SettingsCard {
@@ -1144,6 +1146,10 @@ struct SettingsView: View {
             WbDivider().padding(.horizontal, 16)
             HStack {
                 Spacer(minLength: 0)
+                if model.compatibilityFile != nil {
+                    Button(model.text("兼容性记录…", "Compatibility Records…")) { model.compatibilityVisible = true }
+                        .buttonStyle(WbPillButtonStyle())
+                }
                 Button(model.text("导出诊断报告…", "Export Diagnostic Report…")) {
                     DiagnosticsExport.choose(model: model, includeAndroidLog: diagnosticsAndroidLog)
                 }

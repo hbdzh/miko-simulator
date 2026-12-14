@@ -3,6 +3,108 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct CompatibilityRecord: Identifiable, Codable {
+    let id: UUID
+    let name: String
+    let package: String
+    let engine: String
+    let version: String
+    let api: String
+    let date: Date
+    let rating: Int
+    let note: String
+    let details: String
+
+    static func ratings(_ model: CenterModel) -> [String] {
+        [model.text("未评估", "Not rated"), model.text("运行正常", "Works"),
+         model.text("部分可用", "Partial"), model.text("无法运行", "Does not run")]
+    }
+
+    static func read(_ file: URL) throws -> [Self] {
+        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        return try JSONDecoder().decode([Self].self, from: Data(contentsOf: file))
+    }
+
+
+}
+
+struct CompatibilityLibrary: View {
+    @ObservedObject var model: CenterModel
+    let file: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [CompatibilityRecord] = []
+    @State private var query = ""
+    @State private var filter = -1
+    @State private var error = ""
+    @State private var removing: CompatibilityRecord?
+    private var matches: [CompatibilityRecord] {
+        items.filter { item in
+            (filter == -1 || item.rating == filter) && (query.isEmpty ||
+                [item.name, item.package, item.engine, item.version, item.note].contains { $0.localizedCaseInsensitiveContains(query) })
+        }
+    }
+
+    var body: some View {
+        let labels = CompatibilityRecord.ratings(model)
+        VStack(alignment: .leading, spacing: 14) {
+            Text(model.text("本地兼容性记录", "Local Compatibility Records")).font(.title2.bold())
+            HStack {
+                TextField(model.text("搜索应用、包名、版本或备注", "Search apps, packages, versions or notes"), text: $query)
+                Picker(model.text("结果", "Result"), selection: $filter) {
+                    Text(model.text("全部", "All")).tag(-1)
+                    ForEach(labels.indices, id: \.self) { i in Text(labels[i]).tag(i) }
+                }.labelsHidden().fixedSize()
+            }
+            if !error.isEmpty { Text(error).foregroundStyle(WbColor.negative) }
+            List(matches) { item in
+                DisclosureGroup {
+                    Text(item.details).textSelection(.enabled).font(.callout)
+                    if !item.note.isEmpty { Text(item.note).textSelection(.enabled) }
+                    Button(model.text("删除记录…", "Delete Record…"), role: .destructive) { removing = item }
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(item.name + " · " + item.version).fontWeight(.medium)
+                            Text(item.engine + " · API " + item.api + " · " + item.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if labels.indices.contains(item.rating) { Text(labels[item.rating]) }
+                    }.padding(.vertical, 4)
+                }
+            }
+            .overlay {
+                if matches.isEmpty && error.isEmpty {
+                    Text(items.isEmpty
+                         ? model.text("在应用菜单中选择「兼容性诊断」，完成后保存记录。", "Run a compatibility check from an app menu and save the result.")
+                         : model.text("没有匹配的记录", "No matching records")).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Text(model.text("记录仅保存在此 Mac 上。", "Records stay on this Mac.")).foregroundStyle(.secondary).font(.caption)
+                Spacer()
+                Button(model.text("完成", "Done")) { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .frame(width: 520, height: 400).padding(22)
+        .onChange(of: model.libraryRevision, initial: true) { _, _ in
+            do { items = try CompatibilityRecord.read(file) }
+            catch { self.error = error.localizedDescription }
+        }
+        .alert(item: $removing) { item in
+            Alert(title: Text(model.text("删除这条记录？", "Delete this record?")), message: Text(item.name),
+                  primaryButton: .destructive(Text(model.text("删除", "Delete"))) {
+                      model.call("compatibility.delete", ["id": item.id.uuidString]) { result in
+                          switch result {
+                          case .success: items.removeAll { $0.id == item.id }
+                          case .failure(let error): self.error = model.readable(error)
+                          }
+                      }
+                  }, secondaryButton: .cancel(Text(model.text("取消", "Cancel"))))
+        }
+    }
+}
+
 private struct LibraryApp: Identifiable {
     let app: AndroidApp
     let devices: [Device]
@@ -171,10 +273,13 @@ struct AppLibraryView: View {
             Menu {
                 refreshMenu
                 sortMenu
+                Divider()
+                Button(model.text("兼容性记录…", "Compatibility Records…")) { model.showCompatibilityRecords() }
 
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel(model.text("应用库选项", "Library Options"))
+            .help(model.text("刷新、排序与兼容性记录", "Refresh, sort and view compatibility records"))
         }
         .overlay(alignment: .bottom) { WbDivider().allowsHitTesting(false) }
     }
@@ -464,7 +569,7 @@ struct AppLibraryView: View {
                 .frame(width: 32, height: 28)
                 .background(.black.opacity(0.5), in: Capsule())
                 .contentShape(Capsule())
-                .help(model.text("分身、收藏与应用管理", "Instances, favorites and app settings"))
+                .help(model.text("分身、键位映射、诊断与收藏", "Instances, key mapping, diagnostics and favorites"))
                 .accessibilityLabel(model.text("\(entry.app.name)的更多操作", "More actions for \(entry.app.name)"))
                 .padding(8)
             }
@@ -488,6 +593,10 @@ struct AppLibraryView: View {
 
     @ViewBuilder private func appActions(_ entry: LibraryApp) -> some View {
         if let device = target(entry) {
+            Section(model.text("应用", "App")) {
+                Button(model.text("管理应用与分身…", "Manage App & Instances…")) { selectedApp = entry }
+                Button(model.favoritePackages.contains(entry.id) ? model.text("取消收藏", "Remove Favorite") : model.text("收藏", "Favorite")) { model.toggleFavorite(entry.id) }
+            }
             Section(model.text("打开分身", "Open Instance")) {
                 AppInstanceButton(model: model, windows: appWindows, app: entry.app, engine: device,
                                   destination: entry.devices.count > 1 ? model.text("默认 · ", "Default · ") + model.engineDisplayName(device) : model.engineDisplayName(device))
@@ -501,10 +610,6 @@ struct AppLibraryView: View {
                 Button(model.text("新建分身", "New Instance")) { model.createAppInstance(entry.app, source: device) }
                     .disabled(model.creatingAppInstance)
             }
-            Section(model.text("应用", "App")) {
-                Button(model.text("管理应用与分身…", "Manage App & Instances…")) { selectedApp = entry }
-                Button(model.favoritePackages.contains(entry.id) ? model.text("取消收藏", "Remove Favorite") : model.text("收藏", "Favorite")) { model.toggleFavorite(entry.id) }
-            }
         }
     }
 
@@ -512,6 +617,8 @@ struct AppLibraryView: View {
 
 private extension CenterModel {
     @ViewBuilder func instanceActions(_ entry: LibraryApp, engine: Device) -> some View {
+        Button(engine.running ? self.text("兼容性诊断…", "Compatibility Check…") : self.text("兼容性诊断（需启动引擎）", "Compatibility Check (start engine first)")) { self.diagnoseApp(entry.app, device: engine) }
+            .disabled(!engine.running)
         Button(self.text("键位映射…", "Key Mapping…")) { self.avoAppWindows.openMapping(entry.app, device: engine.id) }
         Button(self.text("显示 Mac 应用入口", "Show Mac App Shortcut")) {
             AvoAppShortcuts.reveal(self.lastInstalledApps[engine.id] ?? [], device: engine.id, package: entry.id) { result in
@@ -618,6 +725,8 @@ private struct AppLibraryDetail: View {
             if !isDefault {
                 Button(model.text("设为默认", "Set Default")) { model.setPreferredAppDevice(entry.id, device: engine.id) }
                     .buttonStyle(WbPillButtonStyle())
+                    .disabled(!engine.running)
+                    .help(model.text("启动引擎后可验证应用并设为默认", "Start the engine to verify the app and set it as default"))
             }
             Menu {
                 model.instanceActions(entry, engine: engine)
@@ -782,6 +891,95 @@ extension CenterModel {
         panel.message = text("选择 APK、XAPK、APKM 或 APKS。安装时将按需启动目标引擎。", "Choose APK, XAPK, APKM or APKS files. The target engine will start if needed.")
         guard panel.runOwnedModal(for: owner ?? NSApp.keyWindow) == .OK else { return }
         installAppPackages(panel.urls, preferredDevice: device, presentingWindow: owner)
+    }
+
+    var compatibilityFile: URL? {
+        dataDirectory.map { URL(fileURLWithPath: $0).appendingPathComponent("compatibility.json") }
+    }
+
+    func showCompatibilityRecords() {
+        settingsCategory = 6
+        present(.settings)
+        compatibilityVisible = compatibilityFile != nil
+    }
+
+    func diagnoseApp(_ app: AndroidApp, device: Device) {
+        let engine = engineDisplayName(device)
+        call("app.diagnose", ["device": device.id, "package": app.package]) { [weak self] result in
+            guard let self else { return }
+            do {
+                let info = try result.get() as? [String: Any] ?? [:]
+                func value(_ key: String) -> String {
+                    if let text = info[key] as? String, !text.isEmpty { return text }
+                    if let number = info[key] as? Int { return String(number) }
+                    return "—"
+                }
+                let services = info["play_services_installed"] as? Bool == true
+                    ? self.text("已安装", "Installed") : self.text("未检测到", "Not detected")
+                var lines = [
+                    "\(engine) · Android API \(value("api")) · \(value("device_abis"))",
+                    "\(app.package) · \(value("version"))",
+                    self.text("最低 / 目标 API", "Minimum / target API") + "  \(value("min_sdk")) / \(value("target_sdk"))",
+                    self.text("应用架构", "App ABI") + "  " + value("app_abi"),
+                    "Google Play services  " + services
+                ]
+                if info["abi_match"] as? Bool == false {
+                    lines.append(self.text("应用架构与引擎不匹配，请尝试支持该架构的安装包。", "The app ABI differs from the engine. Try a build for this engine."))
+                }
+                if let min = info["min_sdk"] as? Int, let api = info["api"] as? Int, min > api {
+                    lines.append(self.text("应用要求的最低 API 高于当前系统。", "The app requires a newer Android API."))
+                }
+                if info["launcher"] as? Bool == false {
+                    lines.append(self.text("未检测到桌面启动入口。", "No launcher activity detected."))
+                }
+                if let code = info["last_exit_reason"] as? Int {
+                    let reason: String
+                    switch code {
+                    case 3: reason = self.text("系统内存不足", "Low memory")
+                    case 4: reason = self.text("应用崩溃", "App crash")
+                    case 5: reason = self.text("原生代码崩溃", "Native crash")
+                    case 6: reason = self.text("应用无响应", "App not responding")
+                    case 10: reason = self.text("用户请求停止", "User requested")
+                    default: reason = self.text("系统代码 ", "System code ") + String(code)
+                    }
+                    lines.append(self.text("最近一次进程退出", "Last process exit") + " · " + reason)
+                }
+                let alert = NSAlert()
+                alert.messageText = app.name + self.text(" · 兼容性诊断", " · Compatibility Check")
+                alert.informativeText = lines.joined(separator: "\n")
+                alert.addButton(withTitle: self.text("完成", "Done"))
+                alert.addButton(withTitle: self.text("复制结果", "Copy Results"))
+                let rating = NSPopUpButton(frame: .zero, pullsDown: false)
+                rating.addItems(withTitles: CompatibilityRecord.ratings(self))
+                let note = NSTextField()
+                note.placeholderString = self.text("测试备注（可选）", "Test notes (optional)")
+                if self.compatibilityFile != nil {
+                    let stack = NSStackView(views: [rating, note])
+                    stack.orientation = .vertical
+                    stack.alignment = .leading
+                    note.widthAnchor.constraint(equalToConstant: 300).isActive = true
+                    stack.frame.size = stack.fittingSize
+                    alert.accessoryView = stack
+                    alert.addButton(withTitle: self.text("保存记录", "Save Record"))
+                }
+                let response = alert.runOwnedModal()
+                if response == .alertThirdButtonReturn, self.compatibilityFile != nil {
+                    let item = CompatibilityRecord(id: UUID(), name: app.name, package: app.package,
+                        engine: engine, version: value("version"), api: value("api"), date: Date(),
+                        rating: rating.indexOfSelectedItem, note: note.stringValue, details: alert.informativeText)
+                    guard let params = try JSONSerialization.jsonObject(with: JSONEncoder().encode(item)) as? [String: Any] else { return }
+                    self.call("compatibility.save", params) { result in
+                        if case .failure(let error) = result { self.showError(error); return }
+                        self.showToast(self.text("已保存到本地兼容性记录。", "Compatibility record saved."), action: (
+                            self.text("查看记录", "View Records"), { [weak self] in self?.showCompatibilityRecords() }
+                        ))
+                    }
+                } else if response == .alertSecondButtonReturn {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(alert.informativeText, forType: .string)
+                }
+            } catch { self.showError(error) }
+        }
     }
 
     func uninstallLibraryApp(_ app: AndroidApp, device: Device) {

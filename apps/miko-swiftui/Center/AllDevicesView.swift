@@ -186,14 +186,13 @@ struct AllDevicesView: View {
                         Button(t("内存预算与后台画面…", "Memory Budget & Background Display…")) { showingResources = true }
                     }
                     Section(t("工具", "Tools")) {
-                        Button(t("自动化流程…", "Automation Workflows…")) { model.openFlowEditor(initialDevices: selectedDevices) }
                         Button(t("小组件", "Widgets")) { showAndroidWidgets = true }
                         Button(t("排列窗口", "Arrange windows")) { model.arrangePlayerWindows() }
                             .disabled(!model.hasPlayers && !appWindows.hasWindows)
                         Button(t("系统状态…", "System Status…")) { model.openSystemStatus() }
                     }
                 } label: {
-                    Label(t("资源与工具", "Resources & Tools"), systemImage: "wrench.and.screwdriver")
+                    Label(t("管理工具", "Management Tools"), systemImage: "wrench.and.screwdriver")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(WbColor.textPrimary)
                         .padding(.horizontal, 10)
@@ -817,6 +816,7 @@ struct AllDevicesView: View {
             model.presentDeviceSettings(device.id, relativeTo: model.engineManagementWindow?.window)
         }.disabled(model.busy.contains(device.id) || model.directEditLoadingID != nil)
         if device.running {
+            Button(t("自动化流程…", "Automation Workflows…")) { model.openFlowEditor(initialDevices: [device.id]) }
             Button(t("系统状态…", "System Status…")) { model.openSystemStatus(device: device.id) }
             Button(t("重启", "Restart")) { model.restart(device.id) }
                 .disabled(model.busy.contains(device.id))
@@ -897,7 +897,25 @@ private struct BatchControls: View {
                     .disabled(batch.running)
                     .help(actionTitle(t("批量启动", "Start selected"), eligible: stoppedIDs, empty: ""))
                 }
+                if stoppedIDs.isEmpty && !batch.running {
+                    Button(t("自动化", "Workflows")) { model.openFlowEditor(initialDevices: runningIDs) }
+                        .disabled(runningIDs.isEmpty)
+                        .help(t("在流程编辑器中选中运行中的引擎", "Select running engines in the editor"))
+                    Button(t("同步器", "Synchronizer")) {
+                        model.openSyncPanel(preselect: available.filter(\.running).map(\.id))
+                    }.disabled(runningIDs.count < 2)
+                        .help(t("选择至少两台运行中的引擎，再确认主控", "Select at least two running engines and confirm the leader"))
+                }
                 Menu(t("批量操作", "Batch actions")) {
+                    if !stoppedIDs.isEmpty {
+                        Button(actionTitle(t("自动化…", "Workflows…"), eligible: runningIDs, empty: t("需要运行中的引擎", "Requires running engines"))) {
+                            model.openFlowEditor(initialDevices: runningIDs)
+                        }.disabled(runningIDs.isEmpty || batch.running)
+                        Button(actionTitle(t("同步器…", "Synchronizer…"), eligible: runningIDs, empty: t("需要两台运行中的引擎", "Requires two running engines"))) {
+                            model.openSyncPanel(preselect: available.filter(\.running).map(\.id))
+                        }.disabled(runningIDs.count < 2 || batch.running)
+                        Divider()
+                    }
                     Button(actionTitle(t("批量停止", "Stop selected"), eligible: stoppableIDs,
                                        empty: t("没有可停止的引擎", "No engines can be stopped"))) {
                         model.beginBatch(.stop, ids: stoppableIDs)

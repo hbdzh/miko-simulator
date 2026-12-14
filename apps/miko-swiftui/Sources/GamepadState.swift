@@ -70,6 +70,45 @@ struct GamepadTuning: Codable, Equatable {
 }
 
 enum GamepadTuningStore {
+    private struct Identity: Codable, Equatable {
+        let name: String
+        let vendor: Int?
+        let product: Int?
+        let package: String?
+    }
+    private struct Profile: Codable {
+        let controller: Identity
+        let tuning: GamepadTuning
+    }
+    private static var file: URL?
+    private static var profiles: [Profile] = []
+    private static var persist: (([String: Any]) -> Void)?
+
+    static func configure(_ root: URL, save: @escaping ([String: Any]) -> Void) {
+        let url = root.appendingPathComponent("gamepad.json")
+        file = url
+        persist = save
+        if !FileManager.default.fileExists(atPath: url.path) {
+            let prefix = "miko.gamepad.tuning."
+            let legacy = UserDefaults.standard.dictionaryRepresentation().compactMap { key, value -> Profile? in
+                guard key.hasPrefix(prefix), let data = Data(base64Encoded: String(key.dropFirst(prefix.count))),
+                      let fields = try? JSONDecoder().decode([String].self, from: data), fields.count == 4,
+                      let bytes = value as? Data, let tuning = try? JSONDecoder().decode(GamepadTuning.self, from: bytes),
+                      valid(tuning) else { return nil }
+                let controller = Identity(name: fields[0], vendor: Int(fields[1]), product: Int(fields[2]),
+                                          package: fields[3].isEmpty ? nil : fields[3])
+                return Profile(controller: controller, tuning: tuning)
+            }
+            if !legacy.isEmpty { try? JSONEncoder().encode(legacy).write(to: url, options: .withoutOverwriting) }
+        }
+        reload()
+    }
+
+    static func reload() {
+        guard let file else { return }
+        profiles = (try? JSONDecoder().decode([Profile].self, from: Data(contentsOf: file))) ?? []
+    }
+
     static func key(controller: GamepadController, package: String?) -> String {
         let identity = [controller.name, controller.vendor.map(String.init) ?? "", controller.product.map(String.init) ?? "", package ?? ""]
         let encoded = (try? JSONEncoder().encode(identity))?.base64EncodedString() ?? ""
@@ -78,6 +117,10 @@ enum GamepadTuningStore {
 
     static func load(controller: GamepadController, package: String?, defaults: UserDefaults = .standard) -> GamepadTuning {
         func read(_ package: String?) -> GamepadTuning? {
+            if file != nil && defaults === UserDefaults.standard {
+                let id = Identity(name: controller.name, vendor: controller.vendor, product: controller.product, package: package)
+                return profiles.first { $0.controller == id && valid($0.tuning) }?.tuning
+            }
             guard let data = defaults.data(forKey: key(controller: controller, package: package)),
                   let tuning = try? JSONDecoder().decode(GamepadTuning.self, from: data), valid(tuning) else { return nil }
             return tuning
@@ -87,6 +130,16 @@ enum GamepadTuningStore {
 
     static func save(_ tuning: GamepadTuning, controller: GamepadController, package: String?, defaults: UserDefaults = .standard) {
         guard valid(tuning), let data = try? JSONEncoder().encode(tuning) else { return }
+        if let persist, defaults === UserDefaults.standard {
+            let id = Identity(name: controller.name, vendor: controller.vendor, product: controller.product, package: package)
+            if profiles.contains(where: { $0.controller == id && $0.tuning == tuning }) { return }
+            let profile = Profile(controller: id, tuning: tuning)
+            profiles.removeAll { $0.controller == id }
+            profiles.append(profile)
+            if let bytes = try? JSONEncoder().encode(profile),
+               let params = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] { persist(params) }
+            return
+        }
         defaults.set(data, forKey: key(controller: controller, package: package))
     }
 

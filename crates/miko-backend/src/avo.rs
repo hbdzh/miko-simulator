@@ -1080,22 +1080,38 @@ impl Instance {
         self.activity.defer_pause().await;
     }
 
-    /// Host CPU percentage and resident memory (MiB) of this device's VMM.
-    pub async fn resource_usage(&self) -> Option<(u64, u64)> {
-        let pid = self.child.id()?;
-        let output = Command::new("/bin/ps")
-            .args(["-p", &pid.to_string(), "-o", "%cpu=,rss="])
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Sample all running VMMs in one process, outside the input session locks.
+    pub async fn resource_usage(pids: impl Iterator<Item = u32>) -> BTreeMap<u32, (u64, u64)> {
+        let mut samples = BTreeMap::new();
+        let ids = pids
+            .map(|pid| pid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if ids.is_empty() {
+            return samples;
+        }
+        let Ok(output) = Command::new("/bin/ps")
+            .args(["-p", &ids, "-o", "pid=,%cpu=,rss="])
             .output()
             .await
-            .ok()?;
-        if !output.status.success() {
-            return None;
+        else {
+            return samples;
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            if let (Some(pid), Some(cpu), Some(rss)) = (
+                fields.next().and_then(|s| s.parse().ok()),
+                fields.next().and_then(|s| s.parse::<f64>().ok()),
+                fields.next().and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                samples.insert(pid, (cpu.round() as u64, rss.div_ceil(1024)));
+            }
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut fields = text.split_whitespace();
-        let cpu = fields.next()?.parse::<f64>().ok()?;
-        let rss_kib = fields.next()?.parse::<u64>().ok()?;
-        Some((cpu.round() as u64, rss_kib.div_ceil(1024)))
+        samples
     }
 
     pub async fn pause_if_idle(&self, idle: Duration) -> MikoResult<bool> {

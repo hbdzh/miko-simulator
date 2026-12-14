@@ -136,6 +136,24 @@ Install an existing app on another running instance without copying its data · 
 | `target` | string | yes |  |
 | `package` | string | yes |  |
 
+#### `app.diagnose`
+
+Check an installed package against the running Android system
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes |  |
+| `package` | string | yes | Package name, e.g. `com.example.shop`. |
+
+#### `app.health`
+
+Check the primary process and last exit reason for a package
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes |  |
+| `package` | string | yes | Package name, e.g. `com.example.shop`. |
+
 #### `app.inspect`
 
 Package name of an APK on this machine
@@ -144,6 +162,51 @@ Package name of an APK on this machine
 |---|---|---|---|
 | `apk` | string | yes | Path of the APK on this machine. |
 | `language` | string |  | Preferred two-letter language for the application label. |
+
+#### `app.instance.create`
+
+Start source and new device, install package and OBBs without user data · long-running (job)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | Source device. Only the app installation and OBBs are copied, not user data. |
+| `target` | string | yes |  |
+| `package` | string | yes |  |
+| `display_name` | string |  |  |
+| `agent_owned` | boolean |  |  |
+
+#### `app.instance.launch`
+
+Launch a package on the selected or preferred device · long-running (job)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `package` | string | yes |  |
+| `device` | string |  |  |
+
+#### `app.instance.list`
+
+Check which running devices have a package; report stopped devices as unknown
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `package` | string | yes |  |
+
+#### `app.instance.preferences`
+
+Read favorite packages and preferred devices
+
+No params.
+
+#### `app.instance.set`
+
+Set favorite and/or preferred device for a package
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `package` | string | yes |  |
+| `device` | string |  | Preferred device, or an empty string to clear the preference. |
+| `favorite` | boolean |  |  |
 
 #### `app.launch`
 
@@ -357,6 +420,14 @@ Inject normalized Avo touch, keyboard or gamepad input
 List running Avo devices
 
 No params.
+
+#### `avo.previews`
+
+List available main or app displays without waking devices
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `package` | string |  | Only show existing windows of this package. Omit for the main displays. |
 
 #### `avo.record_control`
 
@@ -593,6 +664,50 @@ Write text to the running Android clipboard
 |---|---|---|---|
 | `device` | string | yes |  |
 | `text` | string | yes |  |
+
+### `compatibility.*`
+
+#### `compatibility.delete`
+
+Remove one local compatibility assessment · **destructive**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes |  |
+
+#### `compatibility.get`
+
+Read one compatibility record
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes |  |
+
+#### `compatibility.list`
+
+Filter local compatibility records by package or rating
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `package` | string |  |  |
+| `rating` | integer |  |  |
+
+#### `compatibility.save`
+
+Save a local assessment; omit id and date for a new record
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid |  |  |
+| `name` | string | yes |  |
+| `package` | string | yes |  |
+| `engine` | string | yes |  |
+| `version` | string |  |  |
+| `api` | string |  |  |
+| `date` | number |  | Seconds since 2001-01-01 UTC, matching the desktop library. |
+| `rating` | integer | yes | 0 unrated, 1 works, 2 partial, 3 does not run. |
+| `note` | string |  |  |
+| `details` | string |  |  |
 
 ### `dev.*`
 
@@ -881,6 +996,56 @@ Pause, resume, step or stop a workflow
 |---|---|---|---|
 | `device` | string | yes |  |
 | `command` | string | yes |  |
+| `start_at` | integer |  | Required for reschedule. Unix timestamp, up to 24 hours from now. |
+| `run_id` | uuid |  | Restrict the command to the observed workflow run. |
+
+#### `flow.delete`
+
+Delete one managed workflow · **destructive**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes |  |
+
+#### `flow.find`
+
+Preview a locator without injecting input
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes |  |
+| `locator` | Locator | yes |  |
+
+#### `flow.get`
+
+Read a workflow for editing or flow.run
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes |  |
+
+#### `flow.history`
+
+Page through completed local workflow reports
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `limit` | integer |  | Maximum reports, newest first (default 50, maximum 200). |
+| `offset` | integer |  |  |
+
+#### `flow.list`
+
+List managed workflows without reading arbitrary files
+
+No params.
+
+#### `flow.report`
+
+Read a run report and failure screenshot location
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes |  |
 
 #### `flow.run`
 
@@ -891,7 +1056,25 @@ Run a conditional workflow on one device · long-running (job)
 | `device` | string | yes |  |
 | `flow` | Flow | yes |  |
 | `start_paused` | boolean |  |  |
+| `breakpoints` | integer[] |  | One-based top-level nodes to pause before. |
+| `start_at` | integer |  | One-time start on this boot, in Unix seconds. |
+| `failure_screenshot` | boolean |  |  |
 | `screenshots` | boolean |  |  |
+
+#### `flow.save`
+
+Validate and save a managed workflow
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid |  | Omit to create a new managed workflow. Only existing IDs can be updated. |
+| `flow` | Flow | yes |  |
+
+#### `flow.schedules`
+
+List pending workflows across all running devices
+
+No params.
 
 #### `flow.status`
 
@@ -908,6 +1091,45 @@ Validate a conditional workflow
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `flow` | Flow | yes |  |
+
+### `gamepad.*`
+
+#### `gamepad.delete`
+
+Delete a controller profile · **destructive**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes |  |
+| `vendor` | integer |  |  |
+| `product` | integer |  |  |
+| `package` | string |  |  |
+
+#### `gamepad.get`
+
+Read a controller profile by hardware and optional package
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes |  |
+| `vendor` | integer |  |  |
+| `product` | integer |  |  |
+| `package` | string |  |  |
+
+#### `gamepad.list`
+
+List saved controller tuning profiles
+
+No params.
+
+#### `gamepad.save`
+
+Save stick sensitivity, inversion, deadzones and trigger threshold
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `controller` | Controller | yes |  |
+| `tuning` | Tuning | yes |  |
 
 ### `gps.*`
 
@@ -1142,6 +1364,14 @@ Save the current Android display as a PNG
 |---|---|---|---|
 | `device` | string | yes |  |
 | `path` | string | yes |  |
+
+#### `media.screenshots`
+
+Capture main displays as PNG files in a new local directory · long-running (job)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `devices` | string[] | yes |  |
 
 ### `memory_budget.*`
 
@@ -1532,9 +1762,69 @@ Add a synchronized device
 |---|---|---|---|
 | `device` | string | yes | Device name or id. |
 
+#### `sync.pause_follower`
+
+Pause forwarding to one follower and release synchronized input
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | Device name or id. |
+
+#### `sync.preset.delete`
+
+Remove one multi-engine preset · **destructive**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes |  |
+
+#### `sync.preset.get`
+
+Get a multi-engine preset
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes |  |
+
+#### `sync.preset.launch`
+
+Start preset members and open the app on the leader or all members when syncing · long-running (job)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes |  |
+| `synchronize` | boolean |  | Enable input forwarding after starting all members. Defaults to false. |
+
+#### `sync.preset.list`
+
+List multi-engine presets
+
+No params.
+
+#### `sync.preset.save`
+
+Create or update a preset by ID, including leader and followers
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid |  |  |
+| `name` | string | yes |  |
+| `leader` | string | yes |  |
+| `followers` | string[] | yes |  |
+| `options` | SyncOptions |  |  |
+| `app` | App |  |  |
+
 #### `sync.remove_follower`
 
 Remove a synchronized device
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | Device name or id. |
+
+#### `sync.resume_follower`
+
+Resume forwarding new events to one paused follower
 
 | Param | Type | Required | Description |
 |---|---|---|---|
@@ -1625,7 +1915,21 @@ Open an Android widget in its own display
 
 ## 变更记录
 
+- 2026-12-14 已有同步会话时 `sync.preset.launch` 返回 `busy` 并保留原会话。要求同步且指定应用时，所有成员均须进入该应用。`app.instance.set` 设置默认设备前检查运行和安装状态。`flow.validate/save/run` 拒绝顶层无节点的流程。
+
+- 2026-12-14 新增 `flow.list/get/save/delete/history/report/schedules`，流程库按 UUID 管理，运行 ID 与新报告目录名一致。新报告增加 `device`。历史查询按完成时间倒序，默认 50 条，最多 200 条。
+- 2026-12-14 新增 `sync.preset.list/get/save/delete/launch`、`media.screenshots`、`compatibility.list/get/save/delete` 和 `gamepad.list/get/save/delete`。新增 `app.instance.create/list/set/preferences/launch`。写入成功后通过 `device.library_changed` 通知桌面端，载荷为 `{"method":"命令名"}`。详情见 [MCP 使用说明](mcp.md)。
+
+- 2026-12-13：增加 `app.health {device, package}`。返回 `boot_id`、包名对应的主进程是否存在（`running`）和 `last_exit_reason`。进程存在或没有退出记录时，退出代码为 `null`。历史退出原因不能单独证明本次闪退。
+- 2026-12-13：增加 `sync.pause_follower` 和 `sync.resume_follower`，参数均为 `{device}`。`sync.status` 的每个跟随端增加布尔字段 `paused`，`avo.sync_status` 增加暂停列表 `paused`。
+- 2026-12-13：`flow.status` 和 `flow.control` 返回的活动任务增加 `name`、`run_id` 和 `start_at`（Unix 秒，非等待定时时为空）。`flow.control` 可附带 `run_id` 防止操作到替换后的任务。等待中可用 `start_now` 或 `reschedule`，后者还需传入未来 24 小时内的 `start_at`。设备关机、重启或超过预约时间 60 秒未能启动时终止等待。
+
+- 2026-12-13：新增 `app.diagnose {device, package}`。返回运行中设备的 Android API、ABI、应用版本及最低和目标 API、主 ABI 匹配结果、桌面启动入口、Google Play 服务安装情况和最近的进程退出原因代码。无法确定主 ABI 时 `abi_match` 为 `null`。没有退出记录时 `last_exit_reason` 为 `null`。
+- 2026-12-13：`sync.status` 及返回同步会话的命令新增 `forwarded`，按至少有一个跟随端成功接收的事件数统计。每个跟随端的 `counters.forwarded` 和 `counters.dropped` 分别记录实际转发和因占用或出错而跳过的事件。独立应用转发失败时 `status` 返回 `{state:"error",message}`，下次成功转发后恢复 `ready`。
 - 0.3：设备中心依赖下列预设、诊断、同步与批量命令。连接 0.2 后台时提示先完成任务、停止引擎并退出旧后台。
+- 2026-12-12：新增 OCR 定位器 `{"type":"ocr","text":"领取奖励"}`，在设备主屏精确匹配整行文字。多处匹配会报错。`flow.run` 支持 `breakpoints`（从 1 开始的顶层节点序号）、`start_at`（未来 24 小时内的 Unix 秒时间戳）和 `failure_screenshot`（默认关闭）。等待定时启动时 `flow.status` 的 `node` 为 `scheduled`。
+- 2026-12-12：新增 `flow.find`，输入 `device` 与 `locator`，仅返回归一化 `point` 或 `null`，不注入操作。流程支持 `{"type":"color","point":{"x":0.5,"y":0.5},"rgb":[255,136,0],"tolerance":10}`，坐标范围 0–1，RGB 各通道和容差范围 0–255。诊断 ZIP 的 `report.json` 增加设备配置、VMM CPU 和 RSS 快照。
+- 2026-12-12：新增 `avo.previews`，按设备 ID 返回可读取的 `boot_id`、`frame` 和 `rotation`。默认读取主屏，指定 `package` 时仅列出该应用已打开的独立显示，另含窗口 ID、scanout 和尺寸。跳过忙碌或无画面的设备，不唤醒设备或启动应用。
 - 2026-12-10：新增 `audio.volume.get` 和 `audio.volume.set`，支持按百分比（0–100）读取和调整运行中或已保存设备的输出音量；`0` 同步静音宿主输出，大于 `0` 时自动解除静音并恢复媒体流音量。
 
 - 2026-12-02：新增 `profile.list` 和 `device.create_from_profile`，支持按显示名及预设创建设备，显式传入的硬件参数优先。`device.clone` 仅给出 `display_name` 时自动生成目标设备 ID；原有显式 ID 调用继续可用。

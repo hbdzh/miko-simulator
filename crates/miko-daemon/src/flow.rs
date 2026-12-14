@@ -24,6 +24,13 @@ struct RunParams {
     flow: Flow,
     #[serde(default)]
     start_paused: bool,
+    /// One-based top-level nodes to pause before.
+    #[serde(default)]
+    breakpoints: Vec<usize>,
+    /// One-time start on this boot, in Unix seconds.
+    start_at: Option<i64>,
+    #[serde(default)]
+    failure_screenshot: bool,
     #[serde(default)]
     screenshots: bool,
 }
@@ -32,11 +39,21 @@ struct RunParams {
 struct ControlParams {
     device: String,
     command: String,
+    /// Required for reschedule. Unix timestamp, up to 24 hours from now.
+    start_at: Option<i64>,
+    /// Restrict the command to the observed workflow run.
+    run_id: Option<Uuid>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StatusParams {
     device: String,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FindParams {
+    device: String,
+    locator: Locator,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -46,11 +63,15 @@ struct ValidateParams {
 
 #[derive(Default)]
 struct SessionState {
+    start_at: Option<i64>,
     paused: bool,
     steps: u32,
     current: String,
 }
 struct Session {
+    device: String,
+    run_id: Uuid,
+    name: String,
     state: Mutex<SessionState>,
     cancel: Cancel,
 }
@@ -65,6 +86,7 @@ struct Host<'a> {
     session: Arc<Session>,
     ctx: &'a CallCtx,
     screenshots: bool,
+    breakpoints: Vec<usize>,
     dir: PathBuf,
 }
 
@@ -202,11 +224,22 @@ impl FlowHost for Host<'_> {
         }
     }
     async fn checkpoint(&mut self, node: &str, cancel: &Cancel) -> MikoResult<()> {
+        {
+            let mut state = crate::state::lock(&self.session.state);
+            state.current = node.to_owned();
+            if node
+                .parse::<usize>()
+                .is_ok_and(|index| self.breakpoints.contains(&index))
+            {
+                state.paused = true;
+                state.steps = 0;
+            }
+        }
+        self.ctx.report(None, &format!("flow node {node}"));
         loop {
             cancel.check()?;
             let proceed = {
                 let mut s = crate::state::lock(&self.session.state);
-                s.current = node.to_owned();
                 if !s.paused {
                     true
                 } else if s.steps > 0 {
@@ -216,7 +249,6 @@ impl FlowHost for Host<'_> {
                     false
                 }
             };
-            self.ctx.report(None, &format!("flow node {node}"));
             if proceed {
                 break;
             }
@@ -249,6 +281,7 @@ fn safe_error(mut error: MikoError) -> MikoError {
 pub(crate) async fn log_start_failure(
     dir: &std::path::Path,
     name: &str,
+    device: &str,
     elapsed_ms: u64,
     error: &mut MikoError,
 ) {
@@ -265,8 +298,12 @@ pub(crate) async fn log_start_failure(
     };
     let written = async {
         tokio::fs::create_dir_all(dir).await?;
-        let bytes = serde_json::to_vec_pretty(&report).map_err(std::io::Error::other)?;
-        tokio::fs::write(dir.join("report.json"), bytes).await
+        let mut value = json!(report);
+        value["device"] = json!(device);
+        let bytes = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
+        let temp = dir.join("report.tmp");
+        tokio::fs::write(&temp, bytes).await?;
+        tokio::fs::rename(temp, dir.join("report.json")).await
     }
     .await;
     let data = error.data.get_or_insert_with(|| json!({}));
@@ -301,15 +338,17 @@ impl FlowProvider {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let device = params["device"].as_str().unwrap_or_default().to_owned();
+        let run_id = Uuid::new_v4();
         let dir = ctx
             .daemon
             .paths()
             .logs
             .join("flows")
-            .join(Uuid::new_v4().to_string());
+            .join(run_id.to_string());
         let mut execution_started = false;
         let result = self
-            .run_inner(ctx, params, &dir, &mut execution_started)
+            .run_inner(ctx, params, run_id, &dir, &mut execution_started)
             .await;
         match result {
             Err(mut error) => {
@@ -317,6 +356,7 @@ impl FlowProvider {
                     log_start_failure(
                         &dir,
                         &name,
+                        &device,
                         started.elapsed().as_millis() as u64,
                         &mut error,
                     )
@@ -332,6 +372,7 @@ impl FlowProvider {
         &self,
         ctx: &CallCtx,
         params: Value,
+        run_id: Uuid,
         dir: &std::path::Path,
         execution_started: &mut bool,
     ) -> MikoResult<Value> {
@@ -340,16 +381,37 @@ impl FlowProvider {
         })?;
         let p: RunParams = parse_params(params).map_err(safe_error)?;
         p.flow.validate().map_err(safe_error)?;
+        if p.breakpoints
+            .iter()
+            .any(|index| !(1..=p.flow.nodes.len()).contains(index))
+        {
+            return Err(safe_error(MikoError::usage("breakpoint outside workflow")));
+        }
+        let now = chrono::Utc::now().timestamp();
+        if p.start_at.is_some_and(|at| at <= now || at > now + 86_400) {
+            return Err(safe_error(MikoError::usage(
+                "choose a start within the next 24 hours",
+            )));
+        }
         let data = ctx.daemon.paths().data.clone();
         let (id, _) = self
             .avo
             .running_target(&p.device)
             .await
             .map_err(safe_error)?;
-        let device = FlowDevice::new(&self.avo, id, Uuid::new_v4(), data);
+        let device = FlowDevice::new(&self.avo, id, run_id, data);
         let session = Arc::new(Session {
+            device: p.device.clone(),
+            run_id,
+            name: p.flow.name.clone(),
             state: Mutex::new(SessionState {
+                start_at: p.start_at,
                 paused: p.start_paused,
+                current: if p.start_at.is_some() {
+                    "scheduled".into()
+                } else {
+                    String::new()
+                },
                 ..Default::default()
             }),
             cancel: ctx.cancel.clone(),
@@ -361,11 +423,50 @@ impl FlowProvider {
             }
             sessions.insert(id, session.clone());
         }
+        if p.start_at.is_some() {
+            let ready = async {
+                let mut next_boot_check = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    ctx.cancel.check()?;
+                    if tokio::time::Instant::now() >= next_boot_check {
+                        if self.target(&p.device).await? != id {
+                            return Err(MikoError::busy("scheduled device restarted"));
+                        }
+                        next_boot_check = tokio::time::Instant::now() + Duration::from_secs(2);
+                    }
+                    let now = chrono::Utc::now().timestamp();
+                    {
+                        let mut state = crate::state::lock(&session.state);
+                        if let Some(at) = state.start_at
+                            && at <= now
+                        {
+                            if now > at + 60 {
+                                return Err(MikoError::busy("scheduled start expired"));
+                            }
+                            state.start_at = None;
+                            state.current = "starting".into();
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if self.target(&p.device).await? != id {
+                    return Err(MikoError::busy("scheduled device restarted"));
+                }
+                ctx.cancel.check()
+            }
+            .await;
+            if let Err(error) = ready {
+                crate::state::lock(&self.sessions).remove(&id);
+                return Err(safe_error(error));
+            }
+        }
         let mut host = Host {
             device,
             session,
             ctx,
             screenshots: p.screenshots,
+            breakpoints: p.breakpoints,
             dir: dir.to_path_buf(),
         };
         *execution_started = true;
@@ -382,11 +483,27 @@ impl FlowProvider {
         if let Err(error) = release.as_ref() {
             report.error = Some(format!("input release failed: {}", error.message));
         }
+        if p.failure_screenshot && report.error.is_some() && !ctx.cancel.is_cancelled() {
+            match host.device.screenshot_png().await {
+                Ok(png) => {
+                    if let Err(error) = tokio::fs::write(dir.join("failure.png"), png).await {
+                        tracing::warn!(%error, "saving workflow failure screenshot");
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "capturing workflow failure screenshot"),
+            }
+        }
+        let mut logged = json!(report);
+        logged["device"] = json!(p.device);
         let bytes =
-            serde_json::to_vec_pretty(&report).map_err(|e| MikoError::unexpected(e.to_string()))?;
-        let saved = tokio::fs::write(dir.join("report.json"), bytes)
-            .await
-            .map_err(|e| MikoError::unexpected(format!("saving flow log: {e}")));
+            serde_json::to_vec_pretty(&logged).map_err(|e| MikoError::unexpected(e.to_string()))?;
+        let saved = async {
+            let temp = dir.join("report.tmp");
+            tokio::fs::write(&temp, bytes).await?;
+            tokio::fs::rename(temp, dir.join("report.json")).await
+        }
+        .await
+        .map_err(|e| MikoError::unexpected(format!("saving flow log: {e}")));
         if let Err(mut error) = release {
             error.data = Some(json!({"report":report,"log_dir":dir}));
             return Err(error);
@@ -414,8 +531,16 @@ impl CommandProvider for FlowProvider {
     }
     fn commands(&self) -> Vec<CommandSpec> {
         vec![
+            CommandSpec::new::<miko_core::provider::NoParams>(
+                "flow.schedules",
+                "List pending workflows across all running devices",
+            ),
             CommandSpec::new::<RunParams>("flow.run", "Run a conditional workflow on one device")
                 .long_running(),
+            CommandSpec::new::<FindParams>(
+                "flow.find",
+                "Preview a locator without injecting input",
+            ),
             CommandSpec::new::<ValidateParams>("flow.validate", "Validate a conditional workflow"),
             CommandSpec::new::<StatusParams>("flow.status", "Get the device workflow state"),
             CommandSpec::new::<ControlParams>(
@@ -426,6 +551,27 @@ impl CommandProvider for FlowProvider {
     }
     async fn call(&self, ctx: &CallCtx, method: &str, params: Value) -> MikoResult<Value> {
         match method {
+            "flow.schedules" => {
+                let _: miko_core::provider::NoParams = parse_params(params)?;
+                let mut rows: Vec<_> = crate::state::lock(&self.sessions).iter().filter_map(|(boot,s)| {
+                    let time = crate::state::lock(&s.state).start_at?;
+                    Some(json!({"device":s.device,"boot_id":boot,"run_id":s.run_id,"name":s.name,"start_at":time}))
+                }).collect();
+                rows.sort_by_key(|r| r["start_at"].as_i64());
+                Ok(json!({"schedules":rows}))
+            }
+            "flow.find" => {
+                let p: FindParams = parse_params(params)?;
+                p.locator.validate()?;
+                let (boot, _) = self.avo.running_target(&p.device).await?;
+                let mut device = FlowDevice::new(
+                    &self.avo,
+                    boot,
+                    Uuid::new_v4(),
+                    ctx.daemon.paths().data.clone(),
+                );
+                Ok(json!({"point":device.find(&p.locator).await?}))
+            }
             "flow.validate" => {
                 let p: ValidateParams = parse_params(params)?;
                 p.flow.validate()?;
@@ -433,9 +579,9 @@ impl CommandProvider for FlowProvider {
             }
             "flow.run" => self.run(ctx, params).await,
             "flow.status" | "flow.control" => {
-                let (device, command) = if method == "flow.control" {
+                let (device, control) = if method == "flow.control" {
                     let p: ControlParams = parse_params(params)?;
-                    (p.device, Some(p.command))
+                    (p.device.clone(), Some(p))
                 } else {
                     let p: StatusParams = parse_params(params)?;
                     (p.device, None)
@@ -446,8 +592,29 @@ impl CommandProvider for FlowProvider {
                     .cloned()
                     .ok_or_else(|| MikoError::not_found("no running workflow"))?;
                 let mut state = crate::state::lock(&session.state);
-                if let Some(command) = command {
-                    match command.as_str() {
+                if let Some(p) = control {
+                    if p.run_id.is_some_and(|id| id != session.run_id) {
+                        return Err(MikoError::busy("the selected workflow has changed"));
+                    }
+                    if p.start_at.is_some() && p.command != "reschedule" {
+                        return Err(MikoError::usage("start_at requires reschedule"));
+                    }
+                    match p.command.as_str() {
+                        "start_now" | "reschedule" => {
+                            if state.start_at.is_none() {
+                                return Err(MikoError::busy("workflow is no longer scheduled"));
+                            }
+                            let now = chrono::Utc::now().timestamp();
+                            state.start_at = Some(if p.command == "start_now" {
+                                now
+                            } else {
+                                p.start_at
+                                    .filter(|at| *at > now && *at <= now + 86_400)
+                                    .ok_or_else(|| {
+                                        MikoError::usage("choose a start within the next 24 hours")
+                                    })?
+                            });
+                        }
                         "pause" => {
                             state.paused = true;
                             state.steps = 0;
@@ -463,12 +630,14 @@ impl CommandProvider for FlowProvider {
                         "stop" => session.cancel.cancel(),
                         _ => {
                             return Err(MikoError::usage(
-                                "command must be pause, resume, step or stop",
+                                "command must be pause, resume, step, stop, start_now or reschedule",
                             ));
                         }
                     }
                 }
-                Ok(json!({"device":device,"paused":state.paused,"node":state.current}))
+                Ok(
+                    json!({"device":device,"paused":state.paused,"node":state.current,"name":session.name,"run_id":session.run_id,"start_at":state.start_at}),
+                )
             }
             _ => Err(MikoError::usage("unknown workflow command")),
         }

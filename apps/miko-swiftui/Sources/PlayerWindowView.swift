@@ -112,7 +112,8 @@ struct PlayerSidebarTool {
     var enabled = true
     var active = false
     var activeTint: Color?
-    let action: () -> Void
+    var gamepad: PlayerTransport?
+    var action: () -> Void = {}
 
     static func videoRecording(_ state: PlayerTransport.RecordingState, language: Int,
                                enabled: Bool = true, action: @escaping () -> Void) -> Self {
@@ -134,6 +135,7 @@ struct PlayerSidebarTool {
 }
 
 struct PlayerToolsSidebar<MoreContent: View>: View {
+    @State private var showingGamepad = false
     let groups: [[PlayerSidebarTool]]
     @ViewBuilder var moreContent: ([PlayerSidebarTool]) -> MoreContent
     @ObservedObject private var blur = MikoWindowBlur.shared
@@ -152,9 +154,27 @@ struct PlayerToolsSidebar<MoreContent: View>: View {
                     let group = layout.visible[index]
                     ForEach(group.indices, id: \.self) { row in
                         let tool = group[row]
-                        PlayerToolButton(symbol: tool.symbol, label: tool.label, enabled: tool.enabled,
-                                         active: tool.active, activeTint: tool.activeTint, action: tool.action)
-                            .frame(height: PlayerChromeMetrics.toolButton)
+                        if let transport = tool.gamepad {
+                            PlayerToolButton(symbol: tool.symbol, label: tool.label, enabled: tool.enabled,
+                                             active: tool.active || showingGamepad, activeTint: tool.activeTint) {
+                                showingGamepad.toggle()
+                            }
+                            .popover(isPresented: $showingGamepad, arrowEdge: .trailing) {
+                                GamepadPanel(transport: transport)
+                            }
+                            .onChange(of: showingGamepad) { _, open in
+                                if !open { transport.closeGamepadPanel() }
+                            }
+                            .onDisappear {
+                                // Resizing can move this button into More before the popover dismisses.
+                                showingGamepad = false
+                                transport.closeGamepadPanel()
+                            }
+                        } else {
+                            PlayerToolButton(symbol: tool.symbol, label: tool.label, enabled: tool.enabled,
+                                             active: tool.active, activeTint: tool.activeTint, action: tool.action)
+                                .frame(height: PlayerChromeMetrics.toolButton)
+                        }
                     }
                 }
                 if layout.separateMore { separator }
@@ -251,7 +271,6 @@ final class PlayerChromeState: ObservableObject {
     var pixelPerfectAction: (() -> Void)?
     var fitAction: (() -> Void)?
     var toggleSidebarAction: (() -> Void)?
-    var showGamepadAction: (() -> Void)?
     var chooseScreenshotAction: (() -> Void)?
     var toggleRecordingAction: (() -> Void)?
     var chooseAPKAction: (() -> Void)?
@@ -284,8 +303,8 @@ final class PlayerChromeState: ObservableObject {
 
 struct PlayerDebugOverlay: View {
     @ObservedObject var transport: PlayerTransport
-    let sampleMemory: (@escaping (UInt64?) -> Void) -> Void
-    @State private var memory: UInt64?
+    let sampleUsage: (@escaping (DeviceBudget.Usage?) -> Void) -> Void
+    @State private var usage: DeviceBudget.Usage?
     @State private var pending = false
     @State private var generation = 0
     private let timer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
@@ -296,11 +315,13 @@ struct PlayerDebugOverlay: View {
             TimelineView(.periodic(from: Date(), by: 0.5)) { _ in
                 let snapshot = transport.frameSnapshot()
                 let latency = snapshot.latencyMilliseconds.map { String(format: "%.0f ms", $0) } ?? "—"
+                let cpu = usage?.cpu_percent.map { "\($0)%" } ?? "—"
+                let memory = usage?.measured_mb.map(DeviceBudget.gigabytes) ?? "—"
                 Text(t("绘制", "draw", transport.language) + String(format: " %.0f fps", snapshot.receivedFPS)
                      + " · " + t("画面", "frame", transport.language) + " \(snapshot.width)×\(snapshot.height)"
                      + " · " + t("旋转", "rotation", transport.language) + " \(snapshot.rotation)"
                      + "\n" + t("触摸→下一帧", "touch→frame", transport.language) + " " + latency
-                     + " · " + t("VMM 内存", "VMM memory", transport.language) + " " + (memory.map(DeviceBudget.gigabytes) ?? "—"))
+                     + "\nVMM CPU \(cpu) · " + t("内存", "Memory", transport.language) + " " + memory)
                     .wbFont(WbType.code)
                     .foregroundStyle(Color(red: 0.49, green: 0.99, blue: 0))
                     .padding(WbSpace.sm)
@@ -312,17 +333,17 @@ struct PlayerDebugOverlay: View {
         .allowsHitTesting(false)
         .onAppear { refresh() }
         .onReceive(timer) { _ in refresh() }
-        .onDisappear { generation += 1; pending = false; memory = nil }
+        .onDisappear { generation += 1; pending = false; usage = nil }
     }
 
     private func refresh() {
         guard !pending else { return }
         pending = true
         let current = generation
-        sampleMemory { value in
+        sampleUsage { value in
             guard current == generation else { return }
             pending = false
-            memory = value
+            usage = value
         }
     }
 }
@@ -336,7 +357,6 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var notice: String?
     @State private var noticeGeneration = 0
-    @State private var gamepadPanelShown = false
 
     init(transport: PlayerTransport, mapping: KeyMappingStore, sidebar: SidebarState,
          chrome: PlayerChromeState = PlayerChromeState()) {
@@ -387,14 +407,6 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.22), value: chrome.fullscreen ? mapping.editing : false)
         .tint(PlayerChromePalette.accent)
         .environment(\.locale, Locale(identifier: language == 0 ? "en" : "zh-Hans"))
-        .sheet(isPresented: $gamepadPanelShown) {
-            VStack(alignment: .trailing) {
-                GamepadPanel(transport: transport)
-                Button(t("完成", "Done", language)) { gamepadPanelShown = false }
-                    .keyboardShortcut(.cancelAction)
-                    .padding([.bottom, .trailing])
-            }
-        }
         .onAppear(perform: installHandlers)
         .onChange(of: transport.linkState) { state in
             if !state.isRunning {
@@ -486,6 +498,17 @@ struct ContentView: View {
         .overlay {
             if let notice {
                 noticeBubble(notice)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if let status = transport.workflowStatus, linkState.isRunning, !scriptHUDActive {
+                Button { transport.onOpenWorkflow?() } label: {
+                    Label(status, systemImage: "flowchart").font(.caption.weight(.medium))
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .modifier(PlayerCanvasGlassSurface(cornerRadius: 20))
+                }
+                .buttonStyle(.plain).padding(WbSpace.md)
+                .help(t("打开自动化", "Open Automation", language))
             }
         }
         .overlay(alignment: .topTrailing) { recordingPill }
@@ -962,7 +985,7 @@ struct ContentView: View {
     private var debugOverlay: some View {
         PlayerDebugOverlay(transport: transport) { done in
             guard let session = transport.avoSession else { done(nil); return }
-            session.sampleHostMemory(done)
+            session.sampleHostUsage(done)
         }
     }
 
@@ -1053,8 +1076,6 @@ struct ContentView: View {
             ],
             [
                 PlayerSidebarTool(symbol: WbIcon.power, label: t("电源", "Power", language), enabled: inputEnabled) { androidKey("power") },
-                PlayerSidebarTool(symbol: WbIcon.volumeUp, label: t("音量增大", "Volume Up", language), enabled: inputEnabled) { androidKey("volume_up") },
-                PlayerSidebarTool(symbol: WbIcon.volumeDown, label: t("音量减小", "Volume Down", language), enabled: inputEnabled) { androidKey("volume_down") },
                 PlayerSidebarTool(symbol: WbIcon.rotateLeft, label: t("向左旋转", "Rotate Left", language), enabled: inputEnabled) { transport.send(["type": "rotate", "direction": 1]) },
                 PlayerSidebarTool(symbol: WbIcon.rotateRight, label: t("向右旋转", "Rotate Right", language), enabled: inputEnabled) { transport.send(["type": "rotate", "direction": -1]) },
             ],
@@ -1065,7 +1086,7 @@ struct ContentView: View {
                 PlayerSidebarTool(symbol: WbIcon.folder, label: t("发送文件", "Send File", language), enabled: running) { chrome.chooseFileAction?() },
                 PlayerSidebarTool(symbol: gamepadConnected ? "gamecontroller.fill" : "gamecontroller", label: gamepadTitle,
                                   enabled: running && !gamepadConnecting, active: gamepadConnected || gamepadConnecting,
-                                  activeTint: gamepadConnecting ? WbColor.warning : WbColor.accent) { gamepadPanelShown.toggle() },
+                                  activeTint: gamepadConnecting ? WbColor.warning : WbColor.accent, gamepad: transport),
             ],
         ]
     }
@@ -1073,8 +1094,6 @@ struct ContentView: View {
     // MARK: Handlers
 
     private func installHandlers() {
-        let gamepadShown = $gamepadPanelShown
-        chrome.showGamepadAction = { gamepadShown.wrappedValue = true }
         transport.onStatus = { message in
             noticeGeneration += 1
             let generation = noticeGeneration

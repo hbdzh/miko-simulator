@@ -522,6 +522,7 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         let menu = NSMenu(title: t("显示", "View"))
         menu.addItem(menuItem(t("命令面板…", "Command Palette…"), #selector(openPaletteAction), "k"))
         menu.addItem(menuItem(t("后台任务…", "Background Tasks…"), #selector(openTasksAction), "j"))
+        menu.addItem(menuItem(t("自动化流程…", "Automation Workflows…"), #selector(openWorkflowsAction), "a", modifiers: [.command, .shift]))
         menu.addItem(menuItem(t("同步器…", "Synchronizer…"), #selector(openSynchronizerAction), "y", modifiers: [.command, .shift]))
         menu.addItem(menuItem(t("查找…", "Find…"), #selector(focusDeviceSearch), "f"))
         menu.addItem(menuItem(t("刷新引擎", "Refresh Engines"), #selector(refreshDevicesAction), "r"))
@@ -656,6 +657,10 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
         guard !isCenterModalContext else { return }
         model?.openTasks(relativeTo: model?.visibleWindowOwner())
     }
+    @objc private func openWorkflowsAction() {
+        guard !isCenterModalContext else { return }
+        model?.openFlowEditor()
+    }
     @objc private func openSynchronizerAction() {
         guard !isCenterModalContext else { return }
         model?.openSyncPanel()
@@ -786,7 +791,7 @@ final class CenterMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation
             item.action == #selector(appearanceAction(_:))) { return false }
         // Overlays stay behind a modal sheet; disabling them keeps the key
         // equivalent from opening a window the user cannot see.
-        if item.action == #selector(openPaletteAction) || item.action == #selector(openTasksAction) || item.action == #selector(openSynchronizerAction) {
+        if item.action == #selector(openPaletteAction) || item.action == #selector(openTasksAction) || item.action == #selector(openSynchronizerAction) || item.action == #selector(openWorkflowsAction) {
             return !isCenterModalContext
         }
         if item.action == #selector(appearanceAction(_:)) { item.state = model.appearance == item.tag ? .on : .off; return true }

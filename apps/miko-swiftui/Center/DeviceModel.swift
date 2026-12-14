@@ -170,6 +170,9 @@ final class CenterModel: ObservableObject {
     private(set) var paletteWindow: PaletteWindowController?
     @Published var tileURL = ""
     @Published var dataDirectory: String?
+    @Published var libraryRevision = 0
+    @Published var flowLogsURL: URL?
+    @Published var compatibilityVisible = false
     @Published var fullRoot: [String:FullRootState] = [:]
     // Connection to the daemon through the center bridge.
     @Published private(set) var connection: ConnectionPhase = .connecting
@@ -371,6 +374,10 @@ final class CenterModel: ObservableObject {
         call("center.paths") { [weak self] result in
             if case .success(let value) = result, let paths = value as? [String:Any] {
                 self?.dataDirectory = paths["data"] as? String
+                self?.flowLogsURL = (paths["logs"] as? String).map { URL(fileURLWithPath: $0).appendingPathComponent("flows") }
+                if let self, !self.usesCenterFixture, let data = self.dataDirectory {
+                    self.configureLibrary(URL(fileURLWithPath: data))
+                }
                 if self?.isAppHost == false, let data = paths["data"] as? String {
                     self?.loadAppCatalog(dataDirectory: data)
                 }
@@ -562,7 +569,7 @@ final class CenterModel: ObservableObject {
         guard bridge.isRunning, bridge.canWrite, let data = try? JSONSerialization.data(withJSONObject:["id":id,"method":method,"params":params]) else {
             done(.failure(CenterMessageError(message: text("后台未连接", "The background service is not connected")))); return
         }
-        let readOnly = ["sync.status", "batch.status", "host.budget", "memory_budget.get", "device.list", "device.details", "avo.list", "avo.ui_dump", "app.list", "app.inspect", "image.list", "image.inventory", "image.offer", "image.offers", "profile.list", "sdk.status", "settings.get", "cache.list", "center.about", "center.paths", "center.prefs.get", "center.quit", "center.storage.estimate", "avo.app_window_info", "battery.get", "gps.get", "gps.route_status", "network.get", "network.proxy.get", "network.shaping.get", "identity.get", "file.sync.list", "input.gamepad.list", "input.gamepad.get", "sensor.get", "logcat.dump", "root.cacert.list", "device.props.get", "dev.get", "clipboard.get", "jobs.list", "jobs.get", "daemon.status", "script.list", "flow.status", "flow.validate"]
+        let readOnly = ["flow.list", "flow.get", "flow.history", "flow.report", "flow.schedules", "sync.preset.list", "app.instance.preferences", "sync.status", "batch.status", "host.budget", "memory_budget.get", "device.list", "device.details", "avo.list", "avo.previews", "avo.ui_dump", "app.list", "app.health", "app.diagnose", "app.inspect", "image.list", "image.inventory", "image.offer", "image.offers", "profile.list", "sdk.status", "settings.get", "cache.list", "center.about", "center.paths", "center.prefs.get", "center.quit", "center.storage.estimate", "avo.app_window_info", "battery.get", "gps.get", "gps.route_status", "network.get", "network.proxy.get", "network.shaping.get", "identity.get", "file.sync.list", "input.gamepad.list", "input.gamepad.get", "sensor.get", "logcat.dump", "root.cacert.list", "device.props.get", "dev.get", "clipboard.get", "jobs.list", "jobs.get", "daemon.status", "script.list", "flow.status", "flow.validate", "flow.find"]
         requests.register(id: id, method: method, device: params["device"] as? String,
                           mutation: !readOnly.contains(method), progress: onProgress, completion: done)
         if method == "device.details" || method == "host.budget" || readTimeout != nil {
@@ -616,11 +623,19 @@ final class CenterModel: ObservableObject {
             bridgeAnswered()
             var immediateRefresh = false
             if let event = event["event"] as? [String:Any], let topic = event["topic"] as? String {
+                if topic == "device.library_changed" {
+                    if let data = event["data"] as? [String: Any], let method = data["method"] as? String {
+                        if method == "app.instance.set" { reloadAppPreferences() }
+                        if method.hasPrefix("gamepad.") { GamepadTuningStore.reload() }
+                    }
+                    libraryRevision += 1
+                    return
+                }
                 if topic == "device.sync.changed" {
                     refreshSyncStatus()
                     return
                 }
-                if topic == "device.changed", syncHub.session != nil { refreshSyncStatus() }
+                if topic == "device.changed", syncHub.session != nil { refreshSyncStatus(checkDisconnect: true) }
                 if topic.hasPrefix("device.clipboard."), let data = event["data"] as? [String: Any] {
                     if !isAppHost { avoClipboard.receive(topic, data: data) }
                     return
@@ -1450,6 +1465,18 @@ final class CenterModel: ObservableObject {
         if devices != list {
             let previousStates = devices.map { "\($0.id):\($0.status.state)" }
             let priorDevices = devices
+            if let session = syncHub.session, !isAppHost {
+                let members = Set([session.leader] + session.followers.map(\.device))
+                let lost = priorDevices.filter { device in
+                    device.running && members.contains(device.id) &&
+                    !list.contains(where: { $0.id == device.id && $0.running && $0.boot_id == device.boot_id })
+                }
+                if !lost.isEmpty {
+                    let names = lost.map { engineDisplayName($0) }.joined(separator: ", ")
+                    reportSyncError(text("同步设备已断开", "Sync device disconnected") + " · " + names)
+                    refreshSyncStatus()
+                }
+            }
             devices = list
             for device in list where device.running && !priorDevices.contains(where: { $0.running && $0.id == device.id && $0.boot_id == device.boot_id }) {
                 scheduleAppRefresh(device.id)
@@ -1752,9 +1779,50 @@ final class CenterModel: ObservableObject {
         UserDefaults.standard.set(recentPackages, forKey: "appLibraryRecent")
     }
 
+    private func configureLibrary(_ root: URL) {
+        do {
+            let prefs = root.appendingPathComponent("app-preferences.json")
+            if !FileManager.default.fileExists(atPath: prefs.path) {
+                let data = try JSONSerialization.data(withJSONObject: ["favorites": Array(favoritePackages), "devices": appPreferredDevices])
+                try data.write(to: prefs, options: .withoutOverwriting)
+            }
+            let presets = root.appendingPathComponent("sync-presets.json")
+            if !FileManager.default.fileExists(atPath: presets.path),
+               let data = UserDefaults.standard.data(forKey: "miko.sync.presets") {
+                try data.write(to: presets, options: .withoutOverwriting)
+            }
+        } catch { showError(error) }
+        reloadAppPreferences()
+        GamepadTuningStore.configure(root) { [weak self] profile in
+            self?.call("gamepad.save", profile) { result in
+                if case .failure(let error) = result { self?.showError(error) }
+            }
+        }
+    }
+
+    private func reloadAppPreferences() {
+        guard let dataDirectory else { return }
+        let file = URL(fileURLWithPath: dataDirectory).appendingPathComponent("app-preferences.json")
+        do {
+            let data = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+            favoritePackages = Set(data?["favorites"] as? [String] ?? [])
+            appPreferredDevices = data?["devices"] as? [String: String] ?? [:]
+        } catch { showError(error) }
+    }
+
+    private func saveAppPreference(_ params: [String: Any]) {
+        call("app.instance.set", params) { [weak self] result in
+            if case .failure(let error) = result { self?.reloadAppPreferences(); self?.showError(error) }
+        }
+    }
+
     func setPreferredAppDevice(_ package: String, device: String) {
-        appPreferredDevices[package] = device
-        UserDefaults.standard.set(appPreferredDevices, forKey: "appLibraryDevices")
+        call("app.instance.set", ["package": package, "device": device]) { [weak self] result in
+            switch result {
+            case .success: self?.reloadAppPreferences()
+            case .failure(let error): self?.showError(error)
+            }
+        }
     }
 
     func reloadAppTitlebarStyles() {
@@ -1771,7 +1839,7 @@ final class CenterModel: ObservableObject {
     func toggleFavorite(_ package: String) {
         if favoritePackages.contains(package) { favoritePackages.remove(package) }
         else { favoritePackages.insert(package) }
-        UserDefaults.standard.set(Array(favoritePackages), forKey: "appLibraryFavorites")
+        saveAppPreference(["package": package, "favorite": favoritePackages.contains(package)])
     }
 
     func operation(_ method:String, id:String, params:[String:Any] = [:], batchProgress: BatchDeviceOperations.Progress? = nil, batchCompletion: BatchDeviceOperations.Completion? = nil, then: (() -> Void)? = nil, valueCompletion: ((Any) -> Void)? = nil) {

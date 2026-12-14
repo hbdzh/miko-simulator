@@ -9,6 +9,7 @@ mod camera;
 mod diagnostics;
 mod gps;
 mod image_download;
+pub(crate) mod library;
 mod modules;
 mod network;
 mod presets;
@@ -577,6 +578,13 @@ struct Boot {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct PreviewRequest {
+    /// Only show existing windows of this package. Omit for the main displays.
+    package: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct OpenAppWindow {
     device: String,
     package: String,
@@ -676,6 +684,18 @@ fn android_screen(wm_size: &str, rotation: u32) -> MikoResult<DisplaySize> {
         ));
     }
     Ok(size)
+}
+
+fn resumed_package(activities: &str) -> Option<&str> {
+    ["topResumedActivity", "mResumedActivity", "ResumedActivity:"]
+        .into_iter()
+        .find_map(|label| {
+            activities
+                .lines()
+                .filter(|line| line.trim_start().starts_with(label))
+                .flat_map(str::split_whitespace)
+                .find_map(activity_package)
+        })
 }
 
 fn activity_package(component: &str) -> Option<&str> {
@@ -1298,6 +1318,7 @@ fn android_key(key: &str) -> MikoResult<u16> {
 
 #[derive(Clone)]
 struct Running {
+    pid: Option<u32>,
     boot_id: Uuid,
     session: Arc<Mutex<Option<Session>>>,
     display: Arc<Mutex<()>>,
@@ -1305,8 +1326,29 @@ struct Running {
     audio: Arc<Mutex<Option<miko_core::Cancel>>>,
 }
 
+#[derive(Clone, Default)]
+struct RelayStats {
+    forwarded: u64,
+    dropped: u64,
+    error: Option<String>,
+}
+
+impl RelayStats {
+    fn record(&mut self, delivered: bool, error: Option<&MikoError>) {
+        if delivered {
+            self.forwarded += 1;
+        } else {
+            self.dropped += 1;
+        }
+        self.error = error.map(|e| e.message.clone());
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct SyncSession {
+    paused: BTreeSet<Uuid>,
+    #[serde(skip)]
+    stats: BTreeMap<Uuid, RelayStats>,
     #[serde(skip)]
     started_at: chrono::DateTime<chrono::Utc>,
     leader: Uuid,
@@ -1317,6 +1359,7 @@ struct SyncSession {
 
 #[derive(Default)]
 pub(crate) struct AvoProvider {
+    library: Mutex<()>,
     running: Mutex<BTreeMap<String, Running>>,
     starting: Mutex<BTreeSet<String>>,
     launches: tokio::sync::RwLock<()>,
@@ -1453,6 +1496,7 @@ impl AvoProvider {
             }
         });
         let vm = Running {
+            pid: instance.pid(),
             boot_id,
             session: Arc::new(Mutex::new(Some(Session::new(instance)))),
             display: Arc::new(Mutex::new(())),
@@ -1690,10 +1734,9 @@ impl AvoProvider {
     ) -> MikoResult<Option<usize>> {
         let vm = self.by_boot(boot).await?;
         let mut sync = self.sync.lock().await;
-        if sync
-            .as_ref()
-            .is_some_and(|s| s.options.lock_followers && s.followers.contains(&boot))
-        {
+        if sync.as_ref().is_some_and(|s| {
+            s.options.lock_followers && s.followers.contains(&boot) && !s.paused.contains(&boot)
+        }) {
             return Err(MikoError::busy("Avo synchronization locks follower input"));
         }
         let mut slot = vm.session.lock().await;
@@ -1737,7 +1780,7 @@ impl AvoProvider {
             }
             let mut failed = Vec::new();
             let mut forwarded = false;
-            for id in &active.followers {
+            for id in active.followers.difference(&active.paused) {
                 let Ok(follower) = self.by_boot(*id).await else {
                     failed.push(*id);
                     continue;
@@ -1754,15 +1797,24 @@ impl AvoProvider {
                                 .options
                                 .adapt(&event, geometry, session.instance.geometry());
                         if session.apply(InputOwner::Sync, &event).await.is_err() {
+                            if session.owner == Some(InputOwner::Sync) {
+                                let _ = session.release().await;
+                            }
                             failed.push(*id);
-                        } else {
+                        } else if !matches!(event, InputEvent::Release) {
+                            active.stats.entry(*id).or_default().record(true, None);
                             forwarded = true;
                         }
+                    } else if !matches!(event, InputEvent::Release) {
+                        active.stats.entry(*id).or_default().record(false, None);
                     }
+                } else {
+                    failed.push(*id);
                 }
             }
             for id in failed {
                 active.followers.remove(&id);
+                active.stats.remove(&id);
             }
             if forwarded && !matches!(event, InputEvent::Release) {
                 active.forwarded += 1;
@@ -1831,8 +1883,8 @@ impl AvoProvider {
         {
             active.options.delay().await;
             let mut forwarded = false;
-            for &boot in &active.followers {
-                let result: MikoResult<()> = async {
+            for &boot in active.followers.difference(&active.paused) {
+                let result: MikoResult<bool> = async {
                     let follower = self.by_boot(boot).await?;
                     let mut slot = follower.session.lock().await;
                     let session = slot.as_mut().ok_or_else(|| {
@@ -1845,7 +1897,7 @@ impl AvoProvider {
                     )
                     .await?;
                     if session.instance.app_window_input_busy(scanout, id, 0)? {
-                        return Ok(());
+                        return Ok(false);
                     }
                     let target_geometry = session.instance.app_window_geometry(scanout, id)?;
                     let mapped: Vec<_> = snapshot
@@ -1866,10 +1918,18 @@ impl AvoProvider {
                         meta,
                     )
                     .await?;
-                    forwarded = true;
-                    Ok(())
+                    Ok(true)
                 }
                 .await;
+                let delivered = matches!(result, Ok(true));
+                forwarded |= delivered;
+                if !matches!(event, InputEvent::Release) {
+                    active
+                        .stats
+                        .entry(boot)
+                        .or_default()
+                        .record(delivered, result.as_ref().err());
+                }
                 if let Err(error) = result {
                     if let Some(session) = vm.session.lock().await.as_mut() {
                         session
@@ -1979,6 +2039,8 @@ impl AvoProvider {
             self.release_followers(&ended.followers).await;
         } else if let Some(active) = sync.as_mut() {
             active.followers.remove(&boot);
+            active.stats.remove(&boot);
+            active.paused.remove(&boot);
             if active.followers.is_empty() {
                 *sync = None;
             }
@@ -2038,7 +2100,7 @@ impl AvoProvider {
             if app_held {
                 let sync = self.sync.lock().await;
                 if let Some(active) = sync.as_ref().filter(|active| active.leader == vm.boot_id) {
-                    for &boot in &active.followers {
+                    for &boot in active.followers.difference(&active.paused) {
                         if let Ok(follower) = self.by_boot(boot).await
                             && let Some(session) = follower.session.lock().await.as_mut()
                         {
@@ -2111,7 +2173,7 @@ impl AvoProvider {
                 {
                     self.release_followers(&current.followers).await;
                     if options.lock_followers && !current.options.lock_followers {
-                        for &boot in &current.followers {
+                        for &boot in current.followers.difference(&current.paused) {
                             if let Ok(vm) = self.by_boot(boot).await
                                 && let Some(session) = vm.session.lock().await.as_mut()
                             {
@@ -2145,6 +2207,11 @@ impl AvoProvider {
                 session.instance.release_all_app_window_touches().await;
             }
             Some(SyncSession {
+                paused: state
+                    .as_ref()
+                    .map(|previous| previous.paused.intersection(&followers).copied().collect())
+                    .unwrap_or_default(),
+                stats: BTreeMap::new(),
                 started_at: state
                     .as_ref()
                     .map_or_else(chrono::Utc::now, |s| s.started_at),
@@ -2352,6 +2419,10 @@ impl CommandProvider for AvoProvider {
                 "avo.status",
                 "Read a named Avo device's connection and display layout",
             ),
+            CommandSpec::new::<PreviewRequest>(
+                "avo.previews",
+                "List available main or app displays without waking devices",
+            ),
             CommandSpec::new::<NoParams>("avo.list", "List running Avo devices"),
             CommandSpec::new::<NoParams>(
                 "avo.scripts",
@@ -2484,6 +2555,14 @@ impl CommandProvider for AvoProvider {
                 "sync.set_leader",
                 "Switch the synchronization leader",
             ),
+            CommandSpec::new::<DeviceParams>(
+                "sync.pause_follower",
+                "Pause forwarding to one follower and release synchronized input",
+            ),
+            CommandSpec::new::<DeviceParams>(
+                "sync.resume_follower",
+                "Resume forwarding new events to one paused follower",
+            ),
             CommandSpec::new::<DeviceParams>("sync.add_follower", "Add a synchronized device"),
             CommandSpec::new::<DeviceParams>(
                 "sync.remove_follower",
@@ -2526,19 +2605,20 @@ impl CommandProvider for AvoProvider {
             "host.budget" => {
                 let _: NoParams = parse_params(params)?;
                 self.reap().await;
-                let host = miko_sdk::host::memory()?;
                 let percent = memory_budget_percent(&ctx.daemon.paths().data);
                 let running = self.running.lock().await.clone();
+                let (host, samples) = tokio::join!(
+                    tokio::task::spawn_blocking(miko_sdk::host::memory),
+                    Instance::resource_usage(running.values().filter_map(|vm| vm.pid)),
+                );
+                let host = host.map_err(|error| MikoError::unexpected(error.to_string()))??;
                 let mut used = 0_u64;
                 let mut devices = Vec::new();
                 for (device, vm) in running {
                     let profile = read_profile(&profiles(ctx), &device)?;
                     let expected = u64::from(profile.hardware.memory_mib);
                     used += expected;
-                    let usage = match vm.session.lock().await.as_ref() {
-                        Some(session) => session.instance.resource_usage().await,
-                        None => None,
-                    };
+                    let usage = vm.pid.and_then(|pid| samples.get(&pid).copied());
                     devices.push(json!({"id": device, "name": profile.display_name.unwrap_or_else(|| device.clone()),
                         "expected_mb": expected, "measured_mb": usage.map(|(_, memory)| memory),
                         "cpu_percent": usage.map(|(cpu, _)| cpu)}));
@@ -3720,7 +3800,9 @@ impl CommandProvider for AvoProvider {
                 let vm = self.by_boot(target.boot_id).await?;
                 let mut sync = self.sync.lock().await;
                 if sync.as_ref().is_some_and(|active| {
-                    active.options.lock_followers && active.followers.contains(&target.boot_id)
+                    active.options.lock_followers
+                        && active.followers.contains(&target.boot_id)
+                        && !active.paused.contains(&target.boot_id)
                 }) {
                     return Err(MikoError::busy("Avo synchronization locks follower input"));
                 }
@@ -3876,8 +3958,8 @@ impl CommandProvider for AvoProvider {
                     drop(slot);
                     active.options.delay().await;
                     let mut forwarded = false;
-                    for &boot in &active.followers {
-                        let result: MikoResult<()> = async {
+                    for &boot in active.followers.difference(&active.paused) {
+                        let result: MikoResult<bool> = async {
                             let follower = self.by_boot(boot).await?;
                             let mut slot = follower.session.lock().await;
                             let session = slot.as_mut().ok_or_else(|| {
@@ -3890,7 +3972,7 @@ impl CommandProvider for AvoProvider {
                             )
                             .await?;
                             if session.instance.app_window_input_busy(scanout, id, 0)? {
-                                return Ok(());
+                                return Ok(false);
                             }
                             if let Some(points) = &touch_points {
                                 let target_geometry =
@@ -3932,10 +4014,16 @@ impl CommandProvider for AvoProvider {
                             } else if let Some(text) = &params.text {
                                 session.instance.text_app_window(scanout, id, text).await?;
                             }
-                            forwarded = true;
-                            Ok(())
+                            Ok(true)
                         }
                         .await;
+                        let delivered = matches!(result, Ok(true));
+                        forwarded |= delivered;
+                        active
+                            .stats
+                            .entry(boot)
+                            .or_default()
+                            .record(delivered, result.as_ref().err());
                         if let Err(error) = result {
                             if let Some(session) = vm.session.lock().await.as_mut() {
                                 session
@@ -4048,6 +4136,32 @@ impl CommandProvider for AvoProvider {
                 };
                 self.reap_vm(&vm).await;
                 Self::info(&device, vm, params.hold_active).await
+            }
+            "avo.previews" => {
+                let params: PreviewRequest = parse_params(params)?;
+                let running = self.running.lock().await.clone();
+                let mut result = BTreeMap::new();
+                for (device, vm) in running {
+                    let Ok(slot) = vm.session.try_lock() else {
+                        continue;
+                    };
+                    let Some(session) = slot.as_ref() else {
+                        continue;
+                    };
+                    let instance = &session.instance;
+                    if let Some(package) = &params.package {
+                        if let Some((scanout, id)) = instance.app_window_for_package(package)
+                            && let Ok(display) = instance.app_window_info(scanout, id)
+                        {
+                            result.insert(device, json!(display));
+                        }
+                    } else if let Some(frame) = instance.info()?.frame {
+                        result.insert(device, json!({
+                            "boot_id": vm.boot_id, "frame": frame, "rotation": instance.rotation()
+                        }));
+                    }
+                }
+                Ok(json!(result))
             }
             "avo.list" => {
                 let _: NoParams = parse_params(params)?;
@@ -4418,15 +4532,7 @@ impl CommandProvider for AvoProvider {
                 let state = adb.shell("dumpsys activity activities && printf '\\n--- home ---\\n' && cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME").await?;
                 let (activities, home) =
                     state.split_once("\n--- home ---\n").unwrap_or((&state, ""));
-                let package = ["topResumedActivity", "mResumedActivity"]
-                    .into_iter()
-                    .find_map(|label| {
-                        activities
-                            .lines()
-                            .filter(|line| line.contains(label))
-                            .flat_map(str::split_whitespace)
-                            .find_map(activity_package)
-                    });
+                let package = resumed_package(activities);
                 let home = home.split_whitespace().find_map(activity_package);
                 Ok(
                     json!({"package": package, "is_launcher": home.zip(package).map(|(home, package)| home == package)}),
@@ -4480,7 +4586,7 @@ impl AvoProvider {
         let Some(active) = sync.filter(|active| active.leader == leader) else {
             return;
         };
-        for &boot in &active.followers {
+        for &boot in active.followers.difference(&active.paused) {
             if let Ok(follower) = self.by_boot(boot).await
                 && let Some(session) = follower.session.lock().await.as_mut()
                 && let Some((scanout, id)) = session.instance.app_window_for_package(package)

@@ -131,6 +131,32 @@ async fn metadata(
     cache: &Path,
     package: &str,
 ) -> Option<(String, Option<String>)> {
+    let local = apk_metadata(info, path, aapt, cache, package).await;
+    if matches!(local, Some((_, Some(_)))) {
+        return local;
+    }
+    // Large resource tables and adaptive XML icons need Android's renderer.
+    // Retry just this package if the bulk guest response was incomplete.
+    crate::apps::check_package(package).ok()?;
+    let adb = Adb::new(&info.adb_path).device(info.adb_serial.clone());
+    let mut apps = guest_metadata(&adb, &[package.to_owned()]).await;
+    let Some(app) = apps.remove(package) else {
+        return local;
+    };
+    let icon = app
+        .icon
+        .and_then(|icon| STANDARD.decode(icon).ok())
+        .and_then(|bytes| cache_icon(cache, package, &bytes));
+    Some((app.name, icon))
+}
+
+async fn apk_metadata(
+    info: &ConnectInfo,
+    path: &str,
+    aapt: &Path,
+    cache: &Path,
+    package: &str,
+) -> Option<(String, Option<String>)> {
     let manifest = unzip_entry(info, path, "AndroidManifest.xml", META_LIMIT).await?;
     let resources = unzip_entry(info, path, "resources.arsc", META_LIMIT).await?;
     let archive = metadata_apk(&manifest, &resources)?;

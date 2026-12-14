@@ -182,8 +182,9 @@ struct PlayerFrameStats {
         self.height = height
         self.rotation = rotation
         frameTimes.append(now)
-        if frameTimes.count > 1, let first = frameTimes.first, now - first > 4 * window {
-            frameTimes.removeAll { $0 < now - 4 * window }
+        if frameTimes.count > 1, let first = frameTimes.first, now - first > 2 * window {
+            // Trim in batches instead of scanning the full history on every frame.
+            frameTimes.removeAll { $0 < now - window }
         }
         guard let input = inputAt else { return nil }
         inputAt = nil
@@ -194,10 +195,10 @@ struct PlayerFrameStats {
     }
 
     func snapshot(at now: TimeInterval) -> Snapshot {
-        let recent = frameTimes.filter { $0 >= now - window }
+        let recent = frameTimes.count { $0 >= now - window }
         let first = frameTimes.first ?? now
         let elapsed = max(0.05, min(window, now - first))
-        let fps = recent.isEmpty ? 0 : Double(recent.count) / elapsed
+        let fps = Double(recent) / elapsed
         return Snapshot(receivedFPS: fps, width: width, height: height,
                         rotation: rotation, latencyMilliseconds: Self.median(latencies))
     }

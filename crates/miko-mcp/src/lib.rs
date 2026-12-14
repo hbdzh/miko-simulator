@@ -257,6 +257,52 @@ struct SyncStartArgs {
     followers: Vec<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SavedRun {
+    /// Managed workflow ID returned by flow_list.
+    id: uuid::Uuid,
+    devices: Vec<String>,
+    /// Optional one-time Unix timestamp within the next 24 hours.
+    start_at: Option<i64>,
+    #[serde(default)]
+    failure_screenshot: bool,
+    #[serde(default)]
+    breakpoints: Vec<usize>,
+}
+
+#[derive(JsonSchema, serde::Serialize)]
+struct ReportArgs {
+    id: uuid::Uuid,
+}
+#[derive(JsonSchema, serde::Serialize)]
+struct HistoryArgs {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+#[derive(JsonSchema, serde::Serialize)]
+struct PresetArgs {
+    id: uuid::Uuid,
+    synchronize: Option<bool>,
+}
+#[derive(JsonSchema, serde::Serialize)]
+struct ScreensArgs {
+    devices: Vec<String>,
+}
+#[derive(JsonSchema, serde::Serialize)]
+struct AppCheckArgs {
+    device: String,
+    package: String,
+}
+#[derive(JsonSchema, serde::Serialize)]
+struct ControlArgs {
+    device: String,
+    /// pause, resume, step, stop, start_now or reschedule
+    command: String,
+    run_id: Option<uuid::Uuid>,
+    start_at: Option<i64>,
+}
+
 fn schema<T: JsonSchema>() -> JsonObject {
     let mut v = serde_json::to_value(schemars::schema_for!(T))
         .unwrap_or_else(|_| json!({ "type": "object" }));
@@ -334,6 +380,48 @@ impl MikoMcp {
 
     pub fn tools() -> Vec<Tool> {
         vec![
+            tool::<EmptyArgs>("flow_list", "List managed workflows and IDs", read_only()),
+            tool::<SavedRun>(
+                "flow_run",
+                "Submit a saved workflow on one or more devices. Returns job IDs immediately, including scheduled runs",
+                interacts(),
+            ),
+            tool::<EmptyArgs>(
+                "flow_schedules",
+                "List all pending schedules with device and run_id",
+                read_only(),
+            ),
+            tool::<ControlArgs>(
+                "flow_control",
+                "Pause, resume, step, stop, start now or reschedule a run",
+                interacts(),
+            ),
+            tool::<HistoryArgs>("flow_history", "List recent local run reports", read_only()),
+            tool::<ReportArgs>(
+                "flow_report",
+                "Read one local run report by ID",
+                read_only(),
+            ),
+            tool::<EmptyArgs>(
+                "sync_preset_list",
+                "List saved multi-engine setups",
+                read_only(),
+            ),
+            tool::<PresetArgs>(
+                "sync_preset_launch",
+                "Start preset engines without an active sync session. With synchronize=true, open the specified app on all members before forwarding input",
+                interacts(),
+            ),
+            tool::<ScreensArgs>(
+                "screenshots",
+                "Save multiple device screenshots locally and return per-device PNG paths or errors",
+                interacts(),
+            ),
+            tool::<AppCheckArgs>(
+                "app_diagnose",
+                "Check compatibility of an installed Android app",
+                read_only(),
+            ),
             tool::<CommandListArgs>(
                 "command_list",
                 "List Avo device, app, file and workflow commands with their schemas and flags. Use with command_run.",
@@ -514,7 +602,7 @@ impl MikoMcp {
         // Devices an agent creates are its own (D5), unless it says otherwise.
         if matches!(
             spec.id.as_str(),
-            "device.create" | "device.create_from_profile"
+            "device.create" | "device.create_from_profile" | "app.instance.create"
         ) && let Some(o) = params.as_object_mut()
         {
             o.entry("agent_owned").or_insert(json!(true));
@@ -554,7 +642,53 @@ impl MikoMcp {
     }
 
     async fn dispatch(&self, name: &str, args: Option<JsonObject>) -> MikoResult<CallToolResult> {
+        let shortcut = match name {
+            "flow_list" => Some("flow.list"),
+            "flow_schedules" => Some("flow.schedules"),
+            "flow_control" => Some("flow.control"),
+            "flow_history" => Some("flow.history"),
+            "flow_report" => Some("flow.report"),
+            "sync_preset_list" => Some("sync.preset.list"),
+            "sync_preset_launch" => Some("sync.preset.launch"),
+            "screenshots" => Some("media.screenshots"),
+            "app_diagnose" => Some("app.diagnose"),
+            _ => None,
+        };
+        if let Some(command) = shortcut {
+            return Ok(ok_json(
+                self.command_run(CommandRunArgs {
+                    command: command.into(),
+                    params: args.map(Value::Object),
+                    timeout_s: None,
+                })
+                .await?,
+            ));
+        }
         match name {
+            "flow_run" => {
+                let a: SavedRun = parse(args)?;
+                if a.devices.is_empty() {
+                    return Err(MikoError::usage("select at least one device"));
+                }
+                let saved = self.client.call("flow.get", json!({"id":a.id})).await?;
+                let mut rows = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
+                for device in a.devices {
+                    if !seen.insert(device.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let mut params = json!({"device":device,"flow":saved["flow"],"breakpoints":a.breakpoints,"failure_screenshot":a.failure_screenshot});
+                    if let Some(time) = a.start_at {
+                        params["start_at"] = json!(time);
+                    }
+                    let reply = match self.client.call("flow.run", params).await {
+                        Ok(v) => json!({"device":device,"job":miko_client::pending_job(&v)}),
+                        Err(e) => json!({"device":device,"error":e.message}),
+                    };
+                    rows.push(reply);
+                }
+                Ok(ok_json(json!({"runs":rows})))
+            }
             "command_list" => {
                 let a: CommandListArgs = parse(args)?;
                 let specs: Vec<CommandSpec> = self
@@ -729,7 +863,7 @@ impl ServerHandler for MikoMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("miko", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Miko runs Cuttlefish arm64 Android devices with Avo. Use command_run with device.list to find a saved device and device.start to start it. screenshot, tap, swipe, type_text and ui_dump work without a player window. command_list lists the available lifecycle and workflow commands.",
+                "Miko runs Cuttlefish arm64 Android devices with Avo. Use command_run with device.list to find a saved device and device.start to start it. screenshot, tap, swipe, type_text and ui_dump work without a player window. Use flow_list and flow_run for saved workflows, flow_schedules and flow_control for scheduling, and screenshots for multiple devices. command_list lists the available commands.",
             )
     }
 
